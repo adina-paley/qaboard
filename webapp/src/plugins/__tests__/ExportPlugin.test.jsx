@@ -443,4 +443,65 @@ describe('ExportPlugin', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Export 4 files' }));
     await waitFor(() => expect(usePrefsStore.getState().exportLast.p).toMatchObject({ layout: 'by-side', template: '{side}/{input}__{settings}__{file}__{region}', files: 'debug/*/out.png', settings_keys: null, file_in_names: 'auto' }));
   });
+
+  it('saves the exported files as a collection: copies, with where they come from', async () => {
+    const check = body => body.collection ? { collection_check: { name: body.collection.name, ref: body.collection.name, shared: body.collection.shared, error: null, reason: null } } : {};
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: true });
+      if (url.startsWith('/api/v1/exports/preview')) return json({ ...plan({ type: 'copy' }), ...check(JSON.parse(init.body)), copy_check: { user: 'alice', nb_checked: 2, unreadable: [], folder_error: null } });
+      if (url.startsWith('/api/v1/exports')) return json({ ...plan({ type: 'copy' }), nb_files_exported: 4, export_id: 7, mapping: '0.export.csv', skipped: [], nb_skipped: 0,
+        collection: { id: 3, public_id: 'c0ffee', name: 'sim/training', ref: 'sim/training', version: 1, size: 4, shared: false } });
+      return json({});
+    });
+    open({ filter_batch_new: 'scenes' });
+    const step = await screen.findByRole('region', { name: 'Save as a collection' });
+    fireEvent.click(within(step).getByRole('switch', { name: 'Save the exported files as a collection' }));
+    // links break when runs are cleaned up
+    expect(within(step).getByText(/copied/)).toBeInTheDocument();
+    // where they come from, prefilled
+    expect(within(step).getByLabelText('Notes for version 1')).toHaveValue('Exported from p, commit abc, batch default, filter "scenes": debug/*/out.png.');
+    // a name first
+    expect(await screen.findByRole('button', { name: 'Export 4 files as a collection' })).toBeDisabled();
+    fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: ' sim / training ' } });
+    await waitFor(() => expect(previews(fetch).at(-1)).toMatchObject({ type: 'copy', collection: { name: 'sim / training', shared: false, notes: expect.stringContaining('Exported from p') } }));
+    expect(await screen.findByText(/Then saved as the collection/)).toHaveTextContent('sim / training');
+    await moreOptions();
+    expect(screen.getByRole('radio', { name: 'Links' })).toBeDisabled();
+    const button = await screen.findByRole('button', { name: 'Export 4 files as a collection' });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    const result = await screen.findByRole('region', { name: 'Last export' });
+    expect(await within(result).findByRole('link', { name: 'sim / training' })).toHaveAttribute('href', '/p/collections/c0ffee');
+    expect(result).toHaveTextContent('qaboard.collections.get("sim/training")');
+  });
+
+  it("says why an export can't be saved as a collection, and that the files are there when saving failed", async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: false });
+      if (url.startsWith('/api/v1/exports/preview')) {
+        const body = JSON.parse(init.body);
+        const taken = body.collection?.name === 'taken';
+        return json({ ...plan({ type: 'copy' }), ...(body.collection ? { collection_check: { name: body.collection.name, error: taken ? 'p already has a collection named taken: pick another name.' : null, reason: taken ? 'name_taken' : null } } : {}) });
+      }
+      if (url.startsWith('/api/v1/exports')) return json({ ...plan({ type: 'copy' }), nb_files_exported: 4, mapping: '0.export.csv', skipped: [], nb_skipped: 0,
+        collection: { error: 'The files are exported, but QA-Board could not save them as a collection: boom', reason: 'registration_failed' } });
+      return json({});
+    });
+    open();
+    const step = await screen.findByRole('region', { name: 'Save as a collection' });
+    fireEvent.click(within(step).getByRole('switch', { name: 'Save the exported files as a collection' }));
+    // developers share collections: others save personal ones
+    expect(within(step).getByRole('radio', { name: 'Everyone on the project' })).toBeDisabled();
+    fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: 'taken' } });
+    expect(await within(step).findByText('p already has a collection named taken: pick another name.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /as a collection/ })).toBeDisabled();
+    fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: 'free' } });
+    const button = await screen.findByRole('button', { name: 'Export 4 files as a collection' });
+    await waitFor(() => expect(button).toBeEnabled());
+    fireEvent.click(button);
+    const result = await screen.findByRole('region', { name: 'Last export' });
+    expect(await within(result).findByText('Not saved as a collection')).toBeInTheDocument();
+    expect(result).toHaveTextContent('4 files exported');
+    expect(result).toHaveTextContent('could not save them as a collection: boom');
+  });
 });

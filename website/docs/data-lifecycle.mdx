@@ -98,6 +98,14 @@ select, **Save as collection** ([how](/docs/user-guide/inputs-and-collections#sa
   project. `find()` also takes `search` (words of the path), `folder` and `database`. It leaves out the inputs
   whose file was deleted ([missing files](/docs/user-guide/inputs-and-collections#missing-files)): `missing_files=True` keeps them.
 
+### From runs' outputs {/* #from-runs */}
+Runs can make data: a simulator's flat maps and ground truth, the crops of a reviewed batch. On the commit page,
+**Export** the files you want from the (filtered) runs and turn on **Save as a collection**
+([how](/docs/user-guide/sharing#export-to-collection)). The files are copied into the export's folder, each becomes an
+input that remembers its run and the run's input ([made from](/docs/user-guide/inputs-and-collections#made-from)), and a
+new collection lists them. Use it like any collection: `collections: [sim/training]` in a batch,
+`qaboard.collections.get("sim/training")` in a script.
+
 ## 4. Run on them {/* #run */}
 In a batch, next to `inputs` ([details](/docs/batches-running-on-multiple-inputs#collections)):
 
@@ -184,6 +192,8 @@ there, tell us.
 ## What QA-Board doesn't do {/* #boundary */}
 - **It doesn't store your inputs.** No upload, no copy, no second place to keep in sync.
 - **It doesn't make derived data.** Crops, conversions and other pre-processing belong to your pipeline, which
-  knows how to make and cache them. Register the results as inputs like any others.
+  knows how to make and cache them. Register the results as inputs like any others. Files of runs saved as a
+  collection from **Export** are copies the export made for you, and record where they came from: QA-Board doesn't
+  make them again when the runs change.
 - **It isn't a labeling tool.** [Annotate with the tools you use](#annotation-tools), and give runs what they need
   as metadata.

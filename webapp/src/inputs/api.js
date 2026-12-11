@@ -11,11 +11,13 @@ import { ref, is_ref } from '../publicIds';
 
 // -- Inputs
 
-// What the Inputs page asks for, from its URL: ?q=&folder=&database=&meta=&live=0&missing=show|only&unreachable=show|only&sort=path
+// What the Inputs page asks for, from its URL: ?q=&folder=&database=&meta=&live=0&missing=show|only&unreachable=show|only&origin=runs&sort=path
 // `folder`: a folder of the inputs' full paths (/data/night), `meta`: filters on their metadata (JSON in the URL), each
 // key {key: [values]} (any of them, compared as text), {key: {not: [values]}} (none of them: the inputs without the key
 // stay) or {key: {min, max}} (numbers in the range, inclusive; a bound can be null)
-export const inputs_defaults = { q: '', folder: '', database: '', meta: {}, live: true, missing: 'hide', unreachable: 'hide', sort: 'last_run' };
+export const inputs_defaults = { q: '', folder: '', database: '', meta: {}, live: true, missing: 'hide', unreachable: 'hide', origin: '', sort: 'last_run' };
+// where inputs come from: 'runs', those made from runs (exported files saved as a collection), or '' for all
+export const origin_filters = ['', 'runs'];
 // what to do with the inputs whose file the server found missing (Input.file_missing_since): hide them, show them, only them
 export const missing_filters = ['hide', 'show', 'only'];
 // ...and with those "not on the server": in a folder it doesn't see (not mounted in its container, not a data folder).
@@ -117,6 +119,7 @@ export const inputs_filters_from_query = query => ({
   live: query.live !== '0' && query.live !== 'false',
   missing: missing_filters.includes(query.missing) ? query.missing : inputs_defaults.missing,
   unreachable: unreachable_filters.includes(query.unreachable) ? query.unreachable : inputs_defaults.unreachable,
+  origin: origin_filters.includes(query.origin) ? query.origin : inputs_defaults.origin,
   sort: is_sort(query.sort) ? query.sort : inputs_defaults.sort,
 });
 
@@ -124,7 +127,7 @@ export const inputs_filters_from_query = query => ({
 export const inputs_page_size = 200;
 
 // The parameters of GET /inputs: only those that aren't the defaults, so that equal filters share their cache
-export const inputs_params = (project, { q, folder, database, meta, live, missing, unreachable, sort } = {}) => ({
+export const inputs_params = (project, { q, folder, database, meta, live, missing, unreachable, origin, sort } = {}) => ({
   project,
   q: q?.trim() || undefined,
   folder: folder || undefined,
@@ -134,6 +137,7 @@ export const inputs_params = (project, { q, folder, database, meta, live, missin
   missing: missing && missing !== 'hide' ? missing : undefined,
   // the server's default is to show them: hidden unless said
   unreachable: unreachable === 'show' ? undefined : unreachable || 'hide',
+  origin: origin || undefined,
   sort: sort || inputs_defaults.sort,
 });
 
@@ -251,7 +255,7 @@ export const fetchMatchingIds = async (project, filters, { signal } = {}) => {
 export const filters_key = filters => JSON.stringify({ ...inputs_params('', filters), project: undefined, sort: undefined });
 
 // The filters in words: ['search "night"', 'folder /data/night/street', 'weather rain or snow', 'hiding inputs whose runs were deleted']
-export const describe_filters = ({ q, folder, database, meta, live, missing, unreachable } = {}) => [
+export const describe_filters = ({ q, folder, database, meta, live, missing, unreachable, origin } = {}) => [
   q?.trim() && `search "${q.trim()}"`,
   folder && `folder ${folder}`,
   database && `database ${database}`,
@@ -259,6 +263,7 @@ export const describe_filters = ({ q, folder, database, meta, live, missing, unr
   live !== false && 'hiding inputs whose runs were deleted',
   missing === 'only' && 'only inputs whose file is missing',
   unreachable === 'only' && 'only inputs not on the server',
+  origin === 'runs' && 'only inputs made from runs',
 ].filter(Boolean);
 
 const count_inputs = n => `${n.toLocaleString('en-US')} input${n === 1 ? '' : 's'}`;

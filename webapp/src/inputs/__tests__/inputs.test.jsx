@@ -117,8 +117,17 @@ describe('the API', () => {
   });
 
   test('unknown sorts and folders are normalized from the URL', () => {
-    expect(inputs_filters_from_query({ sort: 'size', folder: ' a//b/ ', live: 'false', meta: 'not json' })).toEqual({ q: '', folder: 'a/b', database: '', meta: {}, live: false, missing: 'hide', unreachable: 'hide', sort: 'last_run' });
+    expect(inputs_filters_from_query({ sort: 'size', folder: ' a//b/ ', live: 'false', meta: 'not json' })).toEqual({ q: '', folder: 'a/b', database: '', meta: {}, live: false, missing: 'hide', unreachable: 'hide', origin: '', sort: 'last_run' });
     expect(inputs_filters_from_query({ meta: '{"iso": [800, true], "x": [], "w": "rain"}' }).meta).toEqual({ iso: ['800', 'true'], w: ['rain'] });
+  });
+
+  test('inputs made from runs: a filter, out of the URL and the cache keys by default', () => {
+    expect(inputs_filters_from_query({}).origin).toBe('');
+    expect(inputs_filters_from_query({ origin: 'runs' }).origin).toBe('runs');
+    expect(inputs_filters_from_query({ origin: 'mars' }).origin).toBe('');
+    expect(inputs_params('p', { origin: '' }).origin).toBeUndefined();
+    expect(inputs_params('p', { origin: 'runs' }).origin).toBe('runs');
+    expect(describe_filters({ live: false, origin: 'runs' })).toEqual(['only inputs made from runs']);
   });
 
   test('inputs whose file is missing: hidden by default, and checked a chunk at a time', async () => {
@@ -463,6 +472,24 @@ describe('the Inputs page', () => {
     expect(await screen.findByText('with 3 whose file is missing')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Show only the missing ones' }));
     await waitFor(() => expect(query_of().missing).toBe('only'));
+  });
+
+  test('inputs made from runs: counted, then the only ones shown', async () => {
+    stubApi({
+      'GET /api/v1/inputs?': url => {
+        const params = new URL(url, 'http://x').searchParams;
+        return [200, inputs_answer(params.get('origin') === 'runs' ? inputs.slice(0, 2) : inputs, { from_runs: 2 })];
+      },
+      'GET /api/v1/collections': { collections: [] },
+    });
+    renderAt('inputs', '/p/inputs', <InputsPage/>);
+    await screen.findByRole('gridcell', { name: 'IMG_0001.raw' });
+    fireEvent.click(await screen.findByRole('button', { name: '2 from runs' }));
+    await waitFor(() => expect(query_of().origin).toBe('runs'));
+    await waitFor(() => expect(screen.queryByRole('gridcell', { name: 'IMG_0003.raw' })).not.toBeInTheDocument());
+    expect(screen.getByText('from runs')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Clear filters' }));
+    await waitFor(() => expect(query_of().origin).toBeUndefined());
   });
 
   test('select all matching, beyond those loaded, then save them with where they came from', async () => {
@@ -1292,6 +1319,37 @@ describe('the viewer', () => {
     expect(runs_count(input(2))).toBe(3);
     expect(await screen.findByRole('link', { name: /abcdef12/ })).toBeInTheDocument();
     expect(screen.queryByText(/latest of/)).not.toBeInTheDocument();
+  });
+
+  test('what the input was made from, and what was made from it', async () => {
+    const made = { ...input(9, { database: '/exports/alice/p/training', path: 'IMG_0001__gt.raw' }), runs: [],
+      made_from: [
+        { input: { id: 1, public_id: 'in1', database: '/data/captures', path: 'night/street/IMG_0001.raw', full_path: '/data/captures/night/street/IMG_0001.raw', name: 'IMG_0001.raw' },
+          run: { id: 5, public_id: 'r5', project: 'p', commit: 'abcdef1234', batch: 'simulator', deleted: false },
+          producer: { file: 'gt.raw', region: { name: 'face', crop: '1,2,3,4' } }, created_at: '2026-12-01T10:00:00Z' },
+        { hidden: true, created_at: '2026-11-01T10:00:00Z' },
+      ],
+      used_to_make: { count: 0, inputs: [] } };
+    stubApi({ 'GET /api/v1/inputs/9': made });
+    renderAt('inputs', '/p/inputs', <InputViewer project="p" count={1} item_at={() => made} index={0} onIndexChange={vi.fn()} onClose={vi.fn()}/>);
+    const from = await screen.findByRole('list', { name: 'Made from' });
+    expect(within(from).getByRole('link', { name: /IMG_0001\.raw/ })).toHaveAttribute('href', '/p/inputs?input=in1');
+    const run = within(from).getByRole('link', { name: /abcdef12/ });
+    expect(run).toHaveAttribute('href', expect.stringMatching(/^\/p\/commit\/abcdef1234\?batch=simulator/));
+    expect(run).toHaveTextContent('its gt.raw · region face');
+    expect(from).toHaveTextContent("1 run of projects you don't see");
+    expect(screen.queryByRole('list', { name: 'Used to make' })).not.toBeInTheDocument();
+  });
+
+  test('what was made from an input', async () => {
+    const source = { ...input(1), runs: [], made_from: [],
+      used_to_make: { count: 7, inputs: [{ id: 9, public_id: 'in9', database: '/exports/x', path: 'a__gt.raw', full_path: '/exports/x/a__gt.raw', name: 'a__gt.raw' }] } };
+    stubApi({ 'GET /api/v1/inputs/1': source });
+    renderAt('inputs', '/p/inputs', <InputViewer project="p" count={1} item_at={() => source} index={0} onIndexChange={vi.fn()} onClose={vi.fn()}/>);
+    const used = await screen.findByRole('list', { name: 'Used to make' });
+    expect(within(used).getByRole('link', { name: 'a__gt.raw' })).toHaveAttribute('href', '/p/inputs?input=in9');
+    expect(screen.getByText(/The 1 latest of 7 inputs/)).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'Made from' })).not.toBeInTheDocument();
   });
 
   test('the files that come with the input', async () => {

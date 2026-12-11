@@ -307,6 +307,67 @@ const InCollections = ({ project, input, onNavigate }) => {
   </section>;
 };
 
+// An input of the lineage (made from, used to make): opens it in the Inputs page, on its own
+const input_link = (project, input) => `/${path_segment(project)}/inputs?${stringify_query({ input: ref(input) })}`;
+
+// What it was made from: the run's input and the run, with the file and the region (exported files saved as a
+// collection, docs/design/export-to-collection.md). Runs of projects the user doesn't read are only counted.
+const MadeFrom = ({ project, input, onNavigate }) => {
+  const { data } = useQuery(inputQuery(project, ref(input)));
+  const edges = data?.made_from ?? [];
+  if (edges.length === 0) return null;
+  const hidden = edges.filter(e => e.hidden).length;
+  return <section>
+    <h2>Made from</h2>
+    <ul className="qa-viewer-runs" aria-label="Made from">
+      {edges.filter(e => !e.hidden).map((edge, index) => {
+        const producer = edge.producer ?? {};
+        const run = edge.run;
+        return <li key={index}>
+          {edge.input
+            ? <Link to={input_link(project, edge.input)} title={edge.input.full_path}>
+                <span className="qa-viewer-run-line"><Icon icon="media" size={12}/><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{edge.input.name}</span></span>
+                <span className="qa-viewer-run-meta">the input of the run</span>
+              </Link>
+            : null}
+          {run && !run.deleted
+            ? <Link to={run_location(run.project || project, run, edge.input)} onClick={onNavigate} title="The run that made it, on its commit page">
+                <span className="qa-viewer-run-line">
+                  <code>{String(run.commit ?? '').slice(0, 8)}</code>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{run.batch || 'default'}</span>
+                </span>
+                <span className="qa-viewer-run-meta">{[run.project !== project ? run.project : null, producer.file && `its ${producer.file}`, producer.region?.name && `region ${producer.region.name}`, relative(edge.created_at)].filter(Boolean).join(' · ')}</span>
+              </Link>
+            : <span className="qa-viewer-run-meta" style={{ display: 'block', padding: '4px 8px' }}>
+                {run?.deleted ? 'A run since deleted' : 'A run no longer there'}{producer.commit ? `, commit ${String(producer.commit).slice(0, 8)}` : ''}{producer.batch ? `, batch ${producer.batch}` : ''}{producer.file ? `: its ${producer.file}` : ''}
+              </span>}
+        </li>;
+      })}
+      {hidden > 0 && <li className={Classes.TEXT_MUTED} style={{ padding: '4px 8px', fontSize: 12 }}>{plural(hidden, 'run')} of projects you don't see</li>}
+    </ul>
+  </section>;
+};
+
+// The inputs made from it (exported files of its runs), the latest first
+const UsedToMake = ({ project, input, onNavigate }) => {
+  const { data } = useQuery(inputQuery(project, ref(input)));
+  const used = data?.used_to_make;
+  if (!used?.count) return null;
+  return <section>
+    <h2>Used to make</h2>
+    <ul className="qa-viewer-runs" aria-label="Used to make">
+      {used.inputs.map(made => <li key={made.id}>
+        <Link to={input_link(project, made)} title={made.full_path}>
+          <span className="qa-viewer-run-line"><Icon icon="media" size={12}/><span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{made.name}</span></span>
+        </Link>
+      </li>)}
+    </ul>
+    {used.count > used.inputs.length && <p className={Classes.TEXT_MUTED} style={{ margin: '4px 0 0', fontSize: 12 }}>
+      The {used.inputs.length} latest of {plural(used.count, 'input')}. <Link to={`/${path_segment(project)}/inputs?origin=runs`} onClick={onNavigate}>All inputs made from runs</Link>
+    </p>}
+  </section>;
+};
+
 // The latest runs on it: the server lists `runs_limit` at most, and the list says when there are more
 const Runs = ({ project, input, onNavigate }) => {
   const { data, isPending, error } = useQuery(inputQuery(project, ref(input)));
@@ -459,6 +520,8 @@ export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexC
               </Fragment>)}
             </dl>
           </section>}
+          <MadeFrom project={project} input={input} onNavigate={onClose}/>
+          <UsedToMake project={project} input={input} onNavigate={onClose}/>
           <Sidecars project={project} input={input}/>
           <InCollections project={project} input={input} onNavigate={onClose}/>
           <Batches project={project} input={input} onNavigate={onClose}/>

@@ -475,6 +475,7 @@ const InputsPage = () => {
   });
   const setMissing = missing => setFilters({ missing });
   const setUnreachable = unreachable => setFilters({ unreachable });
+  const setOrigin = origin => setFilters({ origin });
   // the switch: live=0 when off
   const setLive = live => setFilters({ live: live ? '1' : '0' });
   const [search, onSearch] = useUrlText(filters.q, q => setFilters({ q }, { replace: true }), 300);
@@ -511,7 +512,7 @@ const InputsPage = () => {
   const key = filters_key(filters);
   const current_key = useRef(key);
   useEffect(() => { current_key.current = key; }, [key]);
-  const matching_now = { key, filters: { q: filters.q, folder: filters.folder, database: filters.database, meta: filters.meta, live: filters.live, missing: filters.missing, unreachable: filters.unreachable } };
+  const matching_now = { key, filters: { q: filters.q, folder: filters.folder, database: filters.database, meta: filters.meta, live: filters.live, missing: filters.missing, unreachable: filters.unreachable, origin: filters.origin } };
   const all_loaded = !!counted && !isPending && !isPlaceholderData && count > 0 && items.length >= count;
   // A selection of every input the filters match, whichever way users made it (Ctrl+A when all are loaded): says so
   const changeSelection = next => {
@@ -571,9 +572,9 @@ const InputsPage = () => {
   // the metadata keys to sort by: those that tell inputs apart
   const sorted_by = parse_meta_sort(filters.sort)?.key;
   const sort_keys = [...new Set([...metadata.filter(f => f.distinct > 1).map(f => f.key).sort((a, b) => a.localeCompare(b)), ...(sorted_by ? [sorted_by] : [])])];
-  const filtered = !!(filters.q || filters.folder || filters.database || meta_filters.length || filters.missing === 'only' || filters.unreachable === 'only');
+  const filtered = !!(filters.q || filters.folder || filters.database || meta_filters.length || filters.missing === 'only' || filters.unreachable === 'only' || filters.origin);
   const clearFilters = () => setFilters({
-    q: '', folder: '', database: '', meta: '',
+    q: '', folder: '', database: '', meta: '', origin: '',
     missing: filters.missing === 'only' ? 'hide' : filters.missing,
     unreachable: filters.unreachable === 'only' ? 'hide' : filters.unreachable,
   });
@@ -581,6 +582,8 @@ const InputsPage = () => {
   const missing_count = counted?.missing ?? 0;
   // inputs in folders the server doesn't see (hidden by default, but the viewer's home): older servers don't count them
   const offline_count = counted?.offline ?? 0;
+  // inputs made from runs (exported files saved as a collection), that match the other filters: older servers don't count them
+  const from_runs_count = counted?.from_runs ?? 0;
   const hidden_count = (filters.missing === 'hide' ? missing_count : 0) + (filters.unreachable === 'hide' ? offline_count : 0);
   const check = useCheckFiles(project, filters);
   // on the tiles: where the input is, from the folder shown
@@ -674,6 +677,12 @@ const InputsPage = () => {
           {filters.unreachable === 'show' && <Tag minimal icon="eye-open" onRemove={() => setUnreachable('hide')} title={not_on_server_why}>
             {offline_count > 0 ? `with ${offline_count.toLocaleString()} not on the server` : 'with those not on the server'}
           </Tag>}
+          {filters.origin === 'runs' && <Tag minimal icon="export" onRemove={() => setOrigin('')} title="Only the inputs made from runs: runs' files exported as a collection">from runs</Tag>}
+          {!filters.origin && from_runs_count > 0 && <Button
+            variant="minimal" size="small" icon="export" onClick={() => setOrigin('runs')}
+            text={`${from_runs_count.toLocaleString()} from runs`}
+            title="Show only the inputs made from runs: runs' files exported as a collection, each knows its run"
+          />}
           {filtered && <Button variant="minimal" size="small" icon="filter-remove" text="Clear filters" onClick={clearFilters}/>}
           {count > 0 && <Button variant="minimal" size="small" text={all_loaded ? 'Select all' : `Select the ${items.length.toLocaleString()} shown`} onClick={() => changeSelection({ selected: new Map(items.map(i => [i.id, i])), anchor: null })} title={all_loaded ? `Selects the ${count.toLocaleString()} inputs (Ctrl+A in the grid)` : `Selects the ${items.length.toLocaleString()} inputs loaded so far (Ctrl+A in the grid)`}/>}
           {count > 0 && !all_loaded && !isPending && !!counted && (too_many
