@@ -90,6 +90,11 @@ def db(request, monkeypatch):
         UNIQUE (collection_id, group_id)
       ) ON COMMIT DROP;
       CREATE UNIQUE INDEX ON collection_pins (collection_id) WHERE group_id IS NULL;
+      CREATE TEMPORARY TABLE input_edges (
+        id serial PRIMARY KEY, child_input_id integer NOT NULL REFERENCES test_inputs (id) ON DELETE CASCADE,
+        parent_input_id integer REFERENCES test_inputs (id) ON DELETE SET NULL, output_id integer,
+        producer jsonb NOT NULL DEFAULT '{}', created_by integer, created_at timestamp NOT NULL
+      ) ON COMMIT DROP;
       CREATE TEMPORARY TABLE metadata_keys (id serial PRIMARY KEY, key text NOT NULL UNIQUE) ON COMMIT DROP;
       CREATE TEMPORARY TABLE metadata_values (
         id serial PRIMARY KEY, key_id integer NOT NULL, value text NOT NULL, number numeric, UNIQUE (key_id, value)
@@ -600,6 +605,32 @@ def test_the_missing_filter(db):
   with pytest.raises(ValueError):
     InputFilters(missing='maybe')
   assert InputFilters.from_key(InputFilters(missing='only').key()).missing == 'only'
+
+
+def test_inputs_made_from_runs(db, inputs):
+  """The Origin filter (input_edges, backend/input_lineage.py): inputs made from runs, and how many"""
+  from backend import input_lineage
+  c = db.cursor
+  output = add_run(c, 'a', inputs.rain1, days_ago=1)
+  made = catalog.add_inputs('a', [{"database": "/exports/x", "path": "rain1_gt.png"}, {"database": "/exports/x", "path": "rain1.png"}])
+  assert input_lineage.record_edges([
+    {"child_input_id": made[0]['id'], "parent_input_id": inputs.rain1, "output_id": output, "producer": {"file": "gt.png"}},
+    {"child_input_id": made[1]['id'], "parent_input_id": inputs.rain1, "output_id": None, "producer": {"tool": "denoise"}},
+  ], None) == 2
+  # written once
+  assert input_lineage.record_edges([{"child_input_id": made[0]['id'], "parent_input_id": inputs.rain1, "output_id": output, "producer": {"file": "gt.png"}}], None) == 0
+  found = catalog.list_inputs(['a'], InputFilters(origin='runs'))
+  assert paths(found) == [('/exports/x', 'rain1_gt.png')] and found['total'] == 1 and found['from_runs'] == 1
+  assert catalog.list_inputs(['a'], InputFilters())['from_runs'] == 1
+  # the other filters narrow the count
+  assert catalog.list_inputs(['a'], InputFilters(folder='/data'))['from_runs'] == 0
+  assert catalog.list_input_ids(['a'], InputFilters(origin='runs'))['ids'] == [made[0]['id']]
+  used = input_lineage.used_to_make(inputs.rain1, ['a'])
+  assert used['count'] == 2 and {i['path'] for i in used['inputs']} == {'rain1_gt.png', 'rain1.png'}
+  assert input_lineage.used_to_make(inputs.rain1, ['ab']) == {"count": 0, "inputs": []}
+  with pytest.raises(ValueError):
+    InputFilters(origin='somewhere')
+  assert InputFilters.from_key(InputFilters(origin='runs').key()).origin == 'runs'
 
 
 def test_filters_are_a_key(db, inputs):

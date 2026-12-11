@@ -388,8 +388,14 @@ class InputFilters:
   def __init__(self, tokens: Iterable[str] = (), folder: str = '', database: Optional[str] = None, live: bool = True,
                metadata: Optional[Dict[str, Union[List[str], Dict[str, Optional[float]]]]] = None, prefix: str = 'meta',
                only: Optional[dict] = None, exclude: Optional[dict] = None, missing: str = 'hide', reach: str = 'show',
-               readable: Optional[List[str]] = None, unreachable: Optional[List[str]] = None, own: Optional[List[str]] = None):
+               readable: Optional[List[str]] = None, unreachable: Optional[List[str]] = None, own: Optional[List[str]] = None,
+               origin: Optional[str] = None):
     from .input_collections import match_sql
+    from .input_lineage import ORIGINS
+    if origin is not None and origin not in ORIGINS:
+      raise ValueError(f"origin: one of {', '.join(ORIGINS)}")
+    # 'runs': only the inputs made from runs (input_edges, backend/input_lineage.py)
+    self.origin = origin
     self.only, self.exclude = only or None, exclude or None
     self.matches: List[str] = []
     self.match_params: dict = {}
@@ -424,7 +430,7 @@ class InputFilters:
     return json.dumps({"tokens": self.tokens, "folder": self.folder, "database": self.database, "live": self.live,
                        "metadata": self.metadata, "prefix": self.prefix, "only": self.only, "exclude": self.exclude,
                        "missing": self.missing, "reach": self.reach, "readable": self.readable,
-                       "unreachable": self.unreachable, "own": self.own}, sort_keys=True)
+                       "unreachable": self.unreachable, "own": self.own, "origin": self.origin}, sort_keys=True)
 
   @classmethod
   def from_key(cls, key: str) -> 'InputFilters':
@@ -510,9 +516,15 @@ class InputFilters:
     full = f"{alias}.full_path" if alias == 'm' else full_path_sql(alias)
     return [sql.replace(META, meta).replace(FULL_PATH, full).replace(PATH, f"{alias}.path") for sql in self.matches]
 
-  def in_files(self, alias: str = 'ti', missing: bool = True, reach: bool = True) -> List[str]:
-    """Whether the server found their file missing (`missing`), whether it sees their folder (`reach`)"""
+  def in_files(self, alias: str = 'ti', missing: bool = True, reach: bool = True, origin: bool = True) -> List[str]:
+    """
+    Whether the server found their file missing (`missing`), whether it sees their folder (`reach`), and where they
+    come from (`origin`: every list of clauses has it, as they all have in_files)
+    """
     clauses = []
+    if origin and self.origin == 'runs':
+      from .input_lineage import from_runs_sql
+      clauses.append(from_runs_sql(alias))
     if missing and self.missing == 'hide':
       clauses.append(f"{alias}.file_missing_since IS NULL")
     elif missing and self.missing == 'only':
@@ -808,6 +820,7 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
     filters.m_passes = True
   reads_meta = bool(filters.matches) or (bool(filters.meta_keys) and not filters.m_passes)
   narrow = filters.narrow('m')
+  from .input_lineage import from_runs_sql
   # bytewise: the common prefix of the smallest and largest paths is that of every path (not with a language's collation)
   columns = [
     f"(SELECT count(*) FROM m {where(narrow)}) AS total",
@@ -819,6 +832,8 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
     (f"(SELECT count(*) FROM m {where(filters.narrow('m', files=False) + filters.in_files('m', reach=False) + [filters.offline_sql('m')])}) AS offline"
      if filters.offline_sql('m') else "0 AS offline"),
     "(SELECT location FROM loc) AS location",
+    # the inputs made from runs among those the other filters keep: the Origin filter says how many
+    f"(SELECT count(*) FROM m {where(filters.narrow('m', files=False) + filters.in_files('m', origin=False) + [from_runs_sql('m')])}) AS from_runs",
   ]
   if with_folders:
     # at the root (''): '/data/a.png' is in '/data', a relative database's 'inputs/a.png' in 'inputs'
@@ -873,6 +888,8 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
     "missing": int(facets.get('missing') or 0),
     # how many match but are out of the server's reach (shown or not, see `reach` in InputFilters)
     "offline": int(facets.get('offline') or 0),
+    # how many were made from runs (input_edges), whether `origin` keeps only them or not
+    "from_runs": int(facets.get('from_runs') or 0),
     "root": root,
     "location": location,
     "here": int(facets.get('here') or 0) if with_folders else None,

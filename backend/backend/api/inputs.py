@@ -2,11 +2,12 @@
 The inputs of a project, that runs used or that were added before any run, for a project's Inputs tab (docs/design/inputs-and-collections.md).
 The rules are in backend/input_collections.py, the SQL in backend/input_catalog.py, thumbnails in backend/thumbnails.py.
 
-GET /api/v1/inputs?project=&q=&folder=&database=&meta=&live=1&missing=hide|show|only&unreachable=show|hide|only&sort=last_run|first_run|runs|path|path_desc|name|meta:<key>|meta_desc:<key>&limit=100&offset=0&facets=
+GET /api/v1/inputs?project=&q=&folder=&database=&meta=&live=1&missing=hide|show|only&unreachable=show|hide|only&origin=runs&sort=last_run|first_run|runs|path|path_desc|name|meta:<key>|meta_desc:<key>&limit=100&offset=0&facets=
 GET /api/v1/inputs?...&fields=id         only the ids of every input that matches (up to MAX_INPUTS), for "Select all matching"
 GET /api/v1/inputs/metadata-values?...&key=&search=   a key's values that contain the search, for a metadata facet's search
 POST /api/v1/inputs {project, inputs: [{database, path, metadata?}]}   adds inputs before any run (`qa inputs add`)
-GET /api/v1/inputs/<id>?project=         an input, with the project's latest runs on it, and its sidecar files
+GET /api/v1/inputs/<id>?project=         an input, with the project's latest runs on it, its sidecar files, and its
+                                         lineage: what it was made from, what was made from it
 GET /api/v1/inputs/<id>/thumbnail?project=&size=  a JPEG, 404 when no decoder reads the input, 422 when one failed on it
                                          (for files the server doesn't read: the preview the project's runs sent)
 PUT /api/v1/inputs/<id>/preview?project=          that preview, sent by `qa` and the SDK (backend/input_previews.py)
@@ -35,7 +36,7 @@ from ..access import can
 from ..access.policy import prefixes
 from .. import locations, projects
 from ..audit import audit
-from .. import input_files, input_previews
+from .. import input_files, input_previews, input_lineage
 from .auth import get_current_user, require_project_access, login_required, ingest_access
 from .files import readable_file
 from ..public_ids import resolves, ref_of
@@ -98,6 +99,10 @@ def filters_from_args() -> catalog.InputFilters:
   reach = request.args.get('unreachable') or 'show'
   if reach not in catalog.REACH_FILTERS:
     raise CollectionError(f"`unreachable` is one of: {', '.join(catalog.REACH_FILTERS)}")
+  # where inputs come from: `runs`, those made from runs (exported files saved as a collection, backend/input_lineage.py)
+  origin = request.args.get('origin') or None
+  if origin is not None and origin not in input_lineage.ORIGINS:
+    raise CollectionError(f"`origin` is one of: {', '.join(input_lineage.ORIGINS)}")
   return catalog.InputFilters(
     tokens=search_tokens(request.args.get('q')),
     folder=normalize_folder(request.args.get('folder')),
@@ -111,6 +116,7 @@ def filters_from_args() -> catalog.InputFilters:
     readable=readable_folders(),
     unreachable=input_files.unreachable_folders(),
     own=own_folders(),
+    origin=origin,
   )
 
 
@@ -290,10 +296,15 @@ def get_input(input_id):
   collections = [{"id": c['id'], "public_id": c.get('public_id'), "name": c['name'], "project": c['project'], "latest_version": c['latest_version'],
                   "versions": int(c['versions']), "in_latest": bool(c['in_latest'])}
                  for c in catalog.input_collections(input_id, prefixes(project_id), user_id)]
+  # lineage (backend/input_lineage.py): runs of projects the user doesn't read are hidden
+  made_from = input_lineage.made_from(input_id, lambda project: can('project.read', project),
+                                      lambda parent_id: input_seen_from(parent_id, project_id, scope)[0] is not None)
+  used_to_make = input_lineage.used_to_make(input_id, scope)
   return jsonify({**serialize_input(row, project_id), "runs": [serialize_run(r) for r in runs], "runs_limit": MAX_RUNS,
                   # `runs` is the list here: how many there are in all (Input's `runs`)
                   "runs_count": int(row.get('runs') or 0),
-                  "batches": batches, "collections": collections, "sidecars": sidecars_of(row)})
+                  "batches": batches, "collections": collections, "sidecars": sidecars_of(row),
+                  "made_from": made_from, "used_to_make": used_to_make})
 
 
 def input_seen_from(input_id: int, project_id: str, scope: List[str]):

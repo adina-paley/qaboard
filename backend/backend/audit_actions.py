@@ -144,6 +144,8 @@ ACTIONS = {
   'collection.create': Action("Saved a collection", 'collections', project=True),
   'collection.update': Action("Changed a collection", 'collections', project=True),
   'collection.version': Action("Saved a version of a collection", 'collections', project=True),
+  # the commit page's Export, saved as a collection: the files registered as inputs, with their lineage (backend/export_collections.py)
+  'collection.from_export': Action("Saved exported files of runs as a collection", 'collections', project=True),
   'collection.pin': Action("Pinned a collection", 'collections', project=True),
   'collection.unpin': Action("Unpinned a collection", 'collections', project=True),
   # Projects and namespaces (backend/projects.py)
@@ -244,7 +246,7 @@ NOT_AUDITED = {
   'storage.py:storage_preview': "read-only: what a deletion would delete",
   'admin_jobs.py:admin_estimate_job': "read-only: what a job would do",
   'admin_sign_in.py:admin_test_provider': "read-only: tries a sign-in provider's configuration",
-  'export_files.py:export_runs': "a download of files the caller can already read",
+  'export_files.py:export_runs': "a download of files the caller can already read (saved as a collection: collection.from_export)",
   'export_to_folder.py:export_to_folder': "copies runs the caller can read to a folder it shares",
   'integrations.py:gitlab_job': "read-only: a GitLab job's status",
   'integrations.py:github_workflow_run': "read-only: a GitHub workflow's status",

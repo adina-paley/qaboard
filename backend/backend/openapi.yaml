@@ -1531,6 +1531,101 @@ paths:
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
 
+  /exports:
+    post:
+      tags: [Runs]
+      operationId: exportRuns
+      summary: Export runs' files into a folder, maybe as a collection
+      description: >-
+        The commit page's Export: links or copies of runs' files matching a pattern, named with a template, gathered
+        in a folder (a new one, or one the caller chooses), with `0.export.csv` saying where each file comes from.
+        `/exports/preview` takes the same request and says what the export would do, without writing anything.
+        With `collection`, the exported files are then saved as a collection of the project: each file becomes an
+        input (its database is the export's folder), with a lineage edge to the run it comes from and the run's input
+        (`made_from` in `GET /inputs/{input_id}`). Copies only, and `collections.write` on the project. The
+        registration runs after the files are written: when it fails, the files stay and `collection` says why.
+      parameters:
+        - $ref: "#/components/parameters/project"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, runs, files]
+              properties:
+                project: {type: string}
+                runs:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id: {type: [string, integer], description: "The run's public id (or integer id)."}
+                      side: {type: string, enum: [new, reference]}
+                      fields: {type: object, description: "Values of the template's fields for this run (input, settings, side...)."}
+                      regions: {type: array, description: "Regions of interest to export as crops: [{name, x, y, w, h, unit, image_width, image_height, file, label, source}].", items: {type: object}}
+                files: {type: string, description: "A pattern, relative to the runs' folders.", example: "*.png"}
+                template: {type: string, example: "{input}__{settings}__{file}__{side}"}
+                separator: {type: string}
+                windows: {type: boolean, default: true}
+                type: {type: string, enum: [link, copy], default: link}
+                folder: {type: object, description: "`{name, id}` for a new folder, or `{path, id}`."}
+                sides: {type: object, description: "What the page shows: `{new: {project, commit, batch, filter, label}, reference: {...}}`."}
+                file_in_names: {type: [boolean, string]}
+                whole_files: {type: boolean, default: true}
+                folders: {type: boolean, default: true}
+                collection:
+                  type: object
+                  description: "Save the exported files as a collection (copies only)."
+                  required: [name]
+                  properties:
+                    name: {type: string, example: "sim/training"}
+                    description: {type: string}
+                    notes: {type: string, description: "The notes of version 1. Empty: where the files come from (commit, batch, filter, pattern, folder)."}
+                    shared: {type: boolean, default: false, description: "`false`: only its creator sees it; `true`: everyone on the project."}
+      responses:
+        "200":
+          description: >-
+            What was exported (the preview: what would be). With `collection`, the preview has `collection_check`
+            `{name, ref, shared, error, reason}` (`reason`: `forbidden`, `links_break`, `too_many_files`, `name_taken`),
+            and the export `collection`: `{id, public_id, name, project, ref, version, size, shared, nb_registered,
+            nb_new, nb_edges}`, or `{error, reason, name}` (`reason`: `name_taken`, `registration_failed`,
+            `nothing_exported`) with the files exported all the same.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  folder: {type: string}
+                  nb_files: {type: integer}
+                  nb_files_exported: {type: integer}
+                  mapping: {type: [string, "null"], description: "The CSV in the folder that says where each file comes from."}
+                  collection_check: {type: object}
+                  collection: {type: object}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: "Names used by several files, paths too long for Windows, or the collection's name is taken."}
+  /exports/preview:
+    post:
+      tags: [Runs]
+      operationId: previewExport
+      summary: What an export would do
+      description: The same request as `POST /exports`; nothing is written.
+      parameters:
+        - $ref: "#/components/parameters/project"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200": {description: "The plan: names, collisions, files already there, `copy_check`, `collection_check`."}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
   /inputs:
     get:
       tags: [Inputs]
@@ -1559,6 +1654,7 @@ paths:
         - {name: live, in: query, description: "`1` (default): hides the inputs whose runs were all deleted (inputs added without runs stay). `0`: all.", schema: {type: string, enum: ["0", "1"], default: "1"}}
         - {name: missing, in: query, description: "The inputs whose file the server found missing (`file_missing_since`): `hide` them (default), `show` them, or `only` them.", schema: {type: string, enum: [hide, show, only], default: hide}}
         - {name: unreachable, in: query, description: "The inputs not on the server: in no folder it reads (storage, data folders), or in a folder it found unmounted. Those in the caller's home folder (`QABOARD_HOME_FOLDERS`) never are. `show` them (default: scripts may run where the files are), `hide` them (the web app), or `only` them.", schema: {type: string, enum: [show, hide, only], default: show}}
+        - {name: origin, in: query, description: "`runs`: only the inputs made from runs (runs' files exported as a collection: a lineage edge to a run).", schema: {type: string, enum: [runs]}}
         - {name: sort, in: query, description: "`last_run`: the latest used first (default). `first_run`: the latest first used or added first. `runs`: the most runs first. `path`, `path_desc`: by full path. `name`: by file name. `meta:<key>`, `meta_desc:<key>`: by a key of the metadata, numbers (also written as text) in their order, then text, the inputs without the key last.", schema: {type: string, default: last_run}, example: "meta_desc:iso"}
         - {name: facets, in: query, description: "`1`: count `total`, `databases`, `folders` and `metadata`. Default: on the first page only. `folders`: `total`, `root`, `location`, `here` and `folders` only (`databases` and `metadata` are null): cheaper, for a tree that asks for the folders of each folder it opens. `metadata`: all but `folders` and `here`. With `folders` or `metadata`, `inputs` is empty: the counts only. Counting reads every matching input (its metadata is the slowest): clients that show the inputs first ask for pages with `0`, and for the counts apart.", schema: {type: string, enum: ["0", "1", folders, metadata]}}
         - {name: fields, in: query, description: "`id`: only the ids of every input that matches, not a page (see above).", schema: {type: string, enum: [id]}}
@@ -1579,6 +1675,7 @@ paths:
                   total: {type: [integer, "null"], description: "How many inputs match the filters (null without facets, or with `fields=id` when `too_many`)."}
                   missing: {type: [integer, "null"], description: "How many inputs match the other filters and have a missing file, shown or not (null without facets)."}
                   offline: {type: [integer, "null"], description: "How many inputs match the other filters and are not on the server (see `unreachable`), shown or not (null without facets)."}
+                  from_runs: {type: [integer, "null"], description: "How many inputs match the other filters and were made from runs (see `origin`), whether `origin` keeps only them or not (null without facets)."}
                   databases:
                     type: [array, "null"]
                     items: {type: object, properties: {database: {type: string}, count: {type: integer}}}
@@ -1783,6 +1880,27 @@ paths:
                             latest_version: {type: integer}
                             versions: {type: integer, description: "How many of its versions have the input."}
                             in_latest: {type: boolean}
+                      made_from:
+                        type: array
+                        description: >-
+                          What it was made from, the latest first: the source input, the run that made it, and
+                          `producer` (`output`, `project`, `commit`, `batch`, `configurations`, `file` in the run,
+                          `region` for crops, `side`, `export`). A run of a project the caller can't read is
+                          `{hidden: true, created_at}`.
+                        items:
+                          type: object
+                          properties:
+                            input: {type: [object, "null"], description: "`{id, public_id, database, path, full_path, name}`"}
+                            run: {type: [object, "null"], description: "`{id, public_id, project, commit, batch, deleted}`: null once the run is gone (`producer` still says what it was)."}
+                            producer: {type: object}
+                            created_at: {type: string, format: date-time}
+                            hidden: {type: boolean}
+                      used_to_make:
+                        type: object
+                        description: "The inputs made from it that the project has: how many, and the 5 latest."
+                        properties:
+                          count: {type: integer}
+                          inputs: {type: array, items: {type: object}}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}

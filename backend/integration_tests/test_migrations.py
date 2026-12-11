@@ -468,3 +468,19 @@ def test_commits_keep_a_latest_output_datetime_only_if_they_got_runs(alembic):
   alembic('downgrade', 'f3c5e7a9b1d4')
   assert sql("SELECT count(*) FROM ci_commits WHERE latest_output_datetime IS NULL") == [(0,)]
   alembic('upgrade', 'head')
+
+
+def test_input_edges(alembic):
+  """e7b3d9f1a5c2: the lineage of inputs, a new table; databases the app created have it already"""
+  def tables():
+    return {r[0] for r in sql("SELECT table_name FROM information_schema.tables WHERE table_name = 'input_edges'")}
+  alembic('downgrade', '204d9e088ffa')
+  assert tables() == set()
+  alembic('upgrade', 'head')
+  assert tables() == {'input_edges'}
+  indexes = {r[0] for r in sql("SELECT indexname FROM pg_indexes WHERE tablename = 'input_edges'")}
+  assert {'ix_input_edges_child_input_id', 'ix_input_edges_parent_input_id', 'ix_input_edges_output_id'} <= indexes
+  # created by the app, then stamped before it: upgrading again changes nothing
+  alembic('stamp', '204d9e088ffa')
+  alembic('upgrade', 'head')
+  assert tables() == {'input_edges'}

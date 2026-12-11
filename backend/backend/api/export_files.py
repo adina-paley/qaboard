@@ -13,7 +13,11 @@ With `windows` (the default), names must work on Windows: names that differ only
 paths, as Windows users see them (qaboard.compat.linux_to_windows), must be under 260 characters.
 
 The request: {project, runs: [{id, side, fields, regions}], files (a pattern), template, separator, windows, type
-(link|copy), folder: {name, id} or {path}, sides, file_in_names, whole_files, folders}.
+(link|copy), folder: {name, id} or {path}, sides, file_in_names, whole_files, folders, collection}.
+- `collection`: {name, description?, notes?, shared?}: the exported files are saved as a collection of the project, each
+  file an input with a lineage edge to its run (backend/export_collections.py, docs/design/export-to-collection.md).
+  Copies only. The preview says if it can (`collection_check`), the export answers `collection`: what was saved, or
+  {error, reason} with the files exported all the same.
 - `folders`: true (the default) exports the folders the pattern matches with the files in them, e.g. "dma_out": the
   folder is named with the template (its path is the {file}), and keeps its files' names and subfolders, e.g.
   "scenes_a__dma_out__new/frame_0.bin". Folders with files the pattern matches too (e.g. "**/*") export those files,
@@ -87,12 +91,15 @@ from backend.fs_utils import as_user, can_write, mkdir_shared, unix_identity, Un
 from backend.storage import check_storage_path, check_inside, UnsafePathError
 from backend.export_problems import Problems, DownloadError, MISSING, REFUSED, what_about, user_error
 from backend import buckets
+from backend import export_collections
 from backend.accounts import groups_known
+from backend.input_collections import CollectionError
 from ..models import Batch, Output
 from ..public_ids import parse_ref, id_of, ref_of
 from .. import integer_ids
 from ..config import qaboard_url
 from .auth import login_required, require_project_access
+from .inputs import current_user_info
 
 logger = logging.getLogger(__name__)
 
@@ -1090,8 +1097,12 @@ def create_folder(export_dir):
 
 
 def run_export(items, *, project_id, pattern, template, separator, windows, export_type, export_dir, key, dry_run, details, sides,
-               file_in_names=True, whole_files=True, folders=True):
-  """The plan (dry run), or the export. Returns the response's body"""
+               file_in_names=True, whole_files=True, folders=True, collection=None, user_id=None):
+  """
+  The plan (dry run), or the export. Returns the response's body.
+  `collection` (backend/export_collections.py CollectionSpec): saves the exported files as a collection, after
+  checking it can before anything is written (`collection_check`).
+  """
   created, ours = check_folder(export_dir)
   # the preview and the export plan the same way: the export is what was previewed
   plan = make_plan(items, pattern, template, separator, export_dir=None if created else export_dir, folder=export_dir, windows=windows,
@@ -1113,8 +1124,13 @@ def run_export(items, *, project_id, pattern, template, separator, windows, expo
     result["download_error"] = too_much_to_download(result["nb_downloads"], result["download_bytes"], result["download_max"])
     if not dry_run:
       raise ExportError(result["download_error"], 413)
+  if collection is not None:
+    result["collection_check"] = export_collections.check(collection, project_id, export_type, len(plan['files']), user_id)
   if dry_run:
     return result
+  if collection is not None and result["collection_check"]["error"]:
+    check = result["collection_check"]
+    raise ExportError(check["error"], export_collections.REFUSALS.get(check["reason"], 400))
   if export_type == 'copy' and result["copy_check"]["folder_error"]:
     raise ExportError(f"Copies are made as you, and your account ({g.actor.user.user_name}) can't write in {export_dir}. "
                       "Export links, or into a folder you can write in.", 403)
@@ -1149,7 +1165,14 @@ def run_export(items, *, project_id, pattern, template, separator, windows, expo
   except Exception as e:
     db_session.rollback()
     logger.warning("Could not track the export %s: %s", export_dir, e)
+  # the exported files, as a collection: in its own transaction, the files stay whatever happens
+  saved = None
+  if collection is not None:
+    saved = export_collections.save(collection, project_id=project_id, items=items, exported=exported, export_dir=export_dir,
+                                    user_id=user_id, export_id=export_id, details=details) if exported else \
+            {"error": "Nothing was exported: no collection was saved.", "reason": "nothing_exported", "name": collection.name}
   return {
+    **({"collection": saved} if saved is not None else {}),
     **result,
     "export_id": export_id,
     "nb_files_exported": len(exported),
@@ -1272,6 +1295,8 @@ def export_runs():
     windows = body.get('windows', True) is not False
     folders = body.get('folders', True) is not False
     parse_template(template)
+    # saved as a collection (backend/export_collections.py)
+    collection = export_collections.parse(body.get('collection'))
     first = next((i.output for i in items if i.side == 'new'), items[0].output)
     export_dir, key = export_folder(body, g.user['user_name'], project_id, first.batch.ci_commit)
     details = {
@@ -1290,8 +1315,11 @@ def export_runs():
     }
     return jsonify(run_export(items, project_id=project_id, pattern=pattern, template=template, separator=separator, windows=windows,
                               export_type=export_type, export_dir=export_dir, key=key, dry_run=dry_run, details=details, sides=sides,
-                              file_in_names=file_in_names, whole_files=whole_files, folders=folders))
+                              file_in_names=file_in_names, whole_files=whole_files, folders=folders, collection=collection,
+                              user_id=current_user_info()[1] if collection is not None else None))
   except ExportNameError as e:
     return jsonify({"error": str(e)}), 400
+  except CollectionError as e:
+    return jsonify({"error": str(e), "reason": e.reason}), e.status
   except ExportError as e:
     return jsonify({"error": str(e)}), e.status

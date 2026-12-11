@@ -340,6 +340,12 @@ Design: `docs/design/inputs-and-collections.md`.
   tick, ranges), tied to the facets' counts. The web app could send `only` once facets count like it matches (any
   case, wildcards). Values that are lists or mappings match patterns by their JSON text, written differently by
   Python and PostgreSQL. [S, API]
+- Exported files saved as a collection (`backend/export_collections.py`) live in the export's folder: deleting the
+  export (Storage usage → Exports, or by hand) leaves the collection with missing files, found by thumbnails and
+  "Check files". Storage usage doesn't say that an export backs a collection, nor refuses to delete it. [S, behaviour]
+- Lineage (`input_edges`) is written only by "Save as a collection" in the Export dialog: `qaboard.inputs.add(...,
+  derived_from=)` (`docs/data-plan.md`) isn't built, so scripts that make derived data can't record where it came
+  from yet. [M, API]
 - Batches filter on what the entrypoint's `metadata()` returns now, `qaboard.inputs.find()` on what the server
   stored from earlier runs and registrations: they differ until runs send the new metadata. [S, behaviour]
 - Sidecar rules are per site (`QABOARD_INPUT_SIDECARS`), not per project: a project with its own conventions needs
