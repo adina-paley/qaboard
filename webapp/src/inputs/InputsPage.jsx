@@ -20,12 +20,12 @@ import {
 
 import { Link } from "../router";
 import { useSelected, updateSelected } from "../selection";
-import { useUrlText, useSiteConfig } from "../hooks";
+import { useUrlText, useSiteConfig, useSharedPaths } from "../hooks";
 import { errorMessage } from "../api/http";
 import { is_typing } from "../components/HelpSheet";
 import { usePageTitle, join_title, project_name } from "../pageTitle";
 import {
-  inputsQuery, inputQuery, inputs_filters_from_query, inputs_defaults, inputs_sorts, folder_from, foldersQuery, folder_children, in_folder,
+  inputsQuery, inputQuery, inputs_filters_from_query, inputs_defaults_of, inputs_sorts, folder_from, foldersQuery, folder_children, in_folder,
   meta_sort, parse_meta_sort, sort_label, facetsQuery,
   database_label, collection_path, pretty_name, collectionQuery, fetchMatchingIds, filters_key, full_path,
   max_collection_inputs, selection_provenance, stringify_meta, describe_meta,
@@ -536,10 +536,13 @@ const InputsPage = () => {
   const { project, query } = useSelected();
   const { docs_root } = useSiteConfig();
   usePageTitle(join_title('Inputs', project_name(project)));
-  const filters = inputs_filters_from_query(query);
+  // where people don't open the server's folders, it reaches none of their inputs: no "not on the server" filter, and
+  // no "Check files", which looks for them on the server's disk
+  const shared_paths = useSharedPaths();
+  const filters = inputs_filters_from_query(query, { shared_paths });
   const setFilters = (changes, { replace = false } = {}) => updateSelected(changes, {
     replace,
-    defaults: { ...inputs_defaults, meta: '', live: '1', input: '', annotated: '' },
+    defaults: { ...inputs_defaults_of({ shared_paths }), meta: '', live: '1', input: '', annotated: '' },
   });
   const setMissing = missing => setFilters({ missing });
   const setUnreachable = unreachable => setFilters({ unreachable });
@@ -553,8 +556,9 @@ const InputsPage = () => {
       event.preventDefault();
       search_box.current?.focus();
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    // "/" searches the inputs here, before the command palette (it opens on "/" elsewhere, and finds inputs too)
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
   // Three requests, each shown when it's there: the inputs by pages (0.1 s), how many match and where (their count and
@@ -716,9 +720,9 @@ const InputsPage = () => {
           <Tooltip content="Leave out the inputs whose runs were all deleted" placement="bottom">
             <Switch role="switch" aria-checked={filters.live} checked={filters.live} onChange={e => setLive(e.target.checked)} label="Hide inputs whose runs were deleted"/>
           </Tooltip>
-          <Tooltip content="Whether the files of the inputs that match are still there: those deleted are hidden, until their file is back or a run uses them. Folders that look unmounted are skipped." placement="bottom">
+          {shared_paths && <Tooltip content="Whether the files of the inputs that match are still there: those deleted are hidden, until their file is back or a run uses them. Folders that look unmounted are skipped." placement="bottom">
             <Button icon="search-template" text="Check files" loading={check.running} disabled={!count && !hidden_count} onClick={check.start}/>
-          </Tooltip>
+          </Tooltip>}
         </div>
 
         <CheckFilesStatus check={check} onShowMissing={() => setMissing('only')}/>
@@ -747,7 +751,7 @@ const InputsPage = () => {
             text={`${offline_count.toLocaleString()} hidden: not on the server`}
             title={`${not_on_server_why} Show them too`}
           />}
-          {filters.unreachable === 'show' && <Tag minimal icon="eye-open" onRemove={() => setUnreachable('hide')} title={not_on_server_why}>
+          {filters.unreachable === 'show' && shared_paths && <Tag minimal icon="eye-open" onRemove={() => setUnreachable('hide')} title={not_on_server_why}>
             {offline_count > 0 ? `with ${offline_count.toLocaleString()} not on the server` : 'with those not on the server'}
           </Tag>}
           {filtered && <Button variant="minimal" size="small" icon="filter-remove" text="Clear filters" onClick={clearFilters}/>}
@@ -808,7 +812,7 @@ const InputsPage = () => {
               onOpen={openViewer}
               meta={tile_meta}
               badge={input_badges}
-              onCheckFiles={check.running ? undefined : check.start}
+              onCheckFiles={check.running || !shared_paths ? undefined : check.start}
             />
           </>}
 

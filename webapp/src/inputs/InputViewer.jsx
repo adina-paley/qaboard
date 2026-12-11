@@ -3,7 +3,7 @@
 import { Fragment, Suspense, lazy, useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import styled from "styled-components";
-import { AnchorButton, Button, Checkbox, Classes, Colors, Icon, Overlay2, Spinner, Tag } from "@blueprintjs/core";
+import { AnchorButton, Button, Checkbox, Classes, Colors, Icon, Overlay2, SegmentedControl, Spinner, Tag } from "@blueprintjs/core";
 import { DateTime } from "luxon";
 
 import { Link } from "../router";
@@ -12,11 +12,12 @@ import { is_typing } from "../components/HelpSheet";
 import { path_segment, stringify_query } from "../selection";
 import { inputQuery, input_name, input_file_url, thumbnail_url, is_browser_image, full_path, collection_path, pretty_name, in_repository, input_git_labels } from "./api";
 import { CopyPathButtons } from "./CopyPaths";
-import { thumbnail_retry, no_preview_reasons } from "./InputGrid";
+import { thumbnail_retry, no_preview_words, not_read_here } from "./InputGrid";
 import { ref } from '../publicIds';
 import { NonIdealState } from "../components/states";
 import { useAnnotationEditor } from "./useAnnotationEditor";
 import { AnnotationsPanel } from "./AnnotationsPanel";
+import { useSharedPaths } from "../hooks";
 
 const InputImage = lazy(() => import("./InputImage"));
 
@@ -82,6 +83,18 @@ const Shell = styled.div`
   }
   .qa-viewer-image > * {
     width: 100%;
+  }
+  /* the input, or an image that comes with it */
+  .qa-viewer-pictures {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    min-height: 0;
+  }
+  .qa-viewer-switcher {
+    max-width: 100%;
+    overflow-x: auto;
   }
   .qa-viewer-arrow.${Classes.BUTTON} {
     flex: none;
@@ -203,28 +216,59 @@ const useImageStatus = url => {
 
 // Why there is no preview, in the server's words when it says (a folder it doesn't read, a file it doesn't find...)
 const NoPreview = ({ input, url }) => {
+  const shared_paths = useSharedPaths();
   const [problem, setProblem] = useState(null);
   useEffect(() => {
     let alive = true;
     if (url) thumbnail_retry(url, 0).then(answer => alive && !answer.retry && setProblem(answer));
     return () => { alive = false; };
   }, [url]);
-  const [title] = no_preview_reasons[problem?.reason] ?? ['No preview'];
   const about_format = !problem || problem.reason === 'no_thumbnail';
+  const [title, why] = no_preview_words(problem, { shared_paths });
   return <NonIdealState
     className={Classes.DARK}
-    icon={about_format ? 'media' : 'lock'}
+    icon={about_format || not_read_here(problem, { shared_paths }) ? 'media' : 'lock'}
     title={about_format ? 'No preview' : title}
     description={about_format
       ? <>The server has no decoder for this file{input.path?.includes('.') ? ` (.${input.path.split('.').pop()})` : ''}. Sites add decoders for their formats: see <em>Thumbnails</em> in the admin docs.</>
-      : problem.error ?? no_preview_reasons[problem.reason]?.[1] ?? `The server answered HTTP ${problem.status ?? '?'}.`}
+      : why}
   />;
 };
 
 // The file when browsers decode its format and it loads, else the server's preview
-// editing: the image viewer's props for the annotations (useAnnotationEditor). onPreview(preview): whether the image
-// shown is the server's preview rather than the file (annotations are in the file's pixels: a preview is converted)
+// The images that come with it (a raw's .bmp or .png, by the site's sidecar rules): the viewer switches to them
+export const image_sidecars = sidecars => (sidecars ?? []).filter(file => is_browser_image(file.name));
+const the_input = '';
+
+// editing: the image viewer's props for the annotations (useAnnotationEditor), on the input itself only: a sidecar's
+// pixels aren't the input's
 const InputPicture = ({ project, input, editing, onPreview }) => {
+  const { data } = useQuery(inputQuery(project, ref(input)));
+  const images = image_sidecars(data?.sidecars);
+  const [shown, setShown] = useState(the_input);
+  const sidecar = images.find(file => file.name === shown);
+  const picture = sidecar
+    ? <Suspense fallback={<Spinner size={32}/>}>
+      <InputImage key={sidecar.url} syncKey={`input-${input.id}`} image={{ url: sidecar.url, label: sidecar.name, href: sidecar.url }}/>
+    </Suspense>
+    : <InputFile project={project} input={input} editing={editing} onPreview={onPreview}/>;
+  if (images.length === 0) return picture;
+  return <div className="qa-viewer-pictures">
+    <SegmentedControl
+      size="small"
+      aria-label="Image shown"
+      className="qa-viewer-switcher"
+      value={sidecar ? sidecar.name : the_input}
+      onValueChange={setShown}
+      options={[{ label: input_name(input), value: the_input }, ...images.map(file => ({ label: file.name, value: file.name }))]}
+    />
+    {picture}
+  </div>;
+};
+
+// onPreview(preview): whether the image shown is the server's preview rather than the file (annotations are in the
+// file's pixels: a preview is converted)
+const InputFile = ({ project, input, editing, onPreview }) => {
   const browser_image = is_browser_image(input.path);
   const file = browser_image ? input_file_url(project, input) : null;
   const file_status = useImageStatus(file);
@@ -377,6 +421,8 @@ export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexC
   const input = item_at(index);
   // the input's annotations: drawn and edited in the image viewer, listed in the panel
   const annotations = useAnnotationEditor({ project, input });
+  // where people don't open the server's folders, it doesn't read their inputs: no file to open
+  const shared_paths = useSharedPaths();
   const has_previous = index > 0;
   const has_next = index < count - 1;
   const previous = () => has_previous && onIndexChange(index - 1);
@@ -432,7 +478,7 @@ export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexC
         <span style={{ flex: 1 }}/>
         {!!onToggleSelected && input && <Checkbox style={{ margin: 0 }} checked={!!selected} onChange={() => onToggleSelected(index)} label="Selected"/>}
         {input && <CopyPathButtons paths={[full_path(input)]} variant="minimal"/>}
-        {input && !in_repository(input) && <AnchorButton icon="download" text="File" variant="minimal" href={input_file_url(project, input)} target="_blank" rel="noopener noreferrer" title="Open the input's file"/>}
+        {input && shared_paths && !in_repository(input) && <AnchorButton icon="download" text="File" variant="minimal" href={input_file_url(project, input)} target="_blank" rel="noopener noreferrer" title="Open the input's file"/>}
       </header>
       <div className="qa-viewer-body">
         <div className="qa-viewer-main">
