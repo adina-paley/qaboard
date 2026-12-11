@@ -599,7 +599,7 @@ def busy_response():
 @app.route("/api/v1/inputs/<ref:input_id>/thumbnail", methods=['GET'])
 @resolves(TestInput, 'input_id')
 def input_thumbnail(input_id):
-  from ..thumbnails import thumbnail_of, is_cached, Busy, DecodeFailed
+  from ..thumbnails import thumbnail_of, is_cached, Busy, DecodeFailed, THUMBNAILS_VERSION
   path, project_id, error, row = input_path(input_id)
   if error:
     # a file the server doesn't read (in the repository, not in the storage...): what the project's runs sent of it
@@ -641,7 +641,8 @@ def input_thumbnail(input_id):
       if len(sizes_unknown) > 10_000:
         sizes_unknown.clear()
       sizes_unknown.add(tried)
-  etag = hashlib.sha1(f"{path}:{stat.st_mtime_ns}:{size}".encode()).hexdigest()
+  # thumbnails.THUMBNAILS_VERSION: browsers don't keep thumbnails made differently before (e.g. not rotated by EXIF)
+  etag = hashlib.sha1(f"{THUMBNAILS_VERSION}:{path}:{stat.st_mtime_ns}:{size}".encode()).hexdigest()
   if etag in request.if_none_match and not decode:
     response = make_response('', 304)
   else:

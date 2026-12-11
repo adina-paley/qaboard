@@ -111,6 +111,10 @@ def extension(path: str) -> str:
   return ('.' + name.rsplit('.', 1)[-1].lower()) if '.' in name else ''
 
 
+# Part of the disk cache's keys and of the thumbnails' ETags (api/inputs.py): changed when thumbnails of the same file
+# change. 2: EXIF orientation applied (with_pillow), so that thumbnails made before don't mix with rotated ones.
+THUMBNAILS_VERSION = 2
+
 # The key of PIL images' `info` where decoders give the input's full size, (width, height), as shown
 SIZE_INFO = 'qaboard_size'
 # EXIF orientations that swap width and height (transposed, rotated by 90 or 270 degrees)
@@ -317,7 +321,7 @@ class DiskCache:
   def key(self, path: str, mtime_ns: int, size: int) -> Path:
     # a new decoder (a site's, installed later) may read what none did: it's another key
     decoders_installed = ",".join(name for name, _ in site_decoders())
-    digest = hashlib.sha1(f"1|{decoders_installed}|{path}|{mtime_ns}|{size}".encode()).hexdigest()
+    digest = hashlib.sha1(f"{THUMBNAILS_VERSION}|{decoders_installed}|{path}|{mtime_ns}|{size}".encode()).hexdigest()
     return self.root / digest[:2] / f"{digest}.jpg"
 
   def get(self, file: Path):
