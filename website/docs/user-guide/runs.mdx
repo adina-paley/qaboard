@@ -5,12 +5,35 @@ sidebar_label: Runs across commits
 description: Find your trainings and experiments whatever their commit, compare their curves on the same plots, pick the best, and open any run against any other.
 ---
 The **Runs** page lists a project's runs whatever their commit, by experiment: where your trainings from this week
-are, which run of a sweep is the best and what it used, how today's run compares with Tuesday's. Projects whose code
-[creates runs](/docs/log-from-code) (a training loop, a notebook) have it in the sidebar, under **History**.
+are, which run of a sweep is the best and what it used, how today's run compares with Tuesday's. It's for projects
+whose code [creates runs](/docs/log-from-code) as it goes, like a training loop or a notebook: open **Runs** in the
+project's sidebar, under **Trends**.
+
+<details>
+<summary>No Runs in the sidebar?</summary>
+
+The sidebar shows **Runs** once a run started from code (`qaboard.start_run()`, also [`qa upload`](/docs/upload-results)
+and code [written for W&B](/docs/from-wandb) or [MLflow](/docs/from-mlflow)) has reached the project's server, or
+when the project [makes it its home](#home), then first. In projects whose runs all come from `qa run`, neither the
+sidebar nor the <kbd>Ctrl</kbd> <kbd>K</kbd> search offers it.
+
+The page is there for every project all the same: open `/<project>/runs` in the web app's address, or **All the runs
+of …, across commits** above a batch's [logged series](/docs/user-guide/other-viewers#compare-logged-series). It lists
+the runs people started themselves; the CI's are [hidden](#experiments) until you ask for them.
+
+</details>
 
 :::caution[Experimental]
 The Runs page is new, like `qaboard.start_run()`: its layout, its columns and the options in its address may change.
 :::
+
+<Shot
+  id="runs/experiments"
+  callouts={[
+    {anchor: 'tree', label: 'The experiments, folded by their slashes'},
+    {anchor: 'plots', label: 'What every run logged, on the same plots'},
+  ]}
+/>
 
 ## Find your experiment {/* #experiments */}
 On the left, the project's **experiments** form a tree: the names your code gives them, folded by their slashes.
@@ -43,9 +66,13 @@ The table drives the plots:
 - **Tick rows** to plot only them (<kbd>Space</kbd> on the focused row). Their best values are those in bold.
   **Plot every run shown** brings back the others.
 
+<Shot id="runs/hover-curves" />
+
 **Group by** a parameter (e.g. `lr`) gives each of its values a color, and splits the table in groups. Pick
 **Mean and range** to draw each group as one line, the mean of its runs, with a band from the lowest to the highest:
 what a learning rate gives over several seeds, rather than what one seed gave.
+
+<Shot id="runs/mean-and-range" />
 
 <details>
 <summary>Which runs are plotted</summary>
@@ -88,16 +115,27 @@ viewer, as on its commit's page. <kbd>Esc</kbd> or the browser's Back closes it.
 - **Open on the commit page** goes to the run's commit, filtered to the run (and compared with the other run): its
   logs, its attempts, the batch's other views.
 
+<Shot id="runs/compare" />
+
+Below its curves, the run's **Logged media**: what it logged at its steps, like predictions on validation images, next
+to the other run's at the same step. The filmstrip button follows one sample over the whole training
+([logged media](/docs/user-guide/other-viewers#logged-media)).
+
+<Shot id="runs/media-evolution" />
+
 ### Get its checkpoints, its configuration and its links {/* #files */}
 The run's tabs have what you need to use it, past its curves:
 
 - **Files**: its checkpoints and models first (`.pt`, `.ckpt`, `.safetensors`, `.onnx`, `.h5`... and what is in a
   *checkpoints/* folder), each with **Download**, its path on the shared storage, and the Python code that loads it.
-  Then its other files, and its folder. The summary above the tabs links its first checkpoints.
+  Then its other files, and its folder. The summary above the tabs links its first checkpoints. On a server whose
+  storage you don't open from your computer, e.g. in the cloud, you copy the folder's link instead of paths.
 - **Configuration**: what it ran with, the configurations given to `start_run()` and the parameters it logged.
   **Copy as JSON** to run it again with changes.
 - **Links**: the pages the run links to (its model card, its dataset, a dashboard), the links of the project's
   **Integrations** menu filled for the run's commit, and the commit's artifacts.
+
+<Shot id="runs/checkpoints" />
 
 Training code that saves its checkpoints in the run's folder and logs its links gets all of this without setting
 anything up: see [files](/docs/log-from-code#artifacts) and [links](/docs/log-from-code#links).
@@ -118,8 +156,11 @@ the run open in it, and `qa runs "<address>" --json` from a shell. To load a che
 
 ```python
 run = qb.runs("<the page's address, with the run open>")[0]
-state = torch.load(run.output_dir / "checkpoints/best.pt", map_location="cpu")
-``` See [results from Python](/docs/apis).
+state = torch.load(run.local_path("checkpoints/best.pt"), map_location="cpu")
+```
+
+`run.local_path()` gives the file in the run's folder where the storage is mounted, and otherwise downloads it once.
+See [results in scripts](/docs/apis#runs-in-scripts).
 
 ## Make it the project's home {/* #home */}
 For projects that train, open the project on its runs rather than its commits: in *qaboard.yaml*,
@@ -138,3 +179,15 @@ away, under it.
 - **Pin a set of runs as a milestone**, to make it a reference with a name and notes.
 - **Sort across every run**: sorting orders the runs loaded, the latest first. Open a level, or shorten the time
   window, to sort the runs you care about.
+
+<Cards>
+  <Card title="Logged series and media" to="/docs/user-guide/other-viewers#logged-series" eyebrow="User guide">
+    The curves and the samples of one run on its card, next to its reference run's.
+  </Card>
+  <Card title="Log from your code" to="/docs/log-from-code" eyebrow="Project integration">
+    What your training code calls to get its runs here: experiments, series by epoch, media, checkpoints, links.
+  </Card>
+  <Card title="Deep learning" to="/docs/deep-learning" eyebrow="Project integration">
+    From a training to a release: evaluate the model on your test set, commit after commit, and gate it in CI.
+  </Card>
+</Cards>

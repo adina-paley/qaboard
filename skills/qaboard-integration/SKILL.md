@@ -22,7 +22,8 @@ Do the integration right rather than fast: the people reviewing results will liv
   then on the commit you started from, with your local changes); without a server you can still integrate: results
   stay in `output/`, and `qa` says why. `qa --offline` keeps them there on purpose: use it while trying things out.
 - **Pick the storage with `qa doctor`**: once `qaboard.yaml` exists, its "Server sees the storage" check says whether
-  the server reads the `storage` folder; if not, `QA_STORAGE=upload qa doctor` says whether it accepts the files
+  the server reads the `storage` folder (a server without a shared storage reads none: its "Results storage" check is
+  then an error); if not, `QA_STORAGE=upload qa doctor` says whether it accepts the files
   over HTTP (`storage: upload` in `qaboard.yaml`). Don't keep a `storage` the server doesn't read: runs would show
   without their files.
 - **Install**: `pip install qaboard` (or `uv add qaboard`), on Python 3.11 or newer. The project's requirements file should list it.
@@ -43,8 +44,17 @@ Do the integration right rather than fast: the people reviewing results will liv
   - **Training loops and notebooks** don't fit a wrapper: create the run from the code itself with
     `qaboard.start_run()` (experimental), `run.log({...}, step=...)` at each step (log `epoch` too, with
     `start_run(x={"val/*": "epoch"})` to plot validation metrics by it), `run.log_metrics()` at the end
-    (https://samsung.github.io/qaboard/docs/log-from-code). Evaluate the trained model with a `run()` that takes the
-    model id as a tuning parameter (https://samsung.github.io/qaboard/docs/deep-learning).
+    (https://samsung.github.io/qaboard/docs/log-from-code). Name experiments `<area>/<question>`
+    (`experiment="backbone/lr-sweep"`), seeds in `configs`, and save checkpoints under
+    `run.output_dir / "checkpoints"`: the web app's Runs page lists them. Evaluate the trained model with a `run()`
+    that takes the model id as a tuning parameter (https://samsung.github.io/qaboard/docs/deep-learning).
+    Trainings on machines without network: `start_run(share="later")`, then `qa sync <run folder>` from a machine
+    that reaches the server; runs whose server was away are kept to send the same way
+    (https://samsung.github.io/qaboard/docs/log-from-code#send-later).
+    Code that already logs with Weights & Biases or MLflow needs no rewrite: `python -m qaboard.integrations.wandb
+    train.py` (its `define_metric(step_metric="epoch")` plots by epoch;
+    https://samsung.github.io/qaboard/docs/from-wandb), or `MLFLOW_TRACKING_URI=qaboard: python train.py`
+    (`QABOARD_MLFLOW_X=epoch` plots by epoch; https://samsung.github.io/qaboard/docs/from-mlflow).
 
 ## 1. Create the files
 `qa init` writes a commented `qaboard.yaml` and `qa/main.py`; prefer editing those to writing from scratch. Minimal

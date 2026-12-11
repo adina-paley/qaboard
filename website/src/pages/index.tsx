@@ -158,9 +158,9 @@ const ENTRY_POINTS: EntryPoint[] = [
     title: 'Send your project’s results',
     text: (
       <>
-        Wrap your code with <code>qa</code>, step by step. Your integration decides what the web app shows: your
-        metrics and targets, the viewer each output needs, batches on your cluster and in CI, tuning, a quality gate
-        (experimental).
+        Wrap your code with <code>qa</code>, step by step, or log from your training loop. Your integration decides
+        what the web app shows: your metrics and targets, the viewer each output needs, batches on your cluster and in
+        CI, tuning, a quality gate (experimental).
       </>
     ),
     to: '/docs/introduction',
@@ -600,6 +600,22 @@ const DETAILS: Detail[] = [
     text: 'Every configuration of a sweep, one metric against another: see which ones sit on the efficient frontier.',
     media: <Shot id="tuning/frontier" caption="" />,
     fit: 'left',
+  },
+  {
+    title: 'Which parameter does it',
+    text: 'Color a sweep’s parameter sets by one metric, here the halos’ edge overshoot, and follow the worst lines to the values they share.',
+    media: <Shot id="tuning/parallel-coordinates" caption="" />,
+  },
+  {
+    title: 'Trainings next to the commits',
+    text: 'Runs you start from your training code, with what they logged on the same plots: hover one to bring its curves forward. Experimental.',
+    media: <Shot id="runs/hover-curves" caption="" />,
+  },
+  {
+    title: 'Seeds as one line',
+    text: 'Group a sweep’s runs by learning rate: each value’s mean, with the range its seeds span around it.',
+    media: <Shot id="runs/mean-and-range" caption="" />,
+    fit: 'top',
   },
   {
     title: 'The file’s own values',

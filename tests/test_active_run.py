@@ -32,6 +32,8 @@ class FakeServer:
   Answers POST /api/v1/output/, PATCH /api/v1/output/<id>/progress and PUT /api/v1/output/<id>/files/<path> like
   QA-Board (backend/api/outputs.py), and keeps the requests, and the files it was sent in `files`.
   - uploads=False: a server that doesn't accept files
+  - shared_folders=False: a server without a storage shared with runs (storage.shared_folders): it refuses runs that
+    say where they saved their files (400 no_shared_storage)
   - file_errors: {path: [(status, body), ...]}: what it answers to the next requests for a file, before accepting it
   - end_errors: [(status, body) or (status, body, headers), ...]: what it answers to the next requests that end a
     run, before accepting one. E.g. maintenance(): the server is in maintenance (backend/backend/maintenance.py)
@@ -60,7 +62,7 @@ class FakeServer:
   - rate_limits: [body, ...]: the next requests that would create the run are refused like backend/limits.py does,
     429 rate_limited with the body ({error, limit, per, retry_after}) and its Retry-After
   """
-  def __init__(self, progress_status=200, output_status=200, output_error=None, port=0, uploads=True, file_errors=None, end_errors=None,
+  def __init__(self, progress_status=200, output_status=200, output_error=None, port=0, uploads=True, shared_folders=True, file_errors=None, end_errors=None,
                local_changes_level=None, bucket_min_size=None, bucket_errors=None, plan_errors=None, bucket_max_size=None,
                part_min_size=None, part_size=4, part_page=2, parts_errors=None, input_preview=None, public_id='runpublicidqqqqq',
                client_ids=True, known=False, refuse_public_id=False, hide_integer_ids=False, rate_limits=None):
@@ -128,6 +130,9 @@ class FakeServer:
             return self.answer(429, limited, {'Retry-After': str(limited['retry_after'])})
           if body.get('storage') == 'upload' and not uploads:
             return self.answer(400, {'error': "This server doesn't accept uploaded files.", 'reason': 'uploads_disabled'})
+          if body.get('storage') != 'upload' and body.get('output_directory') and not shared_folders:
+            return self.answer(400, {'error': "This QA-Board server has no storage shared with runs: they send it their files. "
+                                              "Set `storage: upload` in qaboard.yaml (or QA_STORAGE=upload).", 'reason': 'no_shared_storage'})
           sent_public_id = body.get('public_id') if client_ids and server.public_id else None
           if sent_public_id is not None and refuse_public_id and sent_public_id != server.run_public_id:
             return self.answer(400, {'error': "public_id must be 16 characters of a-z and 2-7, not only digits, and not another run's.", 'reason': 'invalid_public_id'})
@@ -612,6 +617,26 @@ with qb.start_run(input="train/coco-mini") as run:
     # without an input, the run is named after its script: here there is none
     self.assertEqual(server.outputs()[0]['input_path'], 'run')
 
+  def test_a_server_without_a_shared_storage(self):
+    """storage.shared_folders off: the server refuses runs saved in a folder, and says to send the files instead"""
+    server = self.server(shared_folders=False)
+    result = self.python(server=server)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn("the server refused the run", result.stderr)
+    self.assertIn("has no storage shared with runs", result.stderr)
+    # what to do about it, not the fix of servers that don't take files
+    self.assertIn("Set `storage: upload` in qaboard.yaml (or QA_STORAGE=upload)", result.stderr)
+    self.assertNotIn("QABOARD_UPLOAD_ROOT", result.stderr)
+    self.assertIn("not sent, the server refused it", result.stderr)
+    # QA_STORAGE wins over qaboard.yaml
+    result = self.python(server=server, QA_STORAGE=str(self.storage))
+    self.assertIn("Unset QA_STORAGE, or set QA_STORAGE=upload", result.stderr)
+    # sent, the files are taken
+    result = self.python(server=server, QA_STORAGE='upload')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn("refused", result.stderr)
+    self.assertIn('model.onnx', server.files)
+
 
 class TestWhenTheServerIsAway(ActiveRunTestCase):
   """Logging never fails, or waits, because of the server: the files have everything."""
@@ -753,6 +778,117 @@ with qb.start_run(input="train/coco-mini") as run:
     result = self.python(server=server, code="import qaboard as qb\nrun = qb.start_run(share=False)\nassert run.url is None and run.server is None\nrun.finish()")
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(server.requests, [])
+
+
+class TestSendLater(ActiveRunTestCase):
+  """The server was away for the whole run, or refused it: `qa sync <folder>` sends it later (qaboard/unsent.py)."""
+  def qa(self, *args, cwd=None, **env):
+    from tests.environment import outside_ci
+    environ = outside_ci()
+    environ.update({'PYTHONPATH': str(ROOT), 'HOME': str(self.home), 'XDG_CONFIG_HOME': str(self.home), 'QABOARD_IGNORE_SITE': '1', 'QA_USER': 'alice', **env})
+    return subprocess.run([sys.executable, '-m', 'qaboard', *args], cwd=cwd or self.project, env=environ, capture_output=True, text=True, timeout=120)
+
+  def test_a_run_the_server_never_heard_of_is_sent_later(self):
+    result = self.python(server='http://127.0.0.1:9')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    run_dir = self.shared_dir()
+    self.assertIn(f"To send it later: qa sync {run_dir}", result.stderr)
+    # its address is known already: the run chose its public id
+    address = result.stderr.split('It will be at ', 1)[1].split()[0]
+    self.assertIn('filter=id%3A', address)
+    record = json.loads((run_dir / '.qaboard/unsent.json').read_text())
+    self.assertEqual((record['reason'], record['payload']['is_pending'], record['payload']['metrics']['mAP']), ('the server was away', False, 0.41))
+    # the record isn't one of the run's outputs
+    self.assertNotIn('.qaboard/unsent.json', json.loads((run_dir / 'manifest.outputs.json').read_text()))
+
+    listed = self.qa('--dryrun', 'sync', str(run_dir))
+    self.assertEqual(listed.returncode, 0, listed.stderr)
+    self.assertIn('would be sent to http://127.0.0.1:9 (the server was away', listed.stdout)
+
+    server = self.server()
+    # from another folder: qa sync doesn't need the project
+    sent = self.qa('sync', '--server', server.url, str(self.storage), cwd=self.home)
+    self.assertEqual(sent.returncode, 0, sent.stderr + sent.stdout)
+    finished, = server.outputs()
+    self.assertEqual((finished['is_pending'], finished['metrics']['mAP'], finished['data']['params']['optimizer']), (False, 0.41, 'adamw'))
+    self.assertEqual(finished['output_directory'], str(run_dir))
+    self.assertEqual(f"id:{finished['public_id']}", parse_qs(urlsplit(address).query)['filter'][0])
+    self.assertIn(f"sent: {server.url}/kitefin/detector/commit/{self.commit}", sent.stdout)
+    self.assertFalse((run_dir / '.qaboard/unsent.json').exists())
+    again = self.qa('sync', '--server', server.url, str(run_dir))
+    self.assertEqual(again.returncode, 0, again.stderr)
+    self.assertIn('Nothing to send', again.stderr)
+    self.assertEqual(len(server.outputs()), 1)
+
+  def test_refused_runs_are_sent_once_allowed(self):
+    refusing = self.server(output_status=403, output_error={'error': 'You need the developer role to send results to kitefin/detector.', 'reason': 'missing_role'})
+    result = self.python(server=refusing)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertIn('To send it later: qa sync', result.stderr)
+    # once given the role: to the same server, by default
+    still = self.qa('sync', str(self.storage))
+    self.assertEqual(still.returncode, 1, still.stdout)
+    self.assertIn('You need the developer role', still.stderr)
+    self.assertTrue((self.shared_dir() / '.qaboard/unsent.json').is_file())
+
+  def test_a_run_that_reached_the_server_leaves_nothing_to_send(self):
+    server = self.server()
+    result = self.python(server=server)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertNotIn('qa sync', result.stderr)
+    self.assertFalse((self.shared_dir() / '.qaboard/unsent.json').exists())
+
+  def test_offline_runs_meant_for_the_web_app(self):
+    # a machine without network: QA_OFFLINE=1, and share=True says the run is for the web app
+    code = TRAINING.replace('summary={"val/loss": "min"})', 'summary={"val/loss": "min"}, share=True)')
+    server = self.server()
+    result = self.python(server=server, code=code, QA_OFFLINE='1')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(server.requests, [])
+    self.assertIn('To send it later: qa sync', result.stderr)
+    sent = self.qa('sync', str(self.storage), QABOARD_URL=server.url)
+    self.assertEqual(sent.returncode, 0, sent.stderr)
+    self.assertEqual(server.outputs()[-1]['metrics']['mAP'], 0.41)
+
+  def test_share_later(self):
+    # a cluster without network: the run doesn't try the server, and is kept to send
+    code = TRAINING.replace('summary={"val/loss": "min"})', 'summary={"val/loss": "min"}, share="later")')
+    server = self.server()
+    result = self.python(server=server, code=code)
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(server.requests, [])
+    self.assertIn('To send it later: qa sync', result.stderr)
+    self.assertEqual(json.loads((self.shared_dir() / '.qaboard/unsent.json').read_text())['reason'], 'kept to send later')
+    sent = self.qa('sync', str(self.storage))
+    self.assertEqual(sent.returncode, 0, sent.stderr)
+    self.assertEqual(server.outputs()[-1]['metrics']['mAP'], 0.41)
+    wrong = self.python(server=server, code='import qaboard as qb\nqb.start_run(share="sometimes")')
+    self.assertIn('is True, False or "later"', wrong.stderr)
+
+  def test_runs_that_send_their_files(self):
+    (self.project / 'qaboard.yaml').write_text("project:\n  name: kitefin/detector\n  url: git@example.com:kitefin/detector.git\n")
+    git(self.project, 'commit', '-q', '-am', 'No storage')
+    commit = git(self.project, 'rev-parse', 'HEAD')
+    result = self.python(server='http://127.0.0.1:9')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    server = self.server()
+    # by default, the project's output/ folder
+    sent = self.qa('sync', '--server', server.url)
+    self.assertEqual(sent.returncode, 0, sent.stderr)
+    self.assertIn(f"sent: {server.url}/kitefin/detector/commit/{commit}", sent.stdout)
+    started, finished = server.outputs()
+    self.assertEqual((started['is_running'], started['storage'], finished['is_pending'], finished['metrics']['mAP']), (True, 'upload', False, 0.41))
+    self.assertEqual(started['public_id'], finished['public_id'])
+    # the files before the end, all of them but the record
+    kinds = [method for method, path, *_ in server.requests if method == 'PUT' or path.rstrip('/') == '/api/v1/output']
+    self.assertEqual((kinds[0], kinds[-2], kinds[-1]), ('POST', 'PUT', 'POST'))
+    from qaboard.conventions import run_dir_in_commit
+    run_dir = self.project / run_dir_in_commit('@alice| lr-sweep', 'linux' if os.name != 'nt' else 'windows', ['resnet50', {'lr': 0.001}], {}, 'train/coco-mini', Path('.'), {})
+    local = {file.relative_to(run_dir).as_posix(): file.read_bytes() for file in run_dir.rglob('*') if file.is_file()}
+    self.assertEqual(server.files, local)
+    for name in ('log.txt', 'series.jsonl', 'metrics.json', 'checkpoints/last.pt', 'model.onnx'):
+      self.assertIn(name, server.files)
+    self.assertFalse((run_dir / '.qaboard/unsent.json').exists())
 
 
 class TestLifecycle(ActiveRunTestCase):
