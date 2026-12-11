@@ -1,5 +1,6 @@
 // The commit page's Export, saved as a collection (docs/design/export-to-collection.md), against a mocked API: the
-// dialog switches to copies, prefills where the files come from, previews the collection and links to it.
+// dialog switches to copies, prefills where the files come from, previews the collection (its name checked apart,
+// GET /collections/name-check) and links to it.
 import { test, expect } from '@playwright/test';
 
 const project = 'group/repo';
@@ -27,7 +28,7 @@ const plan = body => ({
     { to: 'scenes_tunnel.png', run: 2, item: 1, side: 'new', file: 'flatmap.png', region: null, exists: false },
   ],
   ...(body.type === 'copy' ? { copy_check: { user: 'alice', groups_known: true, nb_checked: 2, unreadable: [], folder_error: null } } : {}),
-  ...(body.collection ? { collection_check: { name: body.collection.name, ref: body.collection.name, shared: body.collection.shared, error: null, reason: null } } : {}),
+  ...(body.collection ? { collection_check: { name: body.collection.name ?? null, ref: body.collection.name ?? null, shared: !!body.collection.shared, error: null, reason: null } } : {}),
 });
 
 test('exports runs\' files as a collection', async ({ page }) => {
@@ -36,6 +37,7 @@ test('exports runs\' files as a collection', async ({ page }) => {
   page.on('pageerror', error => errors.push(error.message));
   await page.addInitScript(() => localStorage.setItem('qaboard.release-notes.last-seen', '9999-12-31'));
   const exports = [];
+  const previews = [];
   await page.route('**/api/**', route => {
     const { pathname } = new URL(route.request().url());
     const answers = {
@@ -46,7 +48,14 @@ test('exports runs\' files as a collection', async ({ page }) => {
       '/api/v1/collections': { collections: [], can_create: true, can_share: true },
     };
     if (pathname.startsWith('/api/v1/commit/')) return route.fulfill({ json: commit('a'.repeat(40)) });
-    if (pathname === '/api/v1/exports/preview') return route.fulfill({ json: plan(route.request().postDataJSON()) });
+    if (pathname === '/api/v1/exports/preview') {
+      previews.push(route.request().postDataJSON());
+      return route.fulfill({ json: plan(route.request().postDataJSON()) });
+    }
+    if (pathname === '/api/v1/collections/name-check') {
+      const name = new URL(route.request().url()).searchParams.get('name');
+      return route.fulfill({ json: { name, ref: name, available: true, error: null, reason: null } });
+    }
     if (pathname === '/api/v1/exports') {
       const body = route.request().postDataJSON();
       exports.push(body);
@@ -64,9 +73,13 @@ test('exports runs\' files as a collection', async ({ page }) => {
   const step = dialog.getByRole('region', { name: 'Save as a collection' });
   await step.getByText('Save the exported files as a collection').click();
   await expect(step.getByLabel('Notes for version 1')).toHaveValue(/^Exported from group\/repo, commit aaaaaaaa, batch simulator, filter "scenes": flatmap\.png\.$/);
+  await expect(dialog.getByText(/Then saved as the collection/)).toHaveCount(0);
+  await expect.poll(() => previews.at(-1)?.collection).toEqual({});
   await step.getByLabel('Collection name').fill('sim/training');
   await step.getByRole('radio', { name: 'Everyone on the project' }).click();
   await expect(dialog.getByText(/Then saved as the collection/)).toContainText('sim / training');
+  // the name and who sees it aren't part of the preview: it's not planned again
+  expect(previews.every(body => !body.collection || Object.keys(body.collection).length === 0)).toBe(true);
   await page.screenshot({ path: test.info().outputPath('export-collection-dialog.png'), fullPage: false });
 
   await dialog.getByRole('button', { name: 'Export 2 files as a collection' }).click();

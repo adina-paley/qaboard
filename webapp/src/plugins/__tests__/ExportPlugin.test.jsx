@@ -445,9 +445,17 @@ describe('ExportPlugin', () => {
     await waitFor(() => expect(usePrefsStore.getState().exportLast.p).toMatchObject({ layout: 'by-side', template: '{side}/{input}__{settings}__{file}__{region}', files: 'debug/*/out.png', settings_keys: null, file_in_names: 'auto' }));
   });
 
+  // the collection's name is checked apart from the preview (GET /collections/name-check)
+  const name_check = (url, taken = []) => {
+    const name = new URL(url, 'http://x').searchParams.get('name');
+    return json({ name, ref: name, available: !taken.includes(name), reason: taken.includes(name) ? 'name_taken' : null,
+      error: taken.includes(name) ? `p already has a collection named ${name}.` : null });
+  };
+
   it('saves the exported files as a collection: copies, with where they come from', async () => {
-    const check = body => body.collection ? { collection_check: { name: body.collection.name, ref: body.collection.name, shared: body.collection.shared, error: null, reason: null } } : {};
+    const check = body => body.collection ? { collection_check: { name: body.collection.name ?? null, ref: null, shared: false, error: null, reason: null } } : {};
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (url.startsWith('/api/v1/collections/name-check')) return name_check(url);
       if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: true });
       if (url.startsWith('/api/v1/exports/preview')) return json({ ...plan({ type: 'copy' }), ...check(JSON.parse(init.body)), copy_check: { user: 'alice', nb_checked: 2, unreadable: [], folder_error: null } });
       if (url.startsWith('/api/v1/exports')) return json({ ...plan({ type: 'copy' }), nb_files_exported: 4, export_id: 7, mapping: '0.export.csv', skipped: [], nb_skipped: 0,
@@ -463,26 +471,38 @@ describe('ExportPlugin', () => {
     expect(within(step).getByLabelText('Notes for version 1')).toHaveValue('Exported from p, commit abc, batch default, filter "scenes": debug/*/out.png.');
     // a name first
     expect(await screen.findByRole('button', { name: 'Export 4 files as a collection' })).toBeDisabled();
+    await waitFor(() => expect(previews(fetch).at(-1)).toMatchObject({ type: 'copy', collection: {} }));
+    const planned = previews(fetch).length;
     fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: ' sim / training ' } });
-    await waitFor(() => expect(previews(fetch).at(-1)).toMatchObject({ type: 'copy', collection: { name: 'sim / training', shared: false, notes: expect.stringContaining('Exported from p') } }));
+    fireEvent.change(within(step).getByLabelText(/^Description/), { target: { value: 'flat maps' } });
+    fireEvent.change(within(step).getByLabelText('Notes for version 1'), { target: { value: 'from the simulator' } });
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.includes('/api/v1/collections/name-check') && url.includes('name=sim+%2F+training'))).toBe(true));
     expect(await screen.findByText(/Then saved as the collection/)).toHaveTextContent('sim / training');
+    // typing the name, the description or the notes doesn't plan the export again (past the preview's debounce)
+    await act(() => new Promise(resolve => setTimeout(resolve, 600)));
+    expect(previews(fetch)).toHaveLength(planned);
     await moreOptions();
     expect(screen.getByRole('radio', { name: 'Links' })).toBeDisabled();
     const button = await screen.findByRole('button', { name: 'Export 4 files as a collection' });
     await waitFor(() => expect(button).toBeEnabled());
     fireEvent.click(button);
     const result = await screen.findByRole('region', { name: 'Last export' });
+    const [, init] = fetch.mock.calls.find(([url]) => url.startsWith('/api/v1/exports?'));
+    expect(JSON.parse(init.body).collection).toEqual({ name: 'sim / training', description: 'flat maps', notes: 'from the simulator', shared: false });
     expect(await within(result).findByRole('link', { name: 'sim / training' })).toHaveAttribute('href', '/p/collections/c0ffee');
     expect(result).toHaveTextContent('qaboard.collections.get("sim/training")');
+    // the copies were forced: the next export starts with the user's own choice
+    await waitFor(() => expect(usePrefsStore.getState().exportLast.p).toBeDefined());
+    expect(usePrefsStore.getState().exportLast.p.type).toBeUndefined();
   });
 
   it("says why an export can't be saved as a collection, and that the files are there when saving failed", async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
-      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: false });
+      if (url.startsWith('/api/v1/collections/name-check')) return name_check(url, ['taken']);
+      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: true });
       if (url.startsWith('/api/v1/exports/preview')) {
         const body = JSON.parse(init.body);
-        const taken = body.collection?.name === 'taken';
-        return json({ ...plan({ type: 'copy' }), ...(body.collection ? { collection_check: { name: body.collection.name, error: taken ? 'p already has a collection named taken: pick another name.' : null, reason: taken ? 'name_taken' : null } } : {}) });
+        return json({ ...plan({ type: 'copy' }), ...(body.collection ? { collection_check: { name: null, error: null, reason: null } } : {}) });
       }
       if (url.startsWith('/api/v1/exports')) return json({ ...plan({ type: 'copy' }), nb_files_exported: 4, mapping: '0.export.csv', skipped: [], nb_skipped: 0,
         collection: { error: 'The files are exported, but QA-Board could not save them as a collection: boom', reason: 'registration_failed' } });
@@ -491,11 +511,9 @@ describe('ExportPlugin', () => {
     open();
     const step = await screen.findByRole('region', { name: 'Save as a collection' });
     fireEvent.click(within(step).getByRole('switch', { name: 'Save the exported files as a collection' }));
-    // developers share collections: others save personal ones
-    expect(within(step).getByRole('radio', { name: 'Everyone on the project' })).toBeDisabled();
     fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: 'taken' } });
-    expect(await within(step).findByText('p already has a collection named taken: pick another name.')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /as a collection/ })).toBeDisabled();
+    expect(await within(step).findByText('p already has a collection named taken.')).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /as a collection/ })).toBeDisabled();
     fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: 'free' } });
     const button = await screen.findByRole('button', { name: 'Export 4 files as a collection' });
     await waitFor(() => expect(button).toBeEnabled());
@@ -504,6 +522,34 @@ describe('ExportPlugin', () => {
     expect(await within(result).findByText('Not saved as a collection')).toBeInTheDocument();
     expect(result).toHaveTextContent('4 files exported');
     expect(result).toHaveTextContent('could not save them as a collection: boom');
+  });
+
+  it('says files already in the folder keep an export from being a collection', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
+      if (url.startsWith('/api/v1/collections/name-check')) return name_check(url);
+      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: true });
+      if (url.startsWith('/api/v1/exports/preview')) return json({ ...plan({ type: 'copy' }), ...(JSON.parse(init.body).collection ? { collection_check: { name: null, reason: 'files_exist',
+        error: "2 of these files are already in the folder: a collection's files are never replaced, its versions keep pointing at them. Export into a new folder." } } : {}) });
+      return json({});
+    });
+    open();
+    const step = await screen.findByRole('region', { name: 'Save as a collection' });
+    fireEvent.click(within(step).getByRole('switch', { name: 'Save the exported files as a collection' }));
+    fireEvent.change(within(step).getByLabelText('Collection name'), { target: { value: 'free' } });
+    expect(await screen.findByText(/2 of these files are already in the folder/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Export 4 files as a collection' })).toBeDisabled());
+  });
+
+  it('offers collections to the developers of the project only, who add inputs to it', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: false });
+      if (url.startsWith('/api/v1/exports/preview')) return json(plan());
+      return json({});
+    });
+    open();
+    const step = await screen.findByRole('region', { name: 'Save as a collection' });
+    await waitFor(() => expect(within(step).getByRole('switch', { name: 'Save the exported files as a collection' })).toBeDisabled());
+    expect(step).toHaveTextContent("adds them to p's inputs: only its developers can");
   });
 
   // a zip: the browser downloads it itself, from a form submitted into a hidden frame

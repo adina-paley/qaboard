@@ -481,8 +481,8 @@ const ExportDialog = ({
   const batch_dir = (batch_dir_url ?? '').slice(2);
   const batch_output_fs = extract_drive_and_folder(linux_to_windows(batch_dir));
   const path_is_same_fs = !!folder_path && are_on_same_filesystem(linux_to_windows(folder_path), batch_output_fs);
-  // zips aren't on the server's storage: no collection there
-  const as_collection = collection.enabled && !is_zip;
+  // zips aren't on the server's storage: no collection there. Developers only (CollectionStep)
+  const as_collection = collection.enabled && !is_zip && can_share !== false && can_create !== false;
   // zips have copies: there's nothing to link to; links break when runs are cleaned up: collections are of copies
   const type = is_zip || as_collection || (folder_mode === 'path' && !path_is_same_fs) ? 'copy' : (settings.type ?? 'link');
   const provenance = export_provenance({ project, commit: new_commit_id, batch: selected_batch_new, filter: filter_batch_new, files: path, nb_crops: crops_enabled ? nb_regions : 0 });
@@ -504,8 +504,11 @@ const ExportDialog = ({
       new: { project, commit: new_commit_id, batch: selected_batch_new, filter: filter_batch_new ?? '', label: plan.labels.new },
       ...(has_reference ? { reference: { project: ref_project ?? project, commit: ref_commit_id, batch: selected_batch_ref, filter: filter_batch_ref ?? '', label: plan.labels.reference } } : {}),
     },
-    ...(as_collection && collection.name.trim() && !name_problem(collection.name) ? { collection: collection_request({ ...collection, provenance }) } : {}),
+    // saved as a collection: the preview checks all but its name (checked apart, below), so that typing the name, the
+    // description or the notes doesn't plan the export again. The export sends it whole (collection_body)
+    ...(as_collection ? { collection: {} } : {}),
   };
+  const collection_body = as_collection && collection.name.trim() && !name_problem(collection.name) ? collection_request({ ...collection, provenance }) : null;
   const key = signature(JSON.stringify(body));
   // a zip is named with the export's id: the same zip keeps it (downloading it again), other settings get a new one
   const settings_key = signature(JSON.stringify({ ...body, folder: { ...body.folder, id: null } }));
@@ -526,6 +529,15 @@ const ExportDialog = ({
   });
   const is_current = preview.data && !preview.isPlaceholderData && debounced_key === key;
   const p = can_preview ? preview.data : null;
+  // the collection's name: whether it's taken, a light request of its own
+  const debounced_name = useDebounced(collection_body?.name ?? null, 300);
+  const name_check = useQuery({
+    queryKey: ['collection-name', project, debounced_name],
+    queryFn: async ({ signal }) => (await http.get('/api/v1/collections/name-check', { params: { project, name: debounced_name }, signal, background: true })).data,
+    enabled: isOpen && as_collection && !!debounced_name && debounced_name === collection_body?.name,
+    gcTime: 60 * 1000,
+    retry: false,
+  });
   const checking = can_preview && (!is_current || preview.isFetching);
 
   // the names, as colored parts: the server's when it listed the files, else an example from the pattern
@@ -591,14 +603,16 @@ const ExportDialog = ({
   // files runs keep in their project's bucket are downloaded, up to a limit per export. In a zip, all files count
   const downloads = is_zip ? null : bucket_downloads(p, type);
   const zip_error = is_zip ? p?.limit?.error : null;
-  // the collection: a name, and nothing the server refuses (a name taken, too many files...)
-  const collection_ready = !as_collection || (!!body.collection && !collection_problem(p?.collection_check));
+  // the collection: a name nobody took, and nothing the server refuses (too many files, files already there...)
+  const collection_ready = !as_collection || (!!collection_body && name_check.data?.available === true && name_check.data?.name === collection_body.name
+    && !!p?.collection_check && !collection_problem(p.collection_check));
   const can_export = can_preview && is_current && !preview.isFetching && !preview.error && p && p.nb_files > 0 && p.nb_collisions === 0 && !(p.nb_too_long > 0) && finding.length === 0 && !copy_check?.folder_error && !downloads?.error && !zip_error && collection_ready;
   const done = (data, export_type) => {
     track('export_start', { as_collection, export_type, n_runs: data.nb_runs, n_files: data.nb_files_exported ?? data.nb_files, n_failed: data.nb_failed ?? 0, layout: layout_of(naming.template, naming.separator), windows: naming.windows, crops: data.nb_crops ?? 0, crop_sources: crops_enabled ? crop_sources.join(',') : '', sides: both ? 'both' : plan.side }, { project_id: project });
     // the next export starts with these settings. Which settings names say depends on the runs: the next export
-    // picks what it needs (presets keep them, for scripts that expect them)
-    setLast(project, saved_settings({ ...settings, settings_keys: null, files: path, ...(is_zip ? {} : { type }) }));
+    // picks what it needs (presets keep them, for scripts that expect them). A collection's copies are forced: the
+    // user's own choice is kept
+    setLast(project, saved_settings({ ...settings, settings_keys: null, files: path, ...(is_zip ? {} : { type: as_collection ? settings.type : type }) }));
   };
   // the browser downloads the zip itself, with its progress; what the server refuses shows here
   const downloadZip = request => {
@@ -615,7 +629,7 @@ const ExportDialog = ({
       return;
     }
     setExporting(true);
-    http.post('/api/v1/exports', body, { params: { project } })
+    http.post('/api/v1/exports', collection_body ? { ...body, collection: collection_body } : body, { params: { project } })
       .then(({ data }) => {
         if (data.collection?.id) queryClient.invalidateQueries({ queryKey: ['collections'] });
         if (data.nb_files_exported === 0 && data.nb_failed > 0)
@@ -852,8 +866,8 @@ const ExportDialog = ({
       {as_collection && collection_problem(p.collection_check) && p.collection_check.reason !== 'name_taken' && <Callout intent="danger" icon="folder-close" title="Can't save it as a collection" style={{ marginBottom: 8 }}>
         {p.collection_check.error}
       </Callout>}
-      {as_collection && p.collection_check && !p.collection_check.error && <p className={Classes.TEXT_MUTED} style={{ marginBottom: 6 }}>
-        Then saved as the collection <strong>{pretty_name(p.collection_check.name)}</strong> ({p.collection_check.shared ? 'everyone on the project' : 'only you'}): {plural(p.nb_files, 'input')}, each made from its run's input.
+      {as_collection && collection_body && p.collection_check && !p.collection_check.error && <p className={Classes.TEXT_MUTED} style={{ marginBottom: 6 }}>
+        Then saved as the collection <strong>{pretty_name(collection_body.name)}</strong> ({collection_body.shared ? 'everyone on the project' : 'only you'}): {plural(p.nb_files, 'input')}, each made from its run's input.
       </p>}
       {copy_check && <CopyCheck check={copy_check} folder={p.folder} onFix={update} fixes={[
         !(folder_mode === 'path' && !path_is_same_fs) && { text: 'Export links instead', fix: { type: 'link' } },
@@ -1010,7 +1024,7 @@ const ExportDialog = ({
           </Step>
 
           {!is_zip && <CollectionStep project={project} value={collection} onChange={updateCollection} provenance={provenance} can_share={can_share} can_create={can_create}
-            check={as_collection && is_current ? p?.collection_check : null}/>}
+            name_check={as_collection && name_check.data?.name === collection_body?.name ? name_check.data : null}/>}
 
           <Button variant="minimal" size="small" icon={more ? 'chevron-down' : 'chevron-right'} onClick={() => setMore(!more)} aria-expanded={more}>
             More options{changed > 0 && <Tag minimal round style={{ marginLeft: 6 }}>{changed} changed</Tag>}
