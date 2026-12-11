@@ -158,6 +158,9 @@ active (the sets seen are per user).
   are kept as they were saved, so an input whose size changed since doesn't block new versions.
 - A crop's `fact` (the box it came from) must be a box on that input in a set the user sees from the project: it's
   stored by its public id. The region is a copy: versions stay immutable when the box later moves.
+- These are regions of an existing input (no new file). Crops cut out of runs' images by the commit page's export to a
+  collection are new files, registered as new inputs with their lineage (`docs/rfcs/input-facts.md`, "Two kinds of
+  crops"): they have no `region`.
 - `GET /collections/<id>/inputs` and `/collections/resolve` return `region`; the SDK's `CollectionInput.region` has it.
 - The web app keys members by `member_key` (`<id>@x,y,w,h`) for selection and editing, sends them back with
   `member_of` (`{input, region}`), and shows a crop by an SVG viewBox over the input's thumbnail (the 1024 px one when
