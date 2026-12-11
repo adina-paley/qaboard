@@ -1,42 +1,89 @@
-// Annotations of inputs (docs/design/annotations.md, milestone 2): rectangles on inputs, in groups named like paths
-// ("af-team/train-patches", personal ones "~alice/sandbox"), with labels, fields and their history.
-// The API is backend/backend/api/input_annotations.py, documented in backend/backend/openapi.yaml.
-// Edits send the version they saw: 409 `stale_version` answers the current annotation (`annotation`).
+// Annotations of inputs: boxes on inputs, with labels and a note, in sets named like paths ("review/flare"), with their
+// history. On the server they are facts about inputs in sets (docs/rfcs/input-facts.md): a box is a fact whose
+// `region` is the box, whose `key` is its main label and whose `value` holds its other labels and a note. The API is
+// backend/backend/api/input_facts.py, documented in backend/backend/openapi.yaml.
+//
+// In the web app, an annotation is the box as the image viewer and the panel use it: {id, group, input, x, y, w, h,
+// image_width, image_height, labels, note, ...}; the conversion is here (from_fact, fact_changes). Sets are "groups"
+// in the code, like the groups of regions of the image viewer's providers, and "sets" in what users read.
+// Edits send the version they saw: 409 `stale_version` answers the current fact (`fact`).
 import { queryOptions } from "@tanstack/react-query";
 
 import { http } from "../api/http";
 import { max_name_length } from "./api";
 
 
+// -- Facts and annotations
+
+// A box's labels: its key (the main one), then its value's
+const labels_of_fact = fact => [fact?.key, ...(Array.isArray(fact?.value?.labels) ? fact.value.labels : [])].filter(Boolean);
+
+// The server's fact => the app's annotation. Its set and input are named by `set_id` and `input_id` (with their public
+// ids next to them; servers that hide integer ids send the public ones there, as the sets' `id`).
+export const from_fact = fact => {
+  if (!fact || typeof fact !== 'object') return fact;
+  const region = fact.region ?? {};
+  return {
+    ...fact,
+    group: fact.set_id ?? fact.group,
+    input: fact.input_id ?? fact.input,
+    x: region.x, y: region.y, w: region.w, h: region.h,
+    image_width: region.image_width ?? null, image_height: region.image_height ?? null,
+    labels: labels_of_fact(fact),
+    note: typeof fact.value?.note === 'string' ? fact.value.note : '',
+  };
+};
+// kept for the tests and callers that read annotations from older answers
+export const normalize_annotation = from_fact;
+
+// A set as the app uses it: `personal` while it isn't shared
+export const from_set = set => set && typeof set === 'object' ? { ...set, personal: set.shared === false } : set;
+
+// An annotation's labels and note => the fact's key and value: the first label is the key ('' without labels)
+export const key_value = ({ labels = [], note = '' } = {}) => {
+  const [key = '', ...rest] = clean_labels(labels);
+  const text = String(note ?? '').trim();
+  const value = { ...(rest.length ? { labels: rest } : {}), ...(text ? { note: text } : {}) };
+  return { key, value: Object.keys(value).length ? value : null };
+};
+
+// What PATCH /facts/<id> takes for changes of {x, y, w, h, labels, note}. `base`: the annotation they apply to, for the
+// labels and note sent together (the server keeps what isn't sent of key and value, but value is one object)
+export const fact_changes = (changes, base = {}) => {
+  const body = {};
+  const region = Object.fromEntries(['x', 'y', 'w', 'h'].filter(k => k in changes).map(k => [k, changes[k]]));
+  if (Object.keys(region).length) body.region = region;
+  if ('labels' in changes || 'note' in changes) {
+    Object.assign(body, key_value({ labels: changes.labels ?? base.labels ?? [], note: 'note' in changes ? changes.note : base.note ?? '' }));
+  }
+  return body;
+};
+
+
 // -- Queries
 
-// The server names an annotation's group and input by `group_id` and `input_id` (with their public ids next to them;
-// servers that hide integer ids send the public ones there, as the groups' `id`). The app reads `group` and `input`.
-export const normalize_annotation = a => a && typeof a === 'object'
-  ? { ...a, group: a.group_id ?? a.group, input: a.input_id ?? a.input }
-  : a;
-
-// {groups: [Group], can_create, can_share, my_teams}: the groups seen from the project (its own, its ancestors', the
-// user's personal ones). `my_teams` ([{id, name}]) are the QA-Board groups the user can give a group to.
+// {groups: [Set], can_create, can_share}: the sets seen from the project (its own and its ancestors' shared sets, the
+// user's personal ones)
 export const annotationGroupsQuery = (project, { archived = false } = {}) => queryOptions({
-  queryKey: ['annotation-groups', project, { archived: !!archived }],
+  queryKey: ['fact-sets', project, { archived: !!archived }],
   queryFn: async ({ signal }) => {
-    const data = (await http.get('/api/v1/annotation-groups', { params: { project, archived: archived ? 1 : 0 }, signal })).data;
-    return { ...data, groups: data?.groups ?? [] };
+    const data = (await http.get('/api/v1/fact-sets', { params: { project, archived: archived ? 1 : 0 }, signal })).data;
+    return { ...data, groups: (data?.sets ?? []).map(from_set) };
   },
   enabled: !!project,
   staleTime: 60 * 1000,
 });
 
-// {annotations: [Annotation], groups: [Group], image_width, image_height}: an input's annotations, in the groups seen
-// from the project, and the input's size when the server knows it (annotations are in its pixels)
-export const inputAnnotationsKey = (input_id, project) => ['input-annotations', String(input_id), project ?? null];
+// {annotations: [Annotation], groups: [Set], image_width, image_height}: an input's boxes, in the sets seen from the
+// project, and the input's size when the server knows it (boxes are in its pixels)
+export const inputAnnotationsKey = (input_id, project) => ['input-facts', String(input_id), project ?? null];
 export const inputAnnotationsQuery = (input_id, project) => queryOptions({
   queryKey: inputAnnotationsKey(input_id, project),
   queryFn: async ({ signal }) => {
-    const data = (await http.get(`/api/v1/inputs/${input_id}/annotations`, { params: { project }, signal })).data;
+    const data = (await http.get(`/api/v1/inputs/${input_id}/facts`, { params: { project }, signal })).data;
     return {
-      annotations: (data?.annotations ?? []).map(normalize_annotation), groups: data?.groups ?? [],
+      // boxes only: facts about the whole input (later) aren't drawn
+      annotations: (data?.facts ?? []).filter(f => f?.region).map(from_fact), groups: (data?.sets ?? []).map(from_set),
       image_width: data?.image_width ?? null, image_height: data?.image_height ?? null,
     };
   },
@@ -44,21 +91,23 @@ export const inputAnnotationsQuery = (input_id, project) => queryOptions({
   staleTime: 30 * 1000,
 });
 
-// {changes: [{version, action, changed_by, changed_at, before, after}]}, the latest first
+// {changes: [{version, action, changed_by, changed_at, before, after}]}, the latest first, `before` and `after` as
+// annotations ({x, y, w, h, labels, note}).
 // `version`: the annotation's, so that the history follows its changes. `project`: where it's seen from (every request
-// says it: a team edits its group of a parent project from a subproject it reads, without reading the parent)
+// says it: a set of a parent project is written from a subproject, without reading the parent)
 export const annotationHistoryQuery = (id, version, project) => queryOptions({
-  queryKey: ['annotation-history', id, version ?? null, project ?? null],
-  queryFn: async ({ signal }) => (await http.get(`/api/v1/annotations/${id}/history`, { params: { project: project || undefined }, signal })).data?.changes ?? [],
+  queryKey: ['fact-history', id, version ?? null, project ?? null],
+  queryFn: async ({ signal }) => ((await http.get(`/api/v1/facts/${id}/history`, { params: { project: project || undefined }, signal })).data?.changes ?? [])
+    .map(change => ({ ...change, before: change.before ? from_fact(change.before) : null, after: change.after ? from_fact(change.after) : change.after })),
   // not for annotations being created
   enabled: is_saved_id(id),
   staleTime: 30 * 1000,
 });
 
-// [{label, count}]: the labels of a group, for the autocomplete
+// [{label, count}]: the labels of a set, for the autocomplete
 export const groupLabelsQuery = (group_id, q = '', project) => queryOptions({
-  queryKey: ['annotation-labels', group_id, q.trim(), project ?? null],
-  queryFn: async ({ signal }) => (await http.get(`/api/v1/annotation-groups/${group_id}/labels`, { params: { q: q.trim() || undefined, project: project || undefined }, signal })).data?.labels ?? [],
+  queryKey: ['fact-labels', group_id, q.trim(), project ?? null],
+  queryFn: async ({ signal }) => (await http.get(`/api/v1/fact-sets/${group_id}/labels`, { params: { q: q.trim() || undefined, project: project || undefined }, signal })).data?.labels ?? [],
   enabled: group_id !== undefined && group_id !== null,
   staleTime: 60 * 1000,
 });
@@ -66,32 +115,37 @@ export const groupLabelsQuery = (group_id, q = '', project) => queryOptions({
 
 // -- Changes: they answer what the server saved. `project`: the project they're made from (see annotationHistoryQuery)
 
-export const createAnnotation = async (input_id, { group, x, y, w, h, labels, fields, method = 'manual', image_width, image_height }, project) =>
-  normalize_annotation((await http.post(`/api/v1/inputs/${input_id}/annotations`, {
-    group, x, y, w, h, labels: labels ?? [], fields: fields ?? {}, method,
-    image_width: image_width ?? undefined, image_height: image_height ?? undefined, project: project || undefined,
+export const createAnnotation = async (input_id, { group, x, y, w, h, labels, note, method = 'manual', image_width, image_height }, project) =>
+  from_fact((await http.post(`/api/v1/inputs/${input_id}/facts`, {
+    set: group,
+    region: { x, y, w, h, ...(image_width && image_height ? { image_width, image_height } : {}) },
+    ...key_value({ labels, note }),
+    method,
+    project: project || undefined,
   })).data);
-// changes: some of {x, y, w, h, labels, fields}
-export const updateAnnotation = async (id, version, changes, project) =>
-  normalize_annotation((await http.patch(`/api/v1/annotations/${id}`, { ...changes, version, project: project || undefined })).data);
+// changes: some of {x, y, w, h, labels, note}; `base`: the annotation they apply to (fact_changes)
+export const updateAnnotation = async (id, version, changes, project, base) =>
+  from_fact((await http.patch(`/api/v1/facts/${id}`, { ...fact_changes(changes, base), version, project: project || undefined })).data);
 // in the query string: proxies may drop the body of DELETEs
 export const deleteAnnotation = async (id, version, project) =>
-  normalize_annotation((await http.delete(`/api/v1/annotations/${id}`, { params: { version, project: project || undefined } })).data);
+  from_fact((await http.delete(`/api/v1/facts/${id}`, { params: { version, project: project || undefined } })).data);
 export const restoreAnnotation = async (id, project) =>
-  normalize_annotation((await http.post(`/api/v1/annotations/${id}/restore`, { project: project || undefined })).data);
-export const createAnnotationGroup = async ({ project, name, description, team }) => (await http.post('/api/v1/annotation-groups', {
-  project, name: normalize_group_name(name), description: description || undefined, team: team ?? null,
-})).data;
-// fields: some of {name, description, team, archived}
-export const updateAnnotationGroup = async (id, fields, project) => (await http.patch(`/api/v1/annotation-groups/${id}`, { ...fields, project: project || undefined })).data;
+  from_fact((await http.post(`/api/v1/facts/${id}/restore`, { project: project || undefined })).data);
+// shared: with the project (developers write in it); else personal, the user's only
+export const createAnnotationGroup = async ({ project, name, description, shared = false }) => from_set((await http.post('/api/v1/fact-sets', {
+  project, name: normalize_group_name(name), description: description || undefined, shared: !!shared,
+})).data);
+// fields: some of {name, description, shared, archived}
+export const updateAnnotationGroup = async (id, fields, project) => from_set((await http.patch(`/api/v1/fact-sets/${id}`, { ...fields, project: project || undefined })).data);
 
-// 409 stale_version: someone changed the annotation meanwhile. The server answers the current one (`annotation`):
-// null when it didn't (we reload the input's annotations), undefined when it's another error
+// 409 stale_version: someone changed the box meanwhile. The server answers the current one (`fact`):
+// null when it didn't (we reload the input's boxes), undefined when it's another error
 export const stale_annotation = error => {
   if (error?.response?.status !== 409) return undefined;
   const data = error.response.data ?? {};
   if (data.reason && data.reason !== 'stale_version') return undefined;
-  return normalize_annotation(data.annotation ?? data.current ?? null);
+  const current = data.fact ?? data.current ?? null;
+  return current ? from_fact(current) : null;
 };
 
 
@@ -103,40 +157,31 @@ export const temporary_id = () => `new-${next_temporary++}`;
 export const is_saved_id = id => typeof id === 'number' || (typeof id === 'string' && (/^\d+$/.test(id) || /^[a-z2-7]{16}$/.test(id)));
 
 
-// -- Group names: like collections' (segments of [A-Za-z0-9._ -] joined by "/"), personal ones start with ~<user>/
+// -- Set names: like collections' (segments of [A-Za-z0-9._ -] joined by "/"), unique in the project, personal sets included
 
 export const normalize_group_name = name => {
   const parts = String(name ?? '').split('/').map(part => part.trim().replace(/\s+/g, ' ')).filter(Boolean);
   return parts.join('/');
 };
-export const personal_prefix = user_name => `~${user_name}/`;
-export const is_personal_name = name => String(name ?? '').trim().startsWith('~');
-// Why a group can't have this name, else null. `user_name`: personal groups are ~<user_name>/...
-export const group_name_problem = (name, user_name) => {
+// Why a set can't have this name, else null
+export const group_name_problem = name => {
   const normalized = normalize_group_name(name);
-  if (!normalized) return 'Give the group a name.';
+  if (!normalized) return 'Give the set a name.';
   if (normalized.length > max_name_length) return `Names have at most ${max_name_length} characters.`;
-  const parts = normalized.split('/');
-  let rest = normalized;
-  if (parts[0].startsWith('~')) {
-    if (user_name && parts[0] !== `~${user_name}`) return `Your personal groups are named ~${user_name}/…`;
-    if (parts.length < 2) return `Name it after your namespace: ~${user_name ?? 'you'}/sandbox.`;
-    rest = parts.slice(1).join('/');
-  }
-  const wrong = [...new Set(rest.replace(/[A-Za-z0-9._ /-]/g, ''))];
+  const wrong = [...new Set(normalized.replace(/[A-Za-z0-9._ /-]/g, ''))];
   if (wrong.length > 0) return `Names can have letters, digits, spaces, “.”, “_” and “-”, and “/” for folders, not ${wrong.map(c => `“${c}”`).join(' ')}.`;
   return null;
 };
-// "af-team/train-patches" seen from a subproject of its project: "a/b:af-team/train-patches"
+// "review/flare" seen from a subproject of its project: "a/b:review/flare"
 export const group_ref = group => group?.inherited ? `${group.project}:${group.name}` : group?.name ?? '';
 
 
-// -- Groups in the viewer
+// -- Sets in the viewer
 
-// The groups users draw into: those they edit, not archived
+// The sets users draw into: those they write in, not archived
 export const drawable_groups = groups => (groups ?? []).filter(group => group.can_edit && !group.archived);
 
-// The group to draw into: the one picked last for the project if users still edit it, else their personal ones first
+// The set to draw into: the one picked last for the project if users still write in it, else their personal ones first
 export const default_draw_group = (groups, last) => {
   const drawable = drawable_groups(groups);
   return drawable.find(group => last !== null && last !== undefined && String(group.id) === String(last))
@@ -145,7 +190,7 @@ export const default_draw_group = (groups, last) => {
     ?? null;
 };
 
-// The groups listed: those with annotations of the input first, then the others users can draw into, by name
+// The sets listed: those with annotations of the input first, then the others users can draw into, by name
 export const listed_groups = (groups, annotations) => {
   const counts = {};
   for (const a of annotations ?? []) counts[a.group] = (counts[a.group] ?? 0) + 1;
@@ -155,7 +200,7 @@ export const listed_groups = (groups, annotations) => {
     .sort((a, b) => (b.shown_count > 0) - (a.shown_count > 0) || a.name.localeCompare(b.name));
 };
 
-// QA-Board's groups show unless users hid them
+// QA-Board's sets show unless users hid them
 export const is_group_visible = (group, choices) => choices?.[group.id] ?? true;
 
 
@@ -206,14 +251,6 @@ export const to_input_pixels = (rect, size) => {
   return { x: x0, y: y0, w: Math.max(1, x1 - x0), h: Math.max(1, y1 - y0), image_width: size.width, image_height: size.height };
 };
 
-// What a field's value is, from what users typed: numbers and booleans as such, else text
-export const parse_field_value = text => {
-  const value = String(text ?? '').trim();
-  if (/^-?\d+(\.\d+)?$/.test(value) && value.length < 16) return Number(value);
-  if (value === 'true' || value === 'false') return value === 'true';
-  return value;
-};
-
 // Labels as users type them: trimmed, once each, in order
 export const clean_labels = labels => [...new Set((labels ?? []).map(label => String(label).trim()).filter(Boolean))];
 
@@ -247,8 +284,6 @@ export const describe_change = ({ action, before, after }) => {
   const added = [...new_labels].filter(l => !old_labels.has(l));
   const removed = [...old_labels].filter(l => !new_labels.has(l));
   if (added.length || removed.length) lines.push(`Labels: ${[...added.map(l => `+${l}`), ...removed.map(l => `−${l}`)].join(' ')}`);
-  const keys = [...new Set([...Object.keys(before.fields ?? {}), ...Object.keys(after.fields ?? {})])]
-    .filter(key => JSON.stringify(before.fields?.[key]) !== JSON.stringify(after.fields?.[key]));
-  if (keys.length) lines.push(`Fields: ${keys.join(', ')}`);
+  if ((before.note ?? '') !== (after.note ?? '')) lines.push(after.note ? `Note: ${after.note.length > 60 ? `${after.note.slice(0, 60)}…` : after.note}` : 'Note removed');
   return lines.length ? lines : ['Changed'];
 };

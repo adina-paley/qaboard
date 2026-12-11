@@ -1,6 +1,6 @@
 // The annotations of the input shown in the Inputs viewer: what the image viewer edits (editableRegions and its
 // callbacks) and what the Annotations panel lists, in one place.
-// - QA-Board's groups first: editable when users edit the group, else read-only
+// - QA-Board's sets ("groups" here, like the image viewer's) first: editable when users write in the set, else read-only
 // - then the site's external sources (backend/annotations.py), read-only, like in run viewers (regionProviders.js)
 // Region ids: QA-Board annotations keep theirs (a number, or "new-N" while being saved), external ones are "ext:<source>:<id>".
 import { useState } from "react";

@@ -139,70 +139,73 @@ const autoRegions = (diff_type, label, description) => ({
   },
 });
 
-// QA-Board's own annotations of the run's input (docs/design/annotations.md): the groups seen from the project,
-// read-only here (they're drawn and edited in the Inputs viewer: each region links there). On the run's input and its
-// outputs: they're in the input's pixels, scaled to the images shown. Runs say their input's id (`test_input_id`).
+// QA-Board's own annotations of the run's input (docs/rfcs/input-facts.md): the sets seen from the project, read-only
+// here (they're drawn and edited in the Inputs viewer: each region links there). On the run's input and its outputs:
+// they're in the input's pixels, scaled to the images shown. Runs say their input's public id (`test_input_public_id`).
+// Only offered when the project has sets the user sees (`has_fact_sets` in the context, QaboardImageViewer.jsx): else
+// every viewer of every run would ask for nothing.
 export const QABOARD_ANNOTATIONS = 'qaboard';
 const qaboard_annotations = {
   id: 'annotations-qaboard',
   source: QABOARD_ANNOTATIONS,
   label: 'QA-Board annotations',
-  group_noun: 'group',
-  description: "The annotations of the run's input in QA-Board's groups. Draw and edit them in the Inputs page's viewer",
+  group_noun: 'set',
+  description: "The annotations of the run's input in QA-Board's sets. Draw and edit them in the Inputs page's viewer",
   section: 'Annotations',
   noun: 'annotations',
   auto: true,
   overview: true,
   staleTime: 60 * 1000,
   empty: 'No QA-Board annotations of this input',
-  // older servers don't say the input's id: no set
-  available: ({ output_new }) => !output_new.deleted && output_new.test_input_id !== undefined && output_new.test_input_id !== null,
-  key: ({ output_new, project }) => [output_new.test_input_id, project ?? null],
+  // older servers don't say the input's public id, and projects without sets have none
+  available: ({ output_new, has_fact_sets }) => !!has_fact_sets && !output_new.deleted && !!output_new.test_input_public_id,
+  key: ({ output_new, project }) => [output_new.test_input_public_id, project ?? null],
   find: async ({ output_new, project }, { signal }) => {
-    const input_id = output_new.test_input_id;
+    const input_id = output_new.test_input_public_id;
     try {
-      const { data } = await http.get(`/api/v1/inputs/${input_id}/annotations`, { params: { project: project ?? undefined }, signal });
+      const { data } = await http.get(`/api/v1/inputs/${input_id}/facts`, { params: { project: project ?? undefined }, signal });
       return qaboardAnnotationsToRegions(data, { project, input_id });
     } catch (error) {
-      // a server without annotations, or the input isn't seen from this project: none
+      // a server without facts, or the input isn't seen from this project: none
       if (error?.response?.status === 404) return { groups: [], regions: [] };
       throw error;
     }
   },
 };
 
-// {annotations, groups} (GET /inputs/<id>/annotations) as {groups, regions}: the groups with annotations of the input,
-// shown unless users hid them (in the Inputs viewer too), each region linking to the input in the Inputs page
-// Annotations are in the input's pixels: their own size, else the input's (`image_width`, `image_height` of the answer).
-// Without either they aren't drawn: the image shown may be any size. The server names their group `group_id`.
-export const qaboardAnnotationsToRegions = ({ annotations: given = [], groups = [], image_width, image_height } = {}, { project, input_id } = {}) => {
-  const annotations = given.map(a => ({ ...a, group: a.group_id ?? a.group }))
+// {facts, sets} (GET /inputs/<id>/facts) as {groups, regions}: the sets with boxes on the input, shown unless users hid
+// them (in the Inputs viewer too), each region linking to the input in the Inputs page.
+// Boxes are in the input's pixels: their own size, else the input's (`image_width`, `image_height` of the answer).
+// Without either they aren't drawn: the image shown may be any size. A box's labels: its key, then its value's.
+export const qaboardAnnotationsToRegions = ({ facts = [], sets = [], image_width, image_height } = {}, { project, input_id } = {}) => {
+  const boxes = facts.filter(f => f?.region)
+    .map(f => ({ ...f, ...f.region, group: f.set_id, labels: [f.key, ...(f.value?.labels ?? [])].filter(Boolean), note: f.value?.note }))
     .filter(a => (a.image_width && a.image_height) || (image_width && image_height));
   const counts = {};
-  for (const a of annotations) counts[a.group] = (counts[a.group] ?? 0) + 1;
-  const annotated = groups.filter(group => counts[group.id] > 0);
+  for (const a of boxes) counts[a.group] = (counts[a.group] ?? 0) + 1;
+  const annotated = sets.filter(set => counts[set.id] > 0);
   const colors = groupColors(annotated);
   const href = project && input_id !== undefined && input_id !== null ? inputs_path(project, { input: input_id }) : undefined;
-  const by_id = Object.fromEntries(annotated.map(group => [group.id, group]));
+  const by_id = Object.fromEntries(annotated.map(set => [set.id, set]));
   return {
-    groups: annotated.map(group => ({
-      id: group.id,
-      label: group.name,
-      detail: group.team?.name ?? (group.personal ? 'personal' : group.inherited ? group.project : undefined),
-      count: counts[group.id],
-      color: colors[group.id],
+    groups: annotated.map(set => ({
+      id: set.id,
+      label: set.name,
+      detail: set.shared === false ? 'personal' : set.inherited ? set.project : undefined,
+      count: counts[set.id],
+      color: colors[set.id],
       shown: true,
       url: href,
     })),
-    regions: annotations.filter(a => by_id[a.group]).map(a => ({
+    regions: boxes.filter(a => by_id[a.group]).map(a => ({
       id: a.id,
       group: a.group,
       x: a.x, y: a.y, w: a.w, h: a.h,
       imageWidth: a.image_width ?? image_width,
       imageHeight: a.image_height ?? image_height,
-      label: (a.labels ?? []).join(', ') || by_id[a.group].name,
-      tags: a.labels?.length ? a.labels : undefined,
-      fields: a.fields && Object.keys(a.fields).length ? a.fields : undefined,
+      label: a.labels.join(', ') || by_id[a.group].name,
+      tags: a.labels.length ? a.labels : undefined,
+      fields: a.note ? { note: a.note } : undefined,
       color: colors[a.group],
       detail: by_id[a.group].name,
       href,

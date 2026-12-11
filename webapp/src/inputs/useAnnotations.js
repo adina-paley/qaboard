@@ -23,28 +23,30 @@ const describe_changes = changes => {
   const parts = [];
   if (['x', 'y', 'w', 'h'].some(key => key in changes)) parts.push('the new position');
   if ('labels' in changes) parts.push('the labels');
-  if ('fields' in changes) parts.push('the fields');
+  if ('note' in changes) parts.push('the note');
   return parts.join(' and ') || 'your change';
 };
 
-// The groups users see from the project, and what they can do: {groups, can_create, can_share, my_teams}
+// The sets users see from the project, and what they can do: {groups, can_create, can_share}
 export const useAnnotationGroups = project => {
   const queryClient = useQueryClient();
   const query = useQuery(annotationGroupsQuery(project));
   const refresh = () => {
-    queryClient.invalidateQueries({ queryKey: ['annotation-groups'] });
-    queryClient.invalidateQueries({ queryKey: ['input-annotations'] });
+    queryClient.invalidateQueries({ queryKey: ['fact-sets'] });
+    queryClient.invalidateQueries({ queryKey: ['input-facts'] });
+    // the run viewers' QA-Board annotations, and whether they ask for them (regionProviders.js)
+    queryClient.invalidateQueries({ queryKey: ['image-regions', 'annotations-qaboard'] });
   };
   // 409s (the name is taken) are for the dialog to say: they're thrown, not toasted
   const create = async fields => {
     try {
       const group = await createAnnotationGroup({ project, ...fields });
-      track('annotation_group_create', { personal: !!group?.personal, team: !!group?.team }, { project_id: project });
+      track('annotation_set_create', { shared: !!group?.shared }, { project_id: project });
       refresh();
       return group;
     } catch (error) {
       if (error?.response?.status !== 409)
-        toaster.show({ message: `Could not create the group: ${errorMessage(error)}`, intent: Intent.DANGER, timeout: 6000 });
+        toaster.show({ message: `Could not create the set: ${errorMessage(error)}`, intent: Intent.DANGER, timeout: 6000 });
       throw error;
     }
   };
@@ -55,7 +57,7 @@ export const useAnnotationGroups = project => {
       return saved;
     } catch (error) {
       if (error?.response?.status !== 409)
-        toaster.show({ message: `Could not change the group: ${errorMessage(error)}`, intent: Intent.DANGER, timeout: 6000 });
+        toaster.show({ message: `Could not change the set: ${errorMessage(error)}`, intent: Intent.DANGER, timeout: 6000 });
       throw error;
     }
   };
@@ -63,8 +65,6 @@ export const useAnnotationGroups = project => {
     groups: query.data?.groups ?? [],
     can_create: query.data?.can_create,
     can_share: query.data?.can_share,
-    // the teams the user can give a group to. Older servers: the collections' answer has them (my_groups)
-    my_teams: query.data?.my_teams ?? query.data?.my_groups ?? [],
     isPending: query.isPending && !!project,
     error: query.error,
     create,
@@ -90,12 +90,17 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
   const setAnnotations = change => queryClient.setQueryData(key, current => current ? { ...current, annotations: change(current.annotations) } : current);
   const find = id => data()?.annotations.find(a => a.id === id);
   // the server's annotation, with the changes still on their way on top: they show until they're saved
-  // the versions the server saved last: what the next change starts from
+  // the versions the server saved last: what the next change starts from; and what it saved (labels and note are sent
+  // together: a change of one sends the other as saved)
   const versions = useRef(new Map());
+  const saved_states = useRef(new Map());
   // deleted (or being deleted): show() leaves them out, unless `revive` (restored, or the delete failed)
   const deleted = useRef(new Set());
   const show = (id, saved, { revive = false } = {}) => {
-    if (saved?.version !== undefined) versions.current.set(id, saved.version);
+    if (saved?.version !== undefined) {
+      versions.current.set(id, saved.version);
+      saved_states.current.set(id, saved);
+    }
     if (revive) deleted.current.delete(id);
     if (deleted.current.has(id)) return;
     const pending = unsaved.current.get(id) ?? [];
@@ -106,15 +111,16 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
   const recount = () => {
     const count = data()?.annotations.length ?? 0;
     queryClient.setQueriesData({ queryKey: ['inputs'] }, pages => pages?.pages
-      ? { ...pages, pages: pages.pages.map(page => page?.inputs ? { ...page, inputs: page.inputs.map(i => String(i.id) === String(input_id) ? { ...i, annotations: count } : i) } : page) }
+      ? { ...pages, pages: pages.pages.map(page => page?.inputs ? { ...page, inputs: page.inputs.map(i => String(i.id) === String(input_id) ? { ...i, facts: count } : i) } : page) }
       : pages);
-    queryClient.invalidateQueries({ queryKey: ['annotation-groups'] });
+    queryClient.invalidateQueries({ queryKey: ['fact-sets'] });
     // the run viewers' QA-Board annotations (regionProviders.js)
     queryClient.invalidateQueries({ queryKey: ['image-regions', 'annotations-qaboard'] });
   };
   // the server's versions come with the annotations again
   const reload = () => {
     versions.current.clear();
+    saved_states.current.clear();
     return queryClient.invalidateQueries({ queryKey: key });
   };
   // the id the server gave: waits for the annotation drawn to be saved
@@ -127,12 +133,12 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
     return next;
   };
 
-  // A rectangle drawn: {group, x, y, w, h, image_width, image_height, labels?, fields?}. Resolves the saved annotation.
+  // A box drawn: {group, x, y, w, h, image_width, image_height, labels?, note?}. Resolves the saved annotation.
   const create = fields => {
     const id = temporary_id();
     const now = new Date().toISOString();
     setAnnotations(list => [...list, {
-      id, input: input_id, labels: [], fields: {}, method: 'manual', created_by: user, created_at: now, updated_by: user,
+      id, input: input_id, labels: [], note: '', method: 'manual', created_by: user, created_at: now, updated_by: user,
       updated_at: now, version: 0, can_edit: true, saving: true, ...fields,
     }]);
     const saving = createAnnotation(input_id, fields, project).then(saved => {
@@ -152,7 +158,7 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
     }, error => {
       setAnnotations(list => list.filter(a => a.id !== id));
       unsaved.current.delete(id);
-      toaster.show({ message: `Could not save the rectangle: ${errorMessage(error)}`, intent: Intent.DANGER, icon: 'error', timeout: 8000 });
+      toaster.show({ message: `Could not save the box: ${errorMessage(error)}`, intent: Intent.DANGER, icon: 'error', timeout: 8000 });
       throw error;
     });
     // the toast says it: callers who don't wait for it don't get an unhandled rejection
@@ -162,7 +168,7 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
     return { id, saving };
   };
 
-  // changes: some of {x, y, w, h, labels, fields}. Shown at once, sent after the changes before them.
+  // changes: some of {x, y, w, h, labels, note}. Shown at once, sent after the changes before them.
   const update = (given_id, changes) => {
     const id = keyOf(given_id);
     unsaved.current.set(id, [...(unsaved.current.get(id) ?? []), changes]);
@@ -187,7 +193,7 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
       // the version the server has: the last change saved it
       const version = versions.current.get(real) ?? find(real)?.version;
       try {
-        const saved = await updateAnnotation(real, version, changes, project);
+        const saved = await updateAnnotation(real, version, changes, project, saved_states.current.get(real) ?? find(real));
         done();
         show(real, saved);
         queryClient.invalidateQueries({ queryKey: ['image-regions', 'annotations-qaboard'] });
@@ -202,7 +208,7 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
           else reload();
           const by = person(current?.updated_by);
           toaster.show({
-            message: `${by ? `${by} changed` : 'Someone changed'} this annotation meanwhile: it's reloaded, ${describe_changes(changes)} wasn't saved. Make your change again on theirs.`,
+            message: `${by ? `${by} changed` : 'Someone changed'} this box meanwhile: it's reloaded, ${describe_changes(changes)} wasn't saved. Make your change again on theirs.`,
             intent: Intent.WARNING, icon: 'refresh', timeout: 10000,
           });
           return null;
@@ -262,7 +268,7 @@ export const useInputAnnotations = (project, input_id, { user, onSaved } = {}) =
           deleted.current.delete(id);
           if (current) show(real, current, { revive: true });
           else reload();
-          toaster.show({ message: 'Someone changed this annotation meanwhile: it\'s reloaded, and wasn\'t deleted. Delete it again if you still want to.', intent: Intent.WARNING, icon: 'refresh', timeout: 10000 });
+          toaster.show({ message: 'Someone changed this box meanwhile: it\'s reloaded, and wasn\'t deleted. Delete it again if you still want to.', intent: Intent.WARNING, icon: 'refresh', timeout: 10000 });
           return null;
         }
         deleted.current.delete(id);

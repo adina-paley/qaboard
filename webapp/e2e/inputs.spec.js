@@ -133,20 +133,20 @@ const png = (w, h) => {
 
 test('inputs: draw an annotation in the viewer', async ({ page }) => {
   const chart = { id: 31, database: '/data', path: 'day/chart.png', name: 'chart.png', folder: 'day', runs: 1, first_run_at: '2026-09-01T10:00:00Z', last_run_at: '2026-09-02T10:00:00Z' };
-  const sandbox = { id: 5, project, name: '~alice/sandbox', description: '', team: null, personal: true, can_edit: true, can_manage: true, archived: false, inherited: false, count: 0 };
+  const sandbox = { id: 5, project, name: 'sandbox', description: '', kind: 'personal', shared: false, mine: true, can_edit: true, archived: false, inherited: false, count: 0 };
   const created = [];
   // after beforeEach's: these routes win
-  await page.route('**/api/v1/annotation-groups**', route => route.fulfill({ json: { groups: [sandbox], can_create: true, can_share: true, my_teams: [] } }));
+  await page.route('**/api/v1/fact-sets**', route => route.fulfill({ json: { sets: [sandbox], can_create: true, can_share: true } }));
   await page.route('**/api/v1/inputs/31**', async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     if (pathname.endsWith('/file')) return route.fulfill({ body: png(400, 200), contentType: 'image/png' });
-    if (pathname.endsWith('/annotations') && request.method() === 'POST') {
+    if (pathname.endsWith('/facts') && request.method() === 'POST') {
       const body = request.postDataJSON();
       created.push(body);
-      return route.fulfill({ status: 201, json: { id: 100, input: 31, ...body, version: 1, can_edit: true, created_by: { id: 1, user_name: 'alice' }, created_at: '2026-11-26T10:00:00Z' } });
+      return route.fulfill({ status: 201, json: { id: 100, set_id: body.set, input_id: 31, ...body, version: 1, can_edit: true, created_by: { id: 1, user_name: 'alice' }, created_at: '2026-11-26T10:00:00Z' } });
     }
-    if (pathname.endsWith('/annotations')) return route.fulfill({ json: { annotations: [], groups: [sandbox] } });
+    if (pathname.endsWith('/facts')) return route.fulfill({ json: { facts: [], sets: [sandbox] } });
     return route.fulfill({ json: { ...chart, runs: [] } });
   });
   await page.goto(`/${project}/inputs?input=31`);
@@ -168,12 +168,13 @@ test('inputs: draw an annotation in the viewer', async ({ page }) => {
   await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.6, { steps: 5 });
   await page.mouse.up();
   await expect.poll(() => created.length).toBe(1);
-  expect(created[0]).toMatchObject({ group: 5, method: 'manual', image_width: 400, image_height: 200 });
-  expect(created[0].w).toBeGreaterThan(10);
-  expect(created[0].h).toBeGreaterThan(10);
+  // a box: its region in the input's pixels, in the set drawn into, without labels yet
+  expect(created[0]).toMatchObject({ set: 5, method: 'manual', key: '', value: null, region: { image_width: 400, image_height: 200 } });
+  expect(created[0].region.w).toBeGreaterThan(10);
+  expect(created[0].region.h).toBeGreaterThan(10);
   // selected, to label it and adjust its rectangle; drawing stopped
   const details = panel.getByRole('region', { name: 'Selected annotation' });
-  await expect(details.getByRole('textbox', { name: 'w (pixels)' })).toHaveValue(String(created[0].w));
+  await expect(details.getByRole('textbox', { name: 'w (pixels)' })).toHaveValue(String(created[0].region.w));
   await expect(viewer.getByRole('button', { name: 'Draw', exact: true })).toHaveAttribute('aria-pressed', 'false');
   // Esc unselects first, then closes the viewer
   await page.keyboard.press('Escape');
@@ -186,19 +187,19 @@ test('inputs: draw an annotation in the viewer', async ({ page }) => {
 test("inputs: an annotation drawn on a raw's preview is saved in the raw's pixels", async ({ page }) => {
   // the server decoded the raw into a 1000x500 preview; the raw is 4000x2000
   const raw = { id: 32, database: '/data', path: 'night/scene.raw', name: 'scene.raw', folder: 'night', runs: 1, first_run_at: '2026-09-01T10:00:00Z', last_run_at: '2026-09-02T10:00:00Z' };
-  const sandbox = { id: 5, project, name: '~alice/sandbox', description: '', team: null, personal: true, can_edit: true, can_manage: true, archived: false, inherited: false };
+  const sandbox = { id: 5, project, name: 'sandbox', description: '', kind: 'personal', shared: false, mine: true, can_edit: true, archived: false, inherited: false };
   const created = [];
-  await page.route('**/api/v1/annotation-groups**', route => route.fulfill({ json: { groups: [sandbox], can_create: true, can_share: true, my_teams: [] } }));
+  await page.route('**/api/v1/fact-sets**', route => route.fulfill({ json: { sets: [sandbox], can_create: true, can_share: true } }));
   await page.route('**/api/v1/inputs/32**', async route => {
     const request = route.request();
     const { pathname } = new URL(request.url());
     if (pathname.endsWith('/thumbnail')) return route.fulfill({ body: png(1000, 500), contentType: 'image/jpeg' });
-    if (pathname.endsWith('/annotations') && request.method() === 'POST') {
+    if (pathname.endsWith('/facts') && request.method() === 'POST') {
       const body = request.postDataJSON();
       created.push(body);
-      return route.fulfill({ status: 201, json: { id: 101, group_id: 5, input_id: 32, ...body, version: 1, can_edit: true, created_by: { id: 1, user_name: 'alice' }, created_at: '2026-11-26T10:00:00Z' } });
+      return route.fulfill({ status: 201, json: { id: 101, set_id: 5, input_id: 32, ...body, version: 1, can_edit: true, created_by: { id: 1, user_name: 'alice' }, created_at: '2026-11-26T10:00:00Z' } });
     }
-    if (pathname.endsWith('/annotations')) return route.fulfill({ json: { annotations: [], groups: [sandbox], image_width: 4000, image_height: 2000 } });
+    if (pathname.endsWith('/facts')) return route.fulfill({ json: { facts: [], sets: [sandbox], image_width: 4000, image_height: 2000 } });
     return route.fulfill({ json: { ...raw, runs: [], image_width: 4000, image_height: 2000 } });
   });
   await page.goto(`/${project}/inputs?input=32`);
@@ -215,10 +216,10 @@ test("inputs: an annotation drawn on a raw's preview is saved in the raw's pixel
   await page.mouse.up();
   await expect.poll(() => created.length).toBe(1);
   // in the raw's pixels: 4 times the preview's
-  expect(created[0]).toMatchObject({ group: 5, image_width: 4000, image_height: 2000, project });
-  expect(created[0].w).toBeGreaterThan(400);
-  expect(created[0].x + created[0].w).toBeLessThanOrEqual(4000);
-  await expect(panel.getByRole('region', { name: 'Selected annotation' }).getByRole('textbox', { name: 'w (pixels)' })).toHaveValue(String(created[0].w));
+  expect(created[0]).toMatchObject({ set: 5, region: { image_width: 4000, image_height: 2000 }, project });
+  expect(created[0].region.w).toBeGreaterThan(400);
+  expect(created[0].region.x + created[0].region.w).toBeLessThanOrEqual(4000);
+  await expect(panel.getByRole('region', { name: 'Selected annotation' }).getByRole('textbox', { name: 'w (pixels)' })).toHaveValue(String(created[0].region.w));
 });
 
 test("a collection's crops: two regions of one input are two tiles, each its region", async ({ page }) => {
