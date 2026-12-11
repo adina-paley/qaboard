@@ -432,6 +432,21 @@ Design: `docs/design/inputs-and-collections.md`.
   still tries the missing members and fails on each, instead of skipping them or refusing up front. The "file
   missing" date is when the server first saw it gone, not when it was deleted. [S, behaviour]
 
+### Annotations and crops (`backend/api/input_annotations.py`, `docs/design/annotations.md`, December 2026)
+- **Thumbnails cached before EXIF orientation was applied** stay unrotated until they expire or the file changes
+  (the disk cache's key didn't change: a new key would decode every thumbnail again). For a rotated photo whose
+  preview is such a thumbnail, the web app refuses to draw on it (its shape isn't the input's). JPEGs aren't
+  affected: the viewer shows the file.
+- **Inputs only a site decoder reads, without `image.info['qaboard_size']`**: their size stays unknown, and nobody
+  draws on their preview. The viewer's preview is decoded once more per process to learn it (`sizes_unknown`).
+- **The annotation facets join every match's annotations** (an EXISTS per input for the filters, a join for the
+  counts), not measured on 100k annotated inputs. They're cached with the metadata facets, and an annotations
+  generation (bumped by adds, deletes, restores, relabels) invalidates them for every project.
+- **A crop's run is a parameter** (`input_region` in `extra_parameters`): the Runs and commit pages show it among the
+  run's parameters; the tuning analysis counts it as part of the test.
+- **Annotations of an input deleted** (`test_inputs` row removed) go with it (ON DELETE CASCADE); crops of a collection
+  keep the input (collection members restrict its deletion), not the annotation they came from.
+
 ## Local changes (`data.local_changes`, `qa restore`, November 2026)
 Design: `docs/rfcs/local-changes.md` ("Later" lists the features left out).
 
