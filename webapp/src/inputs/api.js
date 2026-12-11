@@ -12,10 +12,11 @@ import { ref, is_ref } from '../publicIds';
 // -- Inputs
 
 // What the Inputs page asks for, from its URL: ?q=&folder=&database=&meta=&live=0&missing=show|only&unreachable=show|only&sort=path
+// and by annotations (docs/design/annotations.md): &annotation_group=<id>&label=<label>&annotated=1
 // `folder`: a folder of the inputs' full paths (/data/night), `meta`: filters on their metadata (JSON in the URL), each
 // key {key: [values]} (any of them, compared as text), {key: {not: [values]}} (none of them: the inputs without the key
 // stay) or {key: {min, max}} (numbers in the range, inclusive; a bound can be null)
-export const inputs_defaults = { q: '', folder: '', database: '', meta: {}, live: true, missing: 'hide', unreachable: 'hide', sort: 'last_run' };
+export const inputs_defaults = { q: '', folder: '', database: '', meta: {}, live: true, missing: 'hide', unreachable: 'hide', sort: 'last_run', annotation_group: '', label: '', annotated: false };
 // what to do with the inputs whose file the server found missing (Input.file_missing_since): hide them, show them, only them
 export const missing_filters = ['hide', 'show', 'only'];
 // ...and with those "not on the server": in a folder it doesn't see (not mounted in its container, not a data folder).
@@ -118,13 +119,17 @@ export const inputs_filters_from_query = query => ({
   missing: missing_filters.includes(query.missing) ? query.missing : inputs_defaults.missing,
   unreachable: unreachable_filters.includes(query.unreachable) ? query.unreachable : inputs_defaults.unreachable,
   sort: is_sort(query.sort) ? query.sort : inputs_defaults.sort,
+  // an annotation group's integer or public id
+  annotation_group: /^(\d+|[a-z2-7]{16})$/.test(text(query.annotation_group)) ? text(query.annotation_group) : '',
+  label: text(query.label),
+  annotated: query.annotated === '1' || query.annotated === 'true',
 });
 
 // Pages of inputs: the grid loads them as users scroll
 export const inputs_page_size = 200;
 
 // The parameters of GET /inputs: only those that aren't the defaults, so that equal filters share their cache
-export const inputs_params = (project, { q, folder, database, meta, live, missing, unreachable, sort } = {}) => ({
+export const inputs_params = (project, { q, folder, database, meta, live, missing, unreachable, sort, annotation_group, label, annotated } = {}) => ({
   project,
   q: q?.trim() || undefined,
   folder: folder || undefined,
@@ -135,6 +140,9 @@ export const inputs_params = (project, { q, folder, database, meta, live, missin
   // the server's default is to show them: hidden unless said
   unreachable: unreachable === 'show' ? undefined : unreachable || 'hide',
   sort: sort || inputs_defaults.sort,
+  annotation_group: annotation_group || undefined,
+  label: label || undefined,
+  annotated: annotated ? 1 : undefined,
 });
 
 // "Check files": whether the files of the inputs that match the filters are still there, a chunk per request (POST
@@ -157,7 +165,7 @@ export const add_checks = (total, chunk) => {
   };
 };
 
-// {inputs: [Input]}, by pages, without what the server counts (facets=0: total, folders and metadata are null): counting
+// {inputs: [Input]}, by pages (each Input has `annotations`: how many it has in the annotation groups shown), without what the server counts (facets=0: total, folders and metadata are null): counting
 // reads every matching input's metadata, seconds for 60k inputs, when a page takes 0.1 s. The page shows the inputs at
 // once and asks for the counts apart (facetsQuery).
 // Other servers' pages may have a total on pages[0]:
@@ -251,11 +259,15 @@ export const fetchMatchingIds = async (project, filters, { signal } = {}) => {
 export const filters_key = filters => JSON.stringify({ ...inputs_params('', filters), project: undefined, sort: undefined });
 
 // The filters in words: ['search "night"', 'folder /data/night/street', 'weather rain or snow', 'hiding inputs whose runs were deleted']
-export const describe_filters = ({ q, folder, database, meta, live, missing, unreachable } = {}) => [
+// `annotation_group_name`: the name of the annotation group filtered by, when known
+export const describe_filters = ({ q, folder, database, meta, live, missing, unreachable, annotation_group, annotation_group_name, label, annotated } = {}) => [
   q?.trim() && `search "${q.trim()}"`,
   folder && `folder ${folder}`,
   database && `database ${database}`,
   ...Object.entries(clean_meta(meta)).map(([key, filter]) => describe_meta(key, filter)),
+  annotation_group && `annotation group ${annotation_group_name || annotation_group}`,
+  label && `label "${label}"`,
+  annotated && !annotation_group && !label && 'with annotations',
   live !== false && 'hiding inputs whose runs were deleted',
   missing === 'only' && 'only inputs whose file is missing',
   unreachable === 'only' && 'only inputs not on the server',
@@ -441,7 +453,18 @@ export const collectionQuery = (id, version, project) => queryOptions({
 export const collection_keys = collection => [String(collection?.id ?? ''), collection?.public_id].filter(Boolean);
 
 // The inputs of a version, in their order. The server answers {inputs, total}, or a list
-const as_members = data => Array.isArray(data) ? { inputs: data, total: data.length } : { ...data, inputs: data?.inputs ?? [], total: data?.total ?? data?.inputs?.length ?? 0 };
+// -- Members of a collection's version: an input, or a region of it (a crop: `region`, {x, y, w, h} in the input's
+// pixels). The same input with two regions is two members: the grid and the editing key them by `member_key`.
+const region_text = region => ['x', 'y', 'w', 'h'].map(k => region?.[k]).join(',');
+export const member_key = input => input?.region ? `${input.id}@${region_text(input.region)}` : input?.id;
+// what POST /collections and /versions take for it: its id, or {input, region}
+export const member_of = input => input?.region ? { input: input.id, region: input.region } : input.id;
+export const key_of_member = member => typeof member === 'object' && member !== null ? `${member.input}@${region_text(member.region)}` : member;
+const keyed = input => input?.region ? { ...input, member_key: member_key(input) } : input;
+const as_members = data => {
+  const answer = Array.isArray(data) ? { inputs: data, total: data.length } : { ...data, inputs: data?.inputs ?? [], total: data?.total ?? data?.inputs?.length ?? 0 };
+  return { ...answer, inputs: answer.inputs.map(keyed) };
+};
 export const collectionInputsQuery = (id, version, { q, project } = {}) => infiniteQueryOptions({
   queryKey: ['collection-inputs', String(id), version ? Number(version) : 'latest', { q: q?.trim() || undefined, project: project || undefined }],
   queryFn: async ({ pageParam, signal }) => as_members((await http.get(`/api/v1/collections/${id}/inputs`, {
@@ -457,11 +480,12 @@ export const collectionInputsQuery = (id, version, { q, project } = {}) => infin
 });
 
 // Every input id of a version, in order: to save the next version with all of them
+// Every member of a version, as POST /versions takes them back (member_of): input ids, and {input, region} for crops
 export const fetchMemberIds = async (id, version, { page = 5000, project } = {}) => {
   const ids = [];
   for (let offset = 0; ; offset += page) {
     const { inputs, total } = as_members((await http.get(`/api/v1/collections/${id}/inputs`, { params: { version: version || undefined, project: project || undefined, limit: page, offset } })).data);
-    ids.push(...inputs.map(i => i.id));
+    ids.push(...inputs.map(member_of));
     if (inputs.length === 0 || ids.length >= total) return ids;
   }
 };
@@ -485,11 +509,12 @@ export const setPin = async (id, group, pinned) => {
 };
 
 // The next version's inputs: the version's, without `removed`, then `added` (once each, in order)
+// `ids`: members (ids, or {input, region}); `removed`: member keys (member_key); `added`: members
 export const next_members = (ids, { removed = [], added = [] } = {}) => {
   const removing = new Set(removed);
-  const kept = ids.filter(id => !removing.has(id));
-  const seen = new Set(kept);
-  return [...kept, ...added.filter(id => !seen.has(id) && seen.add(id))];
+  const kept = ids.filter(member => !removing.has(key_of_member(member)));
+  const seen = new Set(kept.map(key_of_member));
+  return [...kept, ...added.filter(member => !seen.has(key_of_member(member)) && seen.add(key_of_member(member)))];
 };
 
 export const is_conflict = error => error?.response?.status === 409;

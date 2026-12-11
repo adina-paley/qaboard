@@ -15,6 +15,8 @@ import { CopyPathButtons } from "./CopyPaths";
 import { thumbnail_retry, no_preview_reasons } from "./InputGrid";
 import { ref } from '../publicIds';
 import { NonIdealState } from "../components/states";
+import { useAnnotationEditor } from "./useAnnotationEditor";
+import { AnnotationsPanel } from "./AnnotationsPanel";
 
 const InputImage = lazy(() => import("./InputImage"));
 
@@ -220,11 +222,17 @@ const NoPreview = ({ input, url }) => {
 };
 
 // The file when browsers decode its format and it loads, else the server's preview
-const InputPicture = ({ project, input }) => {
+// editing: the image viewer's props for the annotations (useAnnotationEditor). onPreview(preview): whether the image
+// shown is the server's preview rather than the file (annotations are in the file's pixels: a preview is converted)
+const InputPicture = ({ project, input, editing, onPreview }) => {
   const browser_image = is_browser_image(input.path);
   const file = browser_image ? input_file_url(project, input) : null;
   const file_status = useImageStatus(file);
   const use_preview = !browser_image || file_status === 'error';
+  useEffect(() => {
+    onPreview?.(use_preview);
+    // oxlint-disable-next-line react/exhaustive-deps -- when it changes
+  }, [use_preview]);
   // the largest the server makes
   const preview = use_preview ? thumbnail_url(project, input, 1024) : null;
   const preview_status = useImageStatus(preview);
@@ -237,10 +245,15 @@ const InputPicture = ({ project, input }) => {
       key={url}
       syncKey={`input-${input.id}`}
       image={{ url, label: input_name(input), href: use_preview ? input_file_url(project, input) : url }}
-      notice={use_preview ? <Tag minimal icon="info-sign" title="Browsers can't decode this format: the server decoded it into a JPEG (1024 pixels at most)">preview</Tag> : undefined}
+      notice={use_preview ? <Tag minimal icon="info-sign" title={`Browsers can't decode this format: the server decoded it into a JPEG (1024 pixels at most).${input_size_text(input)}`}>preview</Tag> : undefined}
+      editing={editing}
     />
   </Suspense>;
 };
+
+const input_size_text = input => input?.image_width && input?.image_height
+  ? ` Annotations are in the input's own pixels, ${input.image_width}×${input.image_height}.`
+  : '';
 
 const full_date = date => date ? DateTime.fromISO(date).toLocaleString(DateTime.DATETIME_MED) : '';
 const relative = date => date ? DateTime.fromISO(date).toRelative() : '';
@@ -362,6 +375,8 @@ const Key = ({ children }) => <kbd className={Classes.KEY}>{children}</kbd>;
 // `selected` / `onToggleSelected`: to (un)select it from here.
 export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexChange, onClose, selected, onToggleSelected, context }) => {
   const input = item_at(index);
+  // the input's annotations: drawn and edited in the image viewer, listed in the panel
+  const annotations = useAnnotationEditor({ project, input });
   const has_previous = index > 0;
   const has_next = index < count - 1;
   const previous = () => has_previous && onIndexChange(index - 1);
@@ -377,6 +392,9 @@ export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexC
   useEffect(() => {
     const onKeyDown = event => {
       if (event.defaultPrevented || is_typing(event.target) || event.target.closest?.('[role="slider"], [role="menu"], [role="listbox"]')) return;
+      // the arrows move the selected annotation (the image viewer) when it can be edited: a read-only one doesn't move,
+      // and the arrows still go to the previous and next inputs
+      if (annotations.selected_editable) return;
       if (event.key === 'ArrowLeft' && !event.altKey && !event.metaKey && !event.ctrlKey) {
         event.preventDefault();
         previous();
@@ -395,7 +413,8 @@ export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexC
     childRef={shell}
     isOpen
     onClose={onClose}
-    canEscapeKeyClose
+    // Esc stops drawing, unselects the annotation, or closes the group's dialog first
+    canEscapeKeyClose={!annotations.captures_escape}
     hasBackdrop={false}
     autoFocus
     enforceFocus
@@ -420,17 +439,19 @@ export const InputViewer = ({ project, count, item_at, loadMore, index, onIndexC
           <div className="qa-viewer-stage">
             <Button className="qa-viewer-arrow" icon="chevron-left" size="large" aria-label="Previous input" disabled={!has_previous} onClick={previous}/>
             <div className="qa-viewer-image">
-              {input ? <InputPicture key={input.id} project={project} input={input}/> : <Spinner size={32} aria-label="Loading the input"/>}
+              {input ? <InputPicture key={input.id} project={project} input={input} editing={annotations.viewer} onPreview={annotations.setPreview}/> : <Spinner size={32} aria-label="Loading the input"/>}
             </div>
             <Button className="qa-viewer-arrow" icon="chevron-right" size="large" aria-label="Next input" disabled={!has_next} onClick={next}/>
           </div>
           <div className={`qa-viewer-keys ${Classes.TEXT_MUTED}`}>
-            <span><Key>←</Key> <Key>→</Key> previous / next</span>
+            <span><Key>←</Key> <Key>→</Key> {annotations.selected_editable ? 'move the annotation (Shift: 10 px)' : 'previous / next'}</span>
+            {annotations.can_draw && <span><Key>R</Key> draw{annotations.selected_editable ? <>, <Key>Del</Key> delete</> : null}</span>}
             <span><Key>f</Key> full screen, <Key>+</Key> <Key>−</Key> zoom, <Key>a</Key> histogram</span>
-            <span><Key>Esc</Key> back to the grid</span>
+            <span><Key>Esc</Key> {annotations.drawing ? 'stop drawing' : annotations.selected !== null ? 'unselect' : 'back to the grid'}</span>
           </div>
         </div>
         {input && <aside className="qa-viewer-aside" aria-label="About this input">
+          <AnnotationsPanel editor={annotations}/>
           <section>
             <h2>Details</h2>
             <dl>

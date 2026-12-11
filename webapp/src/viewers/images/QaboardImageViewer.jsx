@@ -465,12 +465,12 @@ const ImageViewerForRuns = ({
   // the regions where the images differ: of the image and the other image of the run, or its reference
   const [diff_size, setDiffSize] = useDiffSize();
   const names = { new: labels?.new ?? 'new', reference: labels?.reference ?? 'reference' };
-  // the input is in its own folder: the server compares the files of two folders
+  // project: what QA-Board's annotation groups are seen from. The input is in its own folder: the server compares the files of two folders
   const region_context = other === INPUT
-    ? { output_new, output_ref: { id: INPUT, output_dir_url: input.dir_url }, path, path_ref: input.name, diff_size, boxes, names }
+    ? { output_new, output_ref: { id: INPUT, output_dir_url: input.dir_url }, path, path_ref: input.name, diff_size, boxes, names, project }
     : other
-    ? { output_new, output_ref: output_new, path, path_ref: other, diff_size, boxes, names }
-    : { output_new, output_ref: has_reference ? output_ref : null, path, path_ref, diff_size, boxes, boxes_ref: has_reference ? boxes_ref : undefined, names };
+    ? { output_new, output_ref: output_new, path, path_ref: other, diff_size, boxes, names, project }
+    : { output_new, output_ref: has_reference ? output_ref : null, path, path_ref, diff_size, boxes, boxes_ref: has_reference ? boxes_ref : undefined, names, project };
   const region_sets = useRegionSets(region_context, signed_in, setDiffSize);
   const page = usePageKey();
   const chosen = useRegionSetStore(state => state.by_path[path]);
