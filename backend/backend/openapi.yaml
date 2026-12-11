@@ -56,6 +56,10 @@ tags:
     description: The inputs runs used, their thumbnails and files.
   - name: Collections
     description: Named, versioned lists of inputs, for batches (`collections:` in batch files).
+  - name: Annotations
+    description: >-
+      Rectangles drawn and labelled on inputs, in groups (`af-team/train-patches`, `~me/sandbox` for personal ones),
+      with the history of their changes.
   - name: Account
     description: Who you are, and which token you use.
   - name: OAuth
@@ -1562,6 +1566,9 @@ paths:
         - {name: sort, in: query, description: "`last_run`: the latest used first (default). `first_run`: the latest first used or added first. `runs`: the most runs first. `path`, `path_desc`: by full path. `name`: by file name. `meta:<key>`, `meta_desc:<key>`: by a key of the metadata, numbers (also written as text) in their order, then text, the inputs without the key last.", schema: {type: string, default: last_run}, example: "meta_desc:iso"}
         - {name: facets, in: query, description: "`1`: count `total`, `databases`, `folders` and `metadata`. Default: on the first page only. `folders`: `total`, `root`, `location`, `here` and `folders` only (`databases` and `metadata` are null): cheaper, for a tree that asks for the folders of each folder it opens. `metadata`: all but `folders` and `here`. With `folders` or `metadata`, `inputs` is empty: the counts only. Counting reads every matching input (its metadata is the slowest): clients that show the inputs first ask for pages with `0`, and for the counts apart.", schema: {type: string, enum: ["0", "1", folders, metadata]}}
         - {name: fields, in: query, description: "`id`: only the ids of every input that matches, not a page (see above).", schema: {type: string, enum: [id]}}
+        - {name: annotation_group, in: query, description: "Only the inputs with annotations in this annotation group (integer or public id; one you see from the project, archived or not).", schema: {type: string}}
+        - {name: label, in: query, description: "Only the inputs with annotations that have this label (in `annotation_group`, else in the groups you see).", schema: {type: string, maxLength: 100}}
+        - {name: annotated, in: query, description: "`1`: only the inputs with annotations (in `annotation_group`, else in the groups you see).", schema: {type: string, enum: ["0", "1"], default: "0"}}
         - $ref: "#/components/parameters/pageLimit"
         - $ref: "#/components/parameters/offset"
       responses:
@@ -1597,6 +1604,19 @@ paths:
                         folder: {type: string, description: "The folder's full path, e.g. `/data/night/street`: send it as `folder`."}
                         name: {type: string, description: "Its last part, e.g. `street`."}
                         count: {type: integer}
+                  annotation_groups:
+                    type: [array, "null"]
+                    description: >-
+                      With the metadata (`facets=metadata`): the annotation groups you see from the project, with how
+                      many inputs that match the other filters have annotations in each (the label filter applies, not
+                      the group's), by name. Only groups with some.
+                    items: {type: object, properties: {id: {type: integer}, public_id: {type: [string, "null"]}, name: {type: string}, count: {type: integer}}}
+                  labels:
+                    type: [array, "null"]
+                    description: >-
+                      With the metadata: the labels of their annotations (in `annotation_group`, else in the groups you
+                      see), with how many matching inputs have each, the most frequent first (at most 200).
+                    items: {type: object, properties: {label: {type: string}, count: {type: integer}}}
                   limit: {type: integer}
                   offset: {type: integer}
         "400": {$ref: "#/components/responses/BadRequest"}
@@ -1849,6 +1869,311 @@ paths:
                     properties:
                       thumbnail_url: {type: string}
 
+  /inputs/{input_id}/annotations:
+    get:
+      tags: [Annotations]
+      operationId: listInputAnnotations
+      summary: List an input's annotations
+      description: >-
+        The input's annotations (not deleted) in the annotation groups you see from the project: its and its
+        ancestors', and your personal ones. Only for inputs that runs of the project (or of its subprojects you read)
+        used, or in its collections. A run's input is its `test_input_id`: ask with the run's project.
+      parameters:
+        - $ref: "#/components/parameters/inputId"
+        - $ref: "#/components/parameters/project"
+        - {name: groups, in: query, description: "Only the annotations of these groups (integer or public ids), e.g. `1,2`.", schema: {type: string}}
+      responses:
+        "200":
+          description: >-
+            Its annotations, the groups seen from the project (not archived, and archived ones that have
+            annotations on it) with `count`, their annotations on this input, and the input's size when the server
+            knows it: annotations are in its pixels.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  annotations: {type: array, items: {$ref: "#/components/schemas/Annotation"}}
+                  groups: {type: array, items: {$ref: "#/components/schemas/AnnotationGroup"}}
+                  image_width: {type: [integer, "null"], description: "The input's width as shown (EXIF orientation applied), when known."}
+                  image_height: {type: [integer, "null"]}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [Annotations]
+      operationId: createAnnotation
+      summary: Add an annotation to an input
+      description: >-
+        A rectangle in the input's pixels, as the image is shown (EXIF orientation applied): integers, `w` and `h`
+        above 0, inside the image. When the server knows the input's size (`image_width` of `Input`), a rectangle sent
+        with another size is refused (`image_size_mismatch`: send the input's pixels, not a preview's), and one sent
+        without a size gets the input's. You edit the group's annotations: you
+        created it, you're in its team, or (without a team) you have the developer role on its project. At most 10,000
+        annotations per input and group (`413`). `409` (`archived_group`) in an archived group.
+      parameters:
+        - $ref: "#/components/parameters/inputId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [group, x, y, w, h]
+              properties:
+                group: {description: "The annotation group's integer or public id.", oneOf: [{type: integer}, {type: string}]}
+                project: {type: string, description: "The project you look from, a subproject of the group's (default: the group's own)."}
+                x: {type: integer, minimum: 0}
+                y: {type: integer, minimum: 0}
+                w: {type: integer, minimum: 1}
+                h: {type: integer, minimum: 1}
+                image_width: {type: integer, minimum: 1}
+                image_height: {type: integer, minimum: 1}
+                labels: {$ref: "#/components/schemas/AnnotationLabels"}
+                fields: {$ref: "#/components/schemas/AnnotationFields"}
+                method: {type: string, default: manual, description: "`manual`, `script`, `import` or `model:<name>`."}
+      responses:
+        "201":
+          description: The annotation.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Annotation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {description: "The group is archived (`archived_group`)."}
+        "413": {description: "Too many annotations on this input in this group (`too_many_annotations`), or `fields` too big (`too_long`)."}
+
+  /annotation-groups:
+    get:
+      tags: [Annotations]
+      operationId: listAnnotationGroups
+      summary: List the annotation groups a project sees
+      description: >-
+        The groups of the project and of its ancestors, and your personal ones (`~you/...`), by name. Archived ones
+        only with `archived=1`. Without counts: an input's are in `GET /inputs/{input_id}/annotations`.
+      parameters:
+        - $ref: "#/components/parameters/project"
+        - {name: archived, in: query, description: "`1`: also the archived groups.", schema: {type: string, enum: ["0", "1"], default: "0"}}
+      responses:
+        "200":
+          description: The groups.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  groups: {type: array, items: {$ref: "#/components/schemas/AnnotationGroup"}}
+                  can_create: {type: boolean, description: "You can create groups: personal ones (`~you/...`), and the project's if `can_share`."}
+                  can_share: {type: boolean, description: You can create the project's groups (the developer role).}
+                  my_teams:
+                    type: array
+                    description: Your groups (teams), that you can give an annotation group to.
+                    items: {type: object, properties: {id: {type: integer}, public_id: {type: [string, "null"]}, name: {type: string}}}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      tags: [Annotations]
+      operationId: createAnnotationGroup
+      summary: Create an annotation group
+      description: >-
+        Names like collections' (`af-team/train-patches`). `~you/...` (your user name) makes a personal group, that
+        only you see and edit: anyone who reads the project makes them. Others need the developer role. With a `team`
+        (a group of users, yours unless you own the project), its members edit its annotations. `409` (`name_taken`)
+        if the project has a group with this name.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [project, name]
+              properties:
+                project: {type: string}
+                name: {type: string, maxLength: 200}
+                description: {type: string, maxLength: 20000}
+                team: {description: "A group of users' integer or public id, or `null`.", oneOf: [{type: integer}, {type: string}, {type: "null"}]}
+      responses:
+        "201":
+          description: The group.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AnnotationGroup"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/NameTaken"}
+
+  /annotation-groups/{group_id}:
+    patch:
+      tags: [Annotations]
+      operationId: editAnnotationGroup
+      summary: Rename, describe, archive an annotation group, or set its team
+      description: >-
+        Its creator or the project's owners. Archived groups are hidden from lists and pickers; their annotations stay
+        readable. `POST` does the same, for proxies that drop the body of `PATCH`.
+      parameters:
+        - $ref: "#/components/parameters/annotationGroupId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string, maxLength: 200}
+                description: {type: string, maxLength: 20000}
+                team: {description: "A group of users' integer or public id, or `null`.", oneOf: [{type: integer}, {type: string}, {type: "null"}]}
+                archived: {type: boolean}
+                project: {type: string, description: "The project you look from (by default the group's)."}
+      responses:
+        "200":
+          description: The group.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AnnotationGroup"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/NameTaken"}
+
+  /annotation-groups/{group_id}/labels:
+    get:
+      tags: [Annotations]
+      operationId: listAnnotationGroupLabels
+      summary: List the labels of an annotation group
+      description: For autocomplete. The labels that contain `q` (those starting with it first), the most used first.
+      parameters:
+        - $ref: "#/components/parameters/annotationGroupId"
+        - {name: q, in: query, schema: {type: string, maxLength: 100}}
+        - {name: limit, in: query, schema: {type: integer, default: 20, maximum: 200}}
+        - {name: project, in: query, required: false, description: "The project you look from: the group's, or a subproject (a team working there edits its group of the parent project). By default the group's.", schema: {type: string}}
+      responses:
+        "200":
+          description: The labels.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  labels:
+                    type: array
+                    items: {type: object, properties: {label: {type: string}, count: {type: integer}}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /annotations/{annotation_id}:
+    patch:
+      tags: [Annotations]
+      operationId: editAnnotation
+      summary: Move, resize or relabel an annotation
+      description: >-
+        Send the `version` you saw: `409` (`stale_version`) with the current `annotation` when someone changed it
+        meanwhile. The image size it was drawn on stays. `POST` does the same, for proxies that drop the body of `PATCH`.
+      parameters:
+        - $ref: "#/components/parameters/annotationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: {type: integer}
+                project: {type: string, description: "The project you look from (by default the group's)."}
+                x: {type: integer, minimum: 0}
+                y: {type: integer, minimum: 0}
+                w: {type: integer, minimum: 1}
+                h: {type: integer, minimum: 1}
+                labels: {$ref: "#/components/schemas/AnnotationLabels"}
+                fields: {$ref: "#/components/schemas/AnnotationFields"}
+      responses:
+        "200":
+          description: The annotation.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Annotation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/StaleAnnotation"}
+    delete:
+      tags: [Annotations]
+      operationId: deleteAnnotation
+      summary: Delete an annotation
+      description: Hides it, with its history. `POST /annotations/{annotation_id}/restore` undoes it.
+      parameters:
+        - $ref: "#/components/parameters/annotationId"
+        - {name: version, in: query, required: true, description: The version you saw., schema: {type: integer}}
+        - {name: project, in: query, required: false, description: "The project you look from: the group's, or a subproject (a team working there edits its group of the parent project). By default the group's.", schema: {type: string}}
+      responses:
+        "200":
+          description: The annotation, with `deleted_at`.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Annotation"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/StaleAnnotation"}
+
+  /annotations/{annotation_id}/restore:
+    post:
+      tags: [Annotations]
+      operationId: restoreAnnotation
+      summary: Restore a deleted annotation
+      parameters:
+        - $ref: "#/components/parameters/annotationId"
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version: {type: integer, description: "The version you saw (optional)."}
+                project: {type: string, description: "The project you look from (by default the group's)."}
+      responses:
+        "200":
+          description: The annotation.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Annotation"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/StaleAnnotation"}
+
+  /annotations/{annotation_id}/history:
+    get:
+      tags: [Annotations]
+      operationId: getAnnotationHistory
+      summary: Get the history of an annotation
+      description: Every change, the latest first, with who made it and what it was before. Deleted annotations too.
+      parameters:
+        - $ref: "#/components/parameters/annotationId"
+        - {name: project, in: query, required: false, description: "The project you look from: the group's, or a subproject (a team working there edits its group of the parent project). By default the group's.", schema: {type: string}}
+      responses:
+        "200":
+          description: Its changes.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  changes: {type: array, items: {$ref: "#/components/schemas/AnnotationChange"}}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
   /collections:
     get:
       tags: [Collections]
@@ -1897,7 +2222,7 @@ paths:
                 project: {type: string}
                 name: {type: string, maxLength: 200, description: "Letters, digits, spaces, `.`, `-`, `_`, with `/` for groups, e.g. `night/hard-cases`."}
                 description: {type: string, maxLength: 20000}
-                inputs: {type: array, maxItems: 50000, items: {type: integer}, description: Input ids, in order. Duplicates are dropped.}
+                inputs: {type: array, maxItems: 50000, items: {description: "An input's integer or public id, or `{input, region}`: a member about a region of the input (a crop). The same input with two regions is two members.", oneOf: [{type: integer}, {type: string}, {$ref: "#/components/schemas/Member"}]}, description: "The members, in order. Duplicates (the same input, the same region) are dropped."}
                 notes: {type: string, maxLength: 20000, description: About version 1.}
                 shared: {type: boolean, default: true, description: "With the project: needs the developer role. `false`: personal, only you see it, anyone who reads the project makes them."}
       responses:
@@ -1947,6 +2272,9 @@ paths:
                         id: {type: integer}
                         database: {type: string}
                         path: {type: string}
+                        region:
+                          description: "Members about a region of their input (crops) only: `qa batch` gives it to their run (`RunContext.input_region`)."
+                          allOf: [{$ref: "#/components/schemas/Region"}]
         "400": {$ref: "#/components/responses/BadRequest"}
         "401": {$ref: "#/components/responses/Unauthorized"}
         "403": {$ref: "#/components/responses/Forbidden"}
@@ -2062,7 +2390,7 @@ paths:
               type: object
               required: [inputs, base_version]
               properties:
-                inputs: {type: array, maxItems: 50000, items: {type: integer}}
+                inputs: {type: array, maxItems: 50000, items: {description: "An input's integer or public id, or `{input, region}`: a member about a region of the input (a crop). The same input with two regions is two members.", oneOf: [{type: integer}, {type: string}, {$ref: "#/components/schemas/Member"}]}, description: "Every member of the new version, crops included."}
                 base_version: {type: integer, description: The version the changes start from.}
                 notes: {type: string, maxLength: 20000}
       responses:
@@ -2638,6 +2966,24 @@ components:
         oneOf:
           - {type: string, pattern: '^[a-z2-7]{16}$'}
           - {type: integer}
+    annotationGroupId:
+      name: group_id
+      in: path
+      required: true
+      description: The annotation group's public id (`public_id`), or its integer id (`id`).
+      schema:
+        oneOf:
+          - {type: string, pattern: '^[a-z2-7]{16}$'}
+          - {type: integer}
+    annotationId:
+      name: annotation_id
+      in: path
+      required: true
+      description: The annotation's public id (`public_id`), or its integer id (`id`).
+      schema:
+        oneOf:
+          - {type: string, pattern: '^[a-z2-7]{16}$'}
+          - {type: integer}
     collectionVersion:
       name: version
       in: query
@@ -2816,6 +3162,19 @@ components:
             notify: false
 
   responses:
+    StaleAnnotation:
+      description: >-
+        Someone changed the annotation meanwhile (`stale_version`, with the current `annotation` and its `version`),
+        it is deleted (`deleted`, `already_deleted`), or isn't (`not_deleted`).
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/Error"
+              - type: object
+                properties:
+                  version: {type: integer}
+                  annotation: {$ref: "#/components/schemas/Annotation"}
     NameTaken:
       description: "The project has a collection with this name (`name_taken`): `id` is its id."
       content:
@@ -3542,6 +3901,114 @@ components:
         thumbnail_url: {type: string, description: "`/api/v1/inputs/<id>/thumbnail?project=<the project asked about>`: add `&size=`."}
         file_missing_since: {type: [string, "null"], format: date-time, description: "When the server found its file missing (its folder reachable). `null`: found, or not checked."}
         url: {type: [string, "null"], description: "The file under `/s/`, like runs' `output_dir_url`. `null` when the database isn't an absolute path."}
+        image_width: {type: [integer, "null"], description: "The size of its image as shown (EXIF orientation applied), when the server knows it: recorded when it decodes the input (thumbnails) or reads its header. Annotations and regions are in these pixels."}
+        image_height: {type: [integer, "null"]}
+        annotations: {type: integer, description: "On the Inputs page and collections' pages: how many annotations it has in the annotation groups shown."}
+        region:
+          description: "In a collection's inputs: the region of the input the member is about (a crop), absent for a whole input."
+          allOf: [{$ref: "#/components/schemas/Region"}]
+
+    AnnotationGroup:
+      type: object
+      description: >-
+        A group of annotations of a project, seen from it and its subprojects. Personal groups (`~you/...`) are their
+        creator's only.
+      properties:
+        id: {type: integer}
+        public_id: {type: [string, "null"], description: What links and clients use to name it. Endpoints take either.}
+        project: {type: string}
+        name: {type: string, example: af-team/train-patches}
+        description: {type: string}
+        team:
+          type: [object, "null"]
+          description: The group of users whose members edit its annotations.
+          properties: {id: {type: integer}, public_id: {type: [string, "null"]}, name: {type: [string, "null"]}}
+        personal: {type: boolean}
+        created_by: {$ref: "#/components/schemas/UserRef"}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        archived: {type: boolean}
+        archived_at: {type: [string, "null"], format: date-time}
+        can_edit: {type: boolean, description: You can add, change and delete its annotations.}
+        can_manage: {type: boolean, description: "You can rename, describe, archive it and set its team: its creator or the project's owners."}
+        inherited: {type: boolean, description: "It's an ancestor's group."}
+        count: {type: integer, description: "Its annotations on the input, with an input's annotations only (lists of groups don't count them)."}
+
+    Annotation:
+      type: object
+      description: >-
+        A rectangle in an input's pixels, as the image is shown (EXIF orientation applied). With `api.hide_integer_ids`,
+        the `*_id` fields are the public ids, like the groups' and inputs' `id`.
+      properties:
+        id: {type: integer, format: int64}
+        public_id: {type: [string, "null"]}
+        group_id: {type: integer, description: Its annotation group's id.}
+        group_public_id: {type: [string, "null"]}
+        input_id: {type: integer, description: The input's id.}
+        input_public_id: {type: [string, "null"]}
+        x: {type: integer}
+        y: {type: integer}
+        w: {type: integer}
+        h: {type: integer}
+        image_width: {type: [integer, "null"], description: "The input's size when drawn, if known: to scale it on images of other sizes."}
+        image_height: {type: [integer, "null"]}
+        labels: {$ref: "#/components/schemas/AnnotationLabels"}
+        fields: {$ref: "#/components/schemas/AnnotationFields"}
+        method: {type: string, description: "`manual`, `script`, `import` or `model:<name>`."}
+        output_id: {type: [integer, "null"], description: The run that made it.}
+        output_public_id: {type: [string, "null"]}
+        created_by: {$ref: "#/components/schemas/UserRef"}
+        created_at: {type: string, format: date-time}
+        updated_by: {$ref: "#/components/schemas/UserRef"}
+        updated_at: {type: string, format: date-time}
+        deleted_at: {type: [string, "null"], format: date-time}
+        version: {type: integer, description: "+1 per change: send it with edits."}
+        can_edit: {type: boolean}
+
+    AnnotationLabels:
+      type: array
+      maxItems: 50
+      description: Trimmed, without duplicates.
+      items: {type: string, maxLength: 100}
+
+    AnnotationFields:
+      type: object
+      additionalProperties: true
+      description: "Free `{key: value}`, at most 4 KB of JSON, without NUL characters nor NaN/Infinity (400)."
+
+    AnnotationChange:
+      type: object
+      properties:
+        version: {type: integer, description: The annotation's version after the change.}
+        action: {type: string, enum: [create, update, delete, restore]}
+        changed_by: {$ref: "#/components/schemas/UserRef"}
+        changed_at: {type: string, format: date-time}
+        before: {type: [object, "null"], description: "`x, y, w, h, image_width, image_height, labels, fields, method` before (null for create)."}
+        after: {type: object, description: The same, after.}
+
+    Region:
+      type: object
+      description: >-
+        A region of an input, in its pixels as shown (EXIF orientation applied). When the server knows the input's size,
+        a region of another size is refused (`image_size_mismatch`), one without a size gets the input's.
+      required: [x, y, w, h]
+      properties:
+        x: {type: integer, minimum: 0}
+        y: {type: integer, minimum: 0}
+        w: {type: integer, minimum: 1}
+        h: {type: integer, minimum: 1}
+        image_width: {type: integer, minimum: 1}
+        image_height: {type: integer, minimum: 1}
+        annotation: {description: "The annotation it came from (integer or public id).", oneOf: [{type: integer}, {type: string}]}
+        group: {description: "Its annotation group.", oneOf: [{type: integer}, {type: string}]}
+
+    Member:
+      type: object
+      required: [input, region]
+      properties:
+        input: {description: "The input's integer or public id.", oneOf: [{type: integer}, {type: string}]}
+        region: {$ref: "#/components/schemas/Region"}
+
 
     InputRun:
       type: object

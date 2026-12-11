@@ -43,7 +43,7 @@ from ..audit import audit, capped, diff
 from ..public_ids import resolves, id_of, MISSING
 from ..models import AnnotationGroup, Annotation, TestInput, Group
 from .auth import login_required, require_project_access, hidden_refusal
-from .inputs import error_response, current_user_info, readable_scope, input_seen_from, known_image_size
+from .inputs import error_response, current_user_info, readable_scope, input_seen_from, known_image_size, probe_image_size, record_image_size
 
 
 def not_found(message="This annotation group doesn't exist.", reason='annotation_group_not_found'):
@@ -360,6 +360,10 @@ def input_annotations(input_id):
   editable = {g['id']: viewer.can_edit(g) for g in groups}
   found = annotations.annotations_of_input(input_id, shown)
   width, height = known_image_size(input_id)
+  if width is None and (row := catalog.input_by_id(input_id)) is not None and (size := probe_image_size(row)) is not None:
+    # inputs decoded before sizes were recorded: their header says it
+    record_image_size(input_id, size)
+    width, height = size
   return jsonify({
     "annotations": [serialize_annotation(a, editable.get(a['group_id'], False)) for a in found if a['group_id'] in by_id],
     "groups": [serialize_group(g, project_id, editable[g['id']], viewer.can_manage(g), counts.get(g['id'], 0)) for g in groups],

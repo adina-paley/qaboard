@@ -322,8 +322,8 @@ def test_an_inputs_annotations(apis, dummy_app):
   assert [(g['id'], g['count'], g['can_edit']) for g in data['groups']] == [(7, 1, True), (8, 1, True), (10, 0, False)]
   assert apis.annotations.annotations_of_input.call_args[0] == (5, [7, 8, 10])
   assert data['annotations'][0] == {
-    'id': 40, 'public_id': None, 'group': 7, 'input': 5, 'x': 10, 'y': 20, 'w': 30, 'h': 40, 'image_width': 640, 'image_height': 480,
-    'labels': ['car'], 'fields': {}, 'method': 'manual', 'output': None,
+    'id': 40, 'public_id': None, 'group_id': 7, 'group_public_id': None, 'input_id': 5, 'input_public_id': None, 'x': 10, 'y': 20, 'w': 30, 'h': 40, 'image_width': 640, 'image_height': 480,
+    'labels': ['car'], 'fields': {}, 'method': 'manual', 'output_id': None, 'output_public_id': None,
     'created_by': {'id': 1, 'public_id': None, 'user_name': 'alice', 'full_name': 'Alice A'}, 'created_at': '2026-11-26T10:30:00Z',
     'updated_by': {'id': 2, 'public_id': None, 'user_name': 'bob', 'full_name': 'Bob B'}, 'updated_at': '2026-11-26T10:30:00Z',
     'deleted_at': None, 'version': 3, 'can_edit': True,
@@ -331,7 +331,11 @@ def test_an_inputs_annotations(apis, dummy_app):
   # by their public ids, when they have one
   apis.annotations.annotations_of_input.return_value = [annotation_row(public_id='bbbbbbbbbbbbbbbb', group_public_id='aaaaaaaaaaaaaaaa', input_public_id='cccccccccccccccc')]
   data = call(dummy_app, apis.api.input_annotations, 5, url='/api/v1/inputs/5/annotations?project=a/b').get_json()
-  assert [(a['public_id'], a['group'], a['input']) for a in data['annotations']] == [('bbbbbbbbbbbbbbbb', 'aaaaaaaaaaaaaaaa', 'cccccccccccccccc')]
+  assert [(a['public_id'], a['group_public_id'], a['input_public_id']) for a in data['annotations']] == [('bbbbbbbbbbbbbbbb', 'aaaaaaaaaaaaaaaa', 'cccccccccccccccc')]
+  # what servers that hide integer ids answer: every id is the public one, the groups' too
+  from backend.integer_ids import scrub
+  hidden = scrub({**data, 'groups': [{'id': 7, 'public_id': 'aaaaaaaaaaaaaaaa'}]})
+  assert (hidden['annotations'][0]['group_id'], hidden['groups'][0]['id'], hidden['annotations'][0]['input_id']) == ('aaaaaaaaaaaaaaaa', 'aaaaaaaaaaaaaaaa', 'cccccccccccccccc')
   # the input's size, when the server knows it
   assert (data['image_width'], data['image_height']) == (None, None)
   apis.sql.image_size_of.return_value = (4000, 3000)

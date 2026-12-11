@@ -239,7 +239,7 @@ def test_public_ids(db, inputs, groups):
   assert row['input_public_id'] is None  # inputs added by the test have none: the API sends their integer id
   from backend.input_annotations import serialize_annotation, serialize_group
   answer = serialize_annotation(row)
-  assert (answer['group'], answer['input'], answer['public_id']) == (group['public_id'], inputs.street, row['public_id'])
+  assert (answer['group_id'], answer['group_public_id'], answer['input_id'], answer['public_id']) == (groups.cars, group['public_id'], inputs.street, row['public_id'])
   # the groups' lists don't count annotations (a scan per request): only one input's do
   assert 'count' not in serialize_group(group) and serialize_group(group, count=3)['count'] == 3
 
