@@ -3,7 +3,7 @@ The inputs of a project, that runs used or that were added before any run, for a
 The rules are in backend/input_collections.py, the SQL in backend/input_catalog.py, thumbnails in backend/thumbnails.py.
 
 GET /api/v1/inputs?project=&q=&folder=&database=&meta=&live=1&missing=hide|show|only&unreachable=show|hide|only&sort=last_run|first_run|runs|path|path_desc|name|meta:<key>|meta_desc:<key>&limit=100&offset=0&facets=
-                  &annotation_group=&label=&annotated=1     filters by annotations (docs/design/annotations.md)
+                  &fact_set=&label=&has_facts=1     filters by facts, e.g. boxes (docs/rfcs/input-facts.md)
 GET /api/v1/inputs?...&fields=id         only the ids of every input that matches (up to MAX_INPUTS), for "Select all matching"
 GET /api/v1/inputs/metadata-values?...&key=&search=   a key's values that contain the search, for a metadata facet's search
 POST /api/v1/inputs {project, inputs: [{database, path, metadata?}]}   adds inputs before any run (`qa inputs add`)
@@ -28,7 +28,7 @@ from qaboard.api import dir_to_url
 
 from backend import app, db_session
 from .. import input_catalog as catalog
-from .. import annotation_catalog
+from .. import fact_catalog
 from ..input_collections import (
   CollectionError, clean_project, search_tokens, normalize_folder, clean_page, clean_sort, flag, thumbnail_size,
   serialize_input, thumbnail_url, input_file, iso, clean_new_inputs, clean_metadata_filters, clean_match, MAX_INPUTS, MAX_RUNS,
@@ -41,7 +41,7 @@ from .. import input_files, input_previews
 from .auth import get_current_user, require_project_access, login_required, ingest_access
 from .files import readable_file
 from ..public_ids import resolves, ref_of, id_of, MISSING
-from ..models import TestInput, AnnotationGroup
+from ..models import TestInput, FactSet
 
 
 logger = logging.getLogger(__name__)
@@ -116,51 +116,51 @@ def filters_from_args() -> catalog.InputFilters:
   )
 
 
-def shown_annotation_groups(project_id: str, user_id: Optional[int], selected: Optional[int] = None) -> Optional[List[dict]]:
+def shown_fact_sets(project_id: str, user_id: Optional[int], selected: Optional[int] = None) -> Optional[List[dict]]:
   """
-  The annotation groups whose annotations the Inputs page counts and filters by: those the user sees from the project
-  (its and its ancestors', not archived, personal ones their creator's), and the group `selected` by a filter, even
+  The sets whose facts the Inputs page counts and filters by: those the user sees from the project (its and its
+  ancestors' shared sets, not archived, and the user's personal ones), and the set `selected` by a filter, even
   archived. None if `selected` isn't one the user sees from the project.
   """
-  from ..input_annotations import is_visible_to
-  groups = annotation_catalog.groups_of(prefixes(project_id), user_id)
-  if selected is not None and selected not in {g['id'] for g in groups}:
-    group = annotation_catalog.group_by_id(selected) if selected != MISSING else None
-    if group is None or group['project_id'] not in prefixes(project_id) or not is_visible_to(group, user_id):
+  from ..input_facts import is_visible_to
+  sets = fact_catalog.sets_of(prefixes(project_id), user_id)
+  if selected is not None and selected not in {s['id'] for s in sets}:
+    fact_set = fact_catalog.set_by_id(selected) if selected != MISSING else None
+    if fact_set is None or fact_set['project_id'] not in prefixes(project_id) or not is_visible_to(fact_set, user_id):
       return None
-    groups = [*groups, group]
-  return groups
+    sets = [*sets, fact_set]
+  return sets
 
 
-def with_annotation_counts(inputs: List[dict], group_ids: List[int]) -> List[dict]:
-  """Adds `annotations` to each Input: how many it has in the groups, counted for the page in one query"""
-  counts = annotation_catalog.annotation_counts([i['id'] for i in inputs], group_ids)
+def with_fact_counts(inputs: List[dict], set_ids: List[int]) -> List[dict]:
+  """Adds `facts` to each Input: how many it has in the sets, counted for the page in one query"""
+  counts = fact_catalog.fact_counts([i['id'] for i in inputs], set_ids)
   for i in inputs:
-    i['annotations'] = counts.get(i['id'], 0)
+    i['facts'] = counts.get(i['id'], 0)
   return inputs
 
 
-def with_annotation_filters(filters: catalog.InputFilters, project_id: str):
+def with_fact_filters(filters: catalog.InputFilters, project_id: str):
   """
-  (filters with the annotation filters of the query string, the groups shown, None), or (None, None, an error
-  response): ?annotation_group= (an integer or public id), ?label=, ?annotated=1, on the groups the user sees.
+  (filters with the facts' filters of the query string, the sets shown, None), or (None, None, an error response):
+  ?fact_set= (an integer or public id), ?label=, ?has_facts=1, on the sets the user sees.
   """
-  from ..input_annotations import clean_ref, clean_label_filter
+  from ..input_facts import clean_ref, clean_label_filter
   try:
-    group_ref = request.args.get('annotation_group')
-    group_id = None
-    if group_ref:
-      group_id = id_of(AnnotationGroup, clean_ref(group_ref, 'annotation_group'))
-      group_id = MISSING if group_id is None else group_id
+    set_ref = request.args.get('fact_set')
+    set_id = None
+    if set_ref:
+      set_id = id_of(FactSet, clean_ref(set_ref, 'fact_set'))
+      set_id = MISSING if set_id is None else set_id
     label = clean_label_filter(request.args.get('label'))
-    annotated = flag(request.args.get('annotated'), False)
+    has_facts = flag(request.args.get('has_facts'), False)
   except CollectionError as e:
     return None, None, error_response(e)
-  groups = shown_annotation_groups(project_id, current_user_info()[1], group_id)
-  if groups is None:
-    return None, None, (jsonify({"error": f"No annotation group {group_ref} in {project_id}.", "reason": "annotation_group_not_found"}), 404)
-  filters = filters.but(annotation_groups=[g['id'] for g in groups], annotation_group=group_id, label=label, annotated=annotated)
-  return filters, groups, None
+  sets = shown_fact_sets(project_id, current_user_info()[1], set_id)
+  if sets is None:
+    return None, None, (jsonify({"error": f"No set {set_ref} in {project_id}.", "reason": "fact_set_not_found"}), 404)
+  filters = filters.but(fact_sets=[s['id'] for s in sets], fact_set=set_id, label=label, has_facts=has_facts)
+  return filters, sets, None
 
 
 def known_image_size(input_id: int) -> tuple:
@@ -211,7 +211,7 @@ def list_inputs():
     return error_response(e)
   if forbidden := require_project_access(None, project_id, 'project.read'):
     return forbidden
-  filters, groups, error = with_annotation_filters(filters, project_id)
+  filters, sets, error = with_fact_filters(filters, project_id)
   if error:
     return error
   if fields == 'id':
@@ -224,15 +224,15 @@ def list_inputs():
                               with_page=not (only_folders or only_metadata), cached=True)
   # which batch-file filters were applied: scripts check it, servers before them ignored `only`/`exclude` (qaboard.inputs.find)
   matched = [name for name in ('only', 'exclude') if getattr(filters, name)]
-  if found.get('annotation_groups') is not None:
-    # the groups' names, and their public ids
-    by_id = {g['id']: g for g in groups}
-    found['annotation_groups'] = sorted(
-      ({"id": g['id'], "public_id": by_id[g['id']].get('public_id'), "name": by_id[g['id']]['name'], "count": g['count']}
-       for g in found['annotation_groups'] if g['id'] in by_id),
-      key=lambda g: (g['name'] or '', g['id']))
-  # how many annotations each input has, in the groups shown (the one filtered by, else those the user sees)
-  inputs = with_annotation_counts([serialize_input(row, project_id) for row in found['inputs']], filters.counted_groups())
+  if found.get('fact_sets') is not None:
+    # the sets' names, and their public ids
+    by_id = {s['id']: s for s in sets}
+    found['fact_sets'] = sorted(
+      ({"id": s['id'], "public_id": by_id[s['id']].get('public_id'), "name": by_id[s['id']]['name'], "count": s['count']}
+       for s in found['fact_sets'] if s['id'] in by_id),
+      key=lambda s: (s['name'] or '', s['id']))
+  # how many facts each input has, in the sets shown (the one filtered by, else those the user sees)
+  inputs = with_fact_counts([serialize_input(row, project_id) for row in found['inputs']], filters.counted_sets())
   return jsonify({**found, "inputs": inputs, "limit": limit, "offset": offset, "matched": matched})
 
 
@@ -253,7 +253,7 @@ def list_metadata_values():
     return error_response(e)
   if forbidden := require_project_access(None, project_id, 'project.read'):
     return forbidden
-  filters, _, error = with_annotation_filters(filters, project_id)
+  filters, _, error = with_fact_filters(filters, project_id)
   if error:
     return error
   return jsonify(catalog.metadata_values(readable_scope(project_id), filters, key, search))
@@ -364,10 +364,6 @@ def get_input(input_id):
     return input_not_found(project_id)
   if not in_scope:
     row = {**row, **catalog.input_stats(input_id, scope)}
-  if row.get('image_width') is None and (size := probe_image_size(row)) is not None:
-    # inputs decoded before sizes were recorded: their header says it (annotations are in its pixels)
-    record_image_size(input_id, size)
-    row = {**row, 'image_width': size[0], 'image_height': size[1]}
   runs = catalog.input_runs(input_id, scope)
   _, user_id = current_user_info()
   # what uses it, beyond the latest runs: the batches that ran on it, the collections that have it
@@ -382,8 +378,16 @@ def get_input(input_id):
                   "batches": batches, "collections": collections, "sidecars": sidecars_of(row)})
 
 
+# (path, mtime) of files whose header said no size (formats only site decoders read): not read again for it, by
+# GET /inputs/<id>/facts nor by thumbnails (which then decode them once: sizes_unknown). Per process.
+probes_failed: set = set()
+
+
 def probe_image_size(row) -> Optional[tuple]:
-  """The size of the input's image from its file's header (thumbnails.image_size), when the user reads the file"""
+  """
+  The size of the input's image from its file's header (thumbnails.image_size), when the user reads the file. Files
+  whose header didn't say it are remembered (probes_failed), so that viewers asking again don't read them again.
+  """
   from ..thumbnails import image_size
   absolute = input_file(row['database'], row['path'])
   if absolute is None:
@@ -391,7 +395,18 @@ def probe_image_size(row) -> Optional[tuple]:
   path, denied = readable_file(f"/s{quote(absolute)}")
   if denied:
     return None
-  return image_size(str(path))
+  try:
+    tried = (str(path), os.stat(path).st_mtime_ns)
+  except OSError:
+    return None
+  if tried in probes_failed:
+    return None
+  size = image_size(str(path))
+  if size is None:
+    if len(probes_failed) > 10_000:
+      probes_failed.clear()
+    probes_failed.add(tried)
+  return size
 
 
 def input_seen_from(input_id: int, project_id: str, scope: List[str]):
@@ -506,7 +521,7 @@ def check_files():
     return error_response(e)
   if forbidden := require_project_access(None, project_id, 'project.read'):
     return forbidden
-  filters, _, error = with_annotation_filters(filters, project_id)
+  filters, _, error = with_fact_filters(filters, project_id)
   if error:
     return error
   import time

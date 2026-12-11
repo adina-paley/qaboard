@@ -112,7 +112,7 @@ def pytest_configure():
     models_mod.BatchNotification = MagicMock()
     models_mod.UsageEvent = MagicMock()
     for name in ('InputProject', 'Collection', 'CollectionVersion', 'CollectionMember', 'CollectionFavorite', 'CollectionPin',
-                 'AnnotationGroup', 'Annotation', 'AnnotationChange'):
+                 'FactSet', 'Fact', 'FactChange'):
         setattr(models_mod, name, MagicMock())
     sys.modules['backend.models'] = models_mod
     sys.modules['backend.backend'] = types.ModuleType('backend.backend')

@@ -385,17 +385,17 @@ class InputFilters:
   storage and the data folders, None: not checked), or under one of the `unreachable` folders (not mounted in the
   server's container, input_files.unreachable_folders), and under none of the `own` folders (the viewer's home:
   they see their own inputs, even without thumbnails). Inputs of the repository (relative paths) are never out of reach.
-  Annotations (docs/design/annotations.md): `annotation_groups` are the groups whose annotations count (those the user
-  sees from the project, not archived: the API lists them), `annotation_group` one to filter by (even archived),
-  `label` a label its annotations have, `annotated` only inputs with annotations (in the group, else in any of
-  `annotation_groups`).
+  Facts about inputs (docs/rfcs/input-facts.md): `fact_sets` are the sets whose facts count (those the user sees from
+  the project, not archived: the API lists them), `fact_set` one to filter by (even archived), `label` a label its
+  facts have (as their key or among their value's labels), `has_facts` only inputs with facts (in the set, else in
+  any of `fact_sets`).
   """
   def __init__(self, tokens: Iterable[str] = (), folder: str = '', database: Optional[str] = None, live: bool = True,
                metadata: Optional[Dict[str, Union[List[str], Dict[str, Optional[float]]]]] = None, prefix: str = 'meta',
                only: Optional[dict] = None, exclude: Optional[dict] = None, missing: str = 'hide', reach: str = 'show',
                readable: Optional[List[str]] = None, unreachable: Optional[List[str]] = None, own: Optional[List[str]] = None,
-               annotation_groups: Sequence[int] = (), annotation_group: Optional[int] = None, label: Optional[str] = None,
-               annotated: bool = False):
+               fact_sets: Sequence[int] = (), fact_set: Optional[int] = None, label: Optional[str] = None,
+               has_facts: bool = False):
     from .input_collections import match_sql
     self.only, self.exclude = only or None, exclude or None
     self.matches: List[str] = []
@@ -424,19 +424,25 @@ class InputFilters:
     self.meta_keys = list(self.metadata)
     # whether `m` has a column `passes` (matches_sql): its bit i set when the input passes the i-th key's filter
     self.m_passes = False
-    self.annotation_groups = sorted(set(annotation_groups or []))
-    self.annotation_group = annotation_group
+    self.fact_sets = sorted(set(fact_sets or []))
+    self.fact_set = fact_set
     self.label = label or None
-    self.annotated = bool(annotated)
+    self.has_facts = bool(has_facts)
 
-  def key(self) -> str:
-    """The filters as JSON, e.g. to cache what they match (from_key gives them back)"""
+  def key(self, facts: bool = True) -> str:
+    """
+    The filters as JSON, e.g. to cache what they match (from_key gives them back). Without `facts`, the facts' filters
+    only when one is active: the sets the user sees (personal ones are per user) don't change what the others match,
+    so the cached metadata facets stay shared (list_inputs).
+    """
     import json
+    with_facts = facts or self.has_fact_filters()
     return json.dumps({"tokens": self.tokens, "folder": self.folder, "database": self.database, "live": self.live,
                        "metadata": self.metadata, "prefix": self.prefix, "only": self.only, "exclude": self.exclude,
                        "missing": self.missing, "reach": self.reach, "readable": self.readable,
-                       "unreachable": self.unreachable, "own": self.own, "annotation_groups": self.annotation_groups,
-                       "annotation_group": self.annotation_group, "label": self.label, "annotated": self.annotated},
+                       "unreachable": self.unreachable, "own": self.own,
+                       **({"fact_sets": self.fact_sets, "fact_set": self.fact_set, "label": self.label,
+                           "has_facts": self.has_facts} if with_facts else {})},
                       sort_keys=True)
 
   @classmethod
@@ -464,34 +470,35 @@ class InputFilters:
         params[f'{p}_values_{i}'] = list(wanted)
     for name in ('readable', 'unreachable', 'own'):
       params[f'{self.prefix}_reach_{name}'] = [like_escape(folder.rstrip('/')) + '/%' for folder in getattr(self, name) or []]
-    params[f'{self.prefix}_annotation_groups'] = self.annotation_groups
-    params[f'{self.prefix}_annotation_group_ids'] = self.counted_groups()
+    params[f'{self.prefix}_fact_sets'] = self.fact_sets
+    params[f'{self.prefix}_fact_set_ids'] = self.counted_sets()
     if self.label:
-      params[f'{self.prefix}_annotation_label'] = self.label
+      params[f'{self.prefix}_fact_label'] = self.label
     return {**params, **self.match_params}
 
-  def counted_groups(self) -> List[int]:
-    """The groups whose annotations the filters and counts look at: the group filtered by, else all those shown"""
-    return [self.annotation_group] if self.annotation_group is not None else self.annotation_groups
+  def counted_sets(self) -> List[int]:
+    """The sets whose facts the filters and counts look at: the set filtered by, else all those shown"""
+    return [self.fact_set] if self.fact_set is not None else self.fact_sets
 
-  def has_annotation_filters(self) -> bool:
-    return self.annotated or self.annotation_group is not None or self.label is not None
+  def has_fact_filters(self) -> bool:
+    return self.has_facts or self.fact_set is not None or self.label is not None
 
-  def in_annotations(self, alias: str = 'ti', group: bool = True, label: bool = True) -> List[str]:
+  def in_facts(self, alias: str = 'ti', by_set: bool = True, by_label: bool = True) -> List[str]:
     """
-    The annotation filters: an EXISTS per input, a probe in the partial index ix_annotations_live_test_input_id.
-    Facets ignore their own: the groups' counts the group filter (`group` False), the labels' the label filter.
+    The facts' filters: an EXISTS per input, a probe in the partial index ix_facts_live_input_id.
+    Facets ignore their own: the sets' counts the set filter (`by_set` False), the labels' the label filter.
     """
-    by_group = group and self.annotation_group is not None
-    by_label = label and self.label is not None
-    if not (self.annotated or by_group or by_label):
+    from .fact_catalog import has_label_sql
+    by_set = by_set and self.fact_set is not None
+    by_label = by_label and self.label is not None
+    if not (self.has_facts or by_set or by_label):
       return []
     p = self.prefix
-    groups = f"{p}_annotation_group_ids" if by_group else f"{p}_annotation_groups"
-    with_label = f" AND a.labels @> ARRAY[CAST(:{p}_annotation_label AS text)]" if by_label else ""
+    sets = f"{p}_fact_set_ids" if by_set else f"{p}_fact_sets"
+    with_label = f" AND {has_label_sql(f'{p}_fact_label')}" if by_label else ""
     return [f"""EXISTS (
-      SELECT 1 FROM annotations a
-      WHERE a.test_input_id = {alias}.id AND a.deleted_at IS NULL AND a.group_id = ANY(CAST(:{groups} AS integer[])){with_label}
+      SELECT 1 FROM facts f
+      WHERE f.input_id = {alias}.id AND f.deleted_at IS NULL AND f.set_id = ANY(CAST(:{sets} AS integer[])){with_label}
     )"""]
 
   def search(self, live: bool = True) -> List[str]:
@@ -520,9 +527,9 @@ class InputFilters:
   def in_metadata(self, alias: str = 'ti') -> List[str]:
     """
     The metadata filters: every key, any of its values, or a number in its range; `only`, `exclude`; and the
-    annotations' (facts about inputs too: every facet but theirs counts with them)
+    facts' (every facet but theirs counts with them)
     """
-    return self.in_keys(alias) + self.in_matches(alias) + self.in_annotations(alias)
+    return self.in_keys(alias) + self.in_matches(alias) + self.in_facts(alias)
 
   def in_keys(self, alias: str = 'ti') -> List[str]:
     """A clause per metadata filter, in the order of `meta_keys`; on `m` with `m_passes`, one for them all"""
@@ -705,12 +712,23 @@ def list_inputs(projects: Sequence[str], filters: InputFilters, sort: str = 'las
     with_facets = offset == 0
   if not with_facets:
     return {"inputs": page, "total": None, "databases": None, "folders": None, "root": None, "location": None,
-            "here": None, "metadata": None, "annotation_groups": None, "labels": None}
+            "here": None, "metadata": None, "fact_sets": None, "labels": None}
+  with_facts = with_metadata and bool(filters.fact_sets)
   if cached:
-    facets = cached_facets(tuple(projects), filters.key(), with_metadata, with_folders, facets_version(projects))
+    # the facts' facets apart: they change with every box drawn, the metadata facets don't. The cache key and version
+    # of the others name the facts (the sets the user sees, their generation) only when a facts filter is active.
+    version = facets_version(projects, filters.fact_sets if filters.has_fact_filters() else ())
+    facets = cached_facets(tuple(projects), filters.key(facts=False), with_metadata, with_folders, version)
+    facets = {**facets, **(cached_fact_facets(tuple(projects), filters.key(), version[:5] + facts_generation(filters.fact_sets))
+                           if with_facts else no_fact_facets(with_metadata))}
   else:
-    facets = facets_of(scope, params, filters, with_metadata, with_folders)
+    facets = {**facets_of(scope, params, filters, with_metadata, with_folders),
+              **(fact_facets_of(scope, params, filters) if with_facts else no_fact_facets(with_metadata))}
   return {"inputs": page, **facets}
+
+
+def no_fact_facets(with_metadata: bool) -> dict:
+  return {"fact_sets": [] if with_metadata else None, "labels": [] if with_metadata else None}
 
 
 # Facets are cached for the same filters on the same inputs, as long as what they count is the same: users come back to
@@ -727,9 +745,9 @@ def list_inputs(projects: Sequence[str], filters: InputFilters, sort: str = 'las
 FACETS_TTL = 24 * 3600
 FACETS_TTL_ALONE = 300
 METADATA_GENERATION = "qaboard:inputs:metadata-generation"
-# annotations added, deleted, restored or relabeled (annotations_changed): the annotation facets change, not the
-# metadata store (its version is facets_version's first 4 items)
-ANNOTATIONS_GENERATION = "qaboard:inputs:annotations-generation"
+# facts added, deleted, restored or relabeled in a set (facts_changed): a counter per project of the sets, which only the
+# facts' facets read (fact_facets_of), and the other facets when a facts filter is active
+FACTS_GENERATION = "qaboard:inputs:facts-generation:{}"
 
 FACETS_VERSION_SQL = f"""
   SELECT count(*) AS n, max(test_input_id) AS last, count(*) FILTER (WHERE {HIDDEN}) AS hidden,
@@ -738,39 +756,67 @@ FACETS_VERSION_SQL = f"""
 """
 
 
-def facets_version(projects: Sequence[str]) -> tuple:
+def facets_version(projects: Sequence[str], fact_sets: Sequence[int] = ()) -> tuple:
   """
   What the facets of the projects' inputs depend on, besides the filters: cheap (the scope's rows of input_projects).
-  Its first 4 items are what the metadata store depends on (metadata_store.store_of): not the live filter.
+  Its first 4 items are what the metadata store depends on (metadata_store.store_of): not the live filter. With
+  `fact_sets` (a facts filter is active), the facts' generation of their projects follows (facts_generation).
   """
   import time
   row = one_of(FACETS_VERSION_SQL, {"projects": list(projects)}) or {}
   generation: object = ('alone', int(time.time() // FACETS_TTL_ALONE))
-  annotations_generation: object = generation
   # Not asked again for a while after it failed: redis-py tries to connect for seconds, and every facets request asks
   if redis_available():
     try:
-      generation, annotations_generation = redis_client.mget([METADATA_GENERATION, ANNOTATIONS_GENERATION])
+      generation = redis_client.get(METADATA_GENERATION)
     except Exception:
       redis_failed()
-  return (int(row.get('n') or 0), row.get('last'), generation, local_generation[0],
-          (int(row.get('hidden') or 0), int(row.get('hidden_ids') or 0)), (annotations_generation, local_annotations_generation[0]))
+  version = (int(row.get('n') or 0), row.get('last'), generation, local_generation[0],
+             (int(row.get('hidden') or 0), int(row.get('hidden_ids') or 0)))
+  return version + facts_generation(fact_sets) if fact_sets else version
 
 
 # metadata_changed in this process: without Redis, its own changes still reach its cached facets
 local_generation = [0]
-local_annotations_generation = [0]
+# facts_changed in this process, per project
+local_facts_generation: Dict[str, int] = {}
 
 
-def annotations_changed():
+def projects_of_sets(set_ids: Sequence[int]) -> List[str]:
+  """The projects of these sets, sorted"""
+  if not set_ids:
+    return []
+  return [row['project_id'] for row in rows_of(
+    "SELECT DISTINCT project_id FROM fact_sets WHERE id = ANY(CAST(:ids AS integer[])) ORDER BY project_id", {"ids": list(set_ids)})]
+
+
+def facts_generation(set_ids: Sequence[int]) -> tuple:
   """
-  Annotations were added, deleted, restored or relabeled: the cached annotation facets are stale (of every project:
-  groups are seen from subprojects). After the commit. Best effort, like metadata_changed.
+  ((project, generation, local generation)...) of the projects of these sets: what their facts' facets depend on,
+  besides the inputs and filters. Changes in a project's sets don't touch other projects' cached facets.
   """
-  local_annotations_generation[0] += 1
+  import time
+  projects = projects_of_sets(set_ids)
+  if not projects:
+    return ()
+  generations: list = [('alone', int(time.time() // FACETS_TTL_ALONE))] * len(projects)
   if redis_available():
     try:
-      redis_client.incr(ANNOTATIONS_GENERATION)
+      generations = redis_client.mget([FACTS_GENERATION.format(project) for project in projects])
+    except Exception:
+      redis_failed()
+  return (tuple((project, generation, local_facts_generation.get(project, 0)) for project, generation in zip(projects, generations)),)
+
+
+def facts_changed(project_id: str):
+  """
+  Facts of a set of the project were added, deleted, restored or relabeled (or a set was shared or archived): the
+  cached facts' facets of the projects that see it are stale. After the commit. Best effort, like metadata_changed.
+  """
+  local_facts_generation[project_id] = local_facts_generation.get(project_id, 0) + 1
+  if redis_available():
+    try:
+      redis_client.incr(FACTS_GENERATION.format(project_id))
     except Exception:
       redis_failed()
 
@@ -794,6 +840,13 @@ def cached_facets(projects: tuple, filters_key: str, with_metadata: bool, with_f
   """facets_of, cached: the arguments are the key (`version`: facets_version)"""
   filters = InputFilters.from_key(filters_key)
   return facets_of(scope_sql(projects), query_params(projects, filters), filters, with_metadata, with_folders, version)
+
+
+@hybrid_cache(ttl=FACETS_TTL, maxsize=64)
+def cached_fact_facets(projects: tuple, filters_key: str, version: tuple) -> dict:
+  """fact_facets_of, cached: the arguments are the key (`version`: facets_version's first 5 items, then facts_generation)"""
+  filters = InputFilters.from_key(filters_key)
+  return fact_facets_of(scope_sql(projects), query_params(projects, filters), filters)
 
 
 def matches_sql(scope: str, filters: InputFilters, with_meta: bool = True) -> str:
@@ -900,11 +953,9 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
             SELECT m.database, count(*) AS count FROM m {where(filters.in_folder('m') + filters.in_metadata('m') + filters.in_files('m'))}
             GROUP BY m.database ORDER BY count(*) DESC, m.database LIMIT {MAX_DATABASES}
           ) d) AS databases""")
-  if with_metadata and filters.annotation_groups:
-    columns += annotation_facets_sql(filters)
   if store is not None:
     # counted in memory (backend/metadata_store.py): the matches, and which metadata filters each passes
-    base = filters.in_folder('m') + filters.in_database('m') + filters.in_matches('m') + filters.in_annotations('m') + filters.in_files('m')
+    base = filters.in_folder('m') + filters.in_database('m') + filters.in_matches('m') + filters.in_facts('m') + filters.in_files('m')
     passes = "m.passes" if filters.meta_keys else "0"
     columns.append(f"(SELECT string_agg(m.id || ' ' || {passes}, ' ') FROM m {where(base)}) AS metadata_matches")
   elif with_metadata:
@@ -944,9 +995,6 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
     "folders": [{"folder": folder_of(f), "name": f['name'], "count": int(f['count'])} for f in facets.get('folders') or []] if with_folders else None,
     "databases": [{"database": d['database'], "count": int(d['count'])} for d in facets.get('databases') or []] if with_metadata else None,
     "metadata": metadata_facets(filters, metadata_rows, key_facets) if with_metadata else None,
-    # {id, count} of the groups with annotations on the matches (the API adds their names), and their labels
-    "annotation_groups": [{"id": g['id'], "count": int(g['count'])} for g in facets.get('annotation_groups') or []] if with_metadata else None,
-    "labels": [{"label": label['label'], "count": int(label['count'])} for label in facets.get('labels') or []] if with_metadata else None,
   }
 
 
@@ -954,33 +1002,41 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
 MAX_LABELS = 200
 
 
-def annotation_facets_sql(filters: InputFilters) -> List[str]:
+def fact_facets_of(scope: str, params: dict, filters: InputFilters) -> dict:
   """
-  The annotation facets, columns of facets_of's query on the matches `m`: how many inputs have annotations in each
-  group (with the label filtered by, if any: not the group filter), and with each label (in the group filtered by,
-  else in the groups shown: not the label filter). The other filters apply.
+  The facts' facets of the matches, in one query: {fact_sets: [{id, count}] (the API adds their names), labels:
+  [{label, count}]}. How many inputs have facts in each set (with the label filtered by, if any: not the set filter),
+  and with each label (in the set filtered by, else in the sets shown: not the label filter). The other filters apply.
   """
   p = filters.prefix
   others = filters.in_folder('m') + filters.in_database('m') + filters.in_keys('m') + filters.in_matches('m') + filters.in_files('m')
-  label = f" AND a.labels @> ARRAY[CAST(:{p}_annotation_label AS text)]" if filters.label else ""
-  # "has annotations" restricts the labels and groups listed to annotated inputs anyway: nothing to add for it
-  return [
-    f"""(SELECT coalesce(json_agg(ag), '[]') FROM (
-          SELECT a.group_id AS id, count(DISTINCT m.id) AS count
-          FROM m JOIN annotations a ON a.test_input_id = m.id AND a.deleted_at IS NULL
-            AND a.group_id = ANY(CAST(:{p}_annotation_groups AS integer[])){label}
-          {where(others)}
-          GROUP BY a.group_id
-        ) ag) AS annotation_groups""",
-    f"""(SELECT coalesce(json_agg(al), '[]') FROM (
-          SELECT l.label, count(DISTINCT m.id) AS count
-          FROM m JOIN annotations a ON a.test_input_id = m.id AND a.deleted_at IS NULL
-            AND a.group_id = ANY(CAST(:{p}_annotation_group_ids AS integer[]))
-          CROSS JOIN LATERAL unnest(a.labels) AS l(label)
-          {where(others)}
-          GROUP BY l.label ORDER BY count(DISTINCT m.id) DESC, l.label LIMIT {MAX_LABELS}
-        ) al) AS labels""",
-  ]
+  from .fact_catalog import has_label_sql, LABELS_OF
+  label = f" AND {has_label_sql(f'{p}_fact_label')}" if filters.label else ""
+  reads_meta = bool(filters.matches) or bool(filters.meta_keys)
+  # "has facts" restricts the labels and sets listed to inputs with facts anyway: nothing to add for it
+  no_jit()
+  facets = one_of(f"""{matches_sql(scope, filters, with_meta=reads_meta)}
+    SELECT
+      (SELECT coalesce(json_agg(fs), '[]') FROM (
+        SELECT f.set_id AS id, count(DISTINCT m.id) AS count
+        FROM m JOIN facts f ON f.input_id = m.id AND f.deleted_at IS NULL
+          AND f.set_id = ANY(CAST(:{p}_fact_sets AS integer[])){label}
+        {where(others)}
+        GROUP BY f.set_id
+      ) fs) AS fact_sets,
+      (SELECT coalesce(json_agg(fl), '[]') FROM (
+        SELECT l.label, count(DISTINCT m.id) AS count
+        FROM m JOIN facts f ON f.input_id = m.id AND f.deleted_at IS NULL
+          AND f.set_id = ANY(CAST(:{p}_fact_set_ids AS integer[]))
+        {LABELS_OF}
+        {where(others)}
+        GROUP BY l.label ORDER BY count(DISTINCT m.id) DESC, l.label LIMIT {MAX_LABELS}
+      ) fl) AS labels
+  """, params) or {}
+  return {
+    "fact_sets": [{"id": s['id'], "count": int(s['count'])} for s in facets.get('fact_sets') or []],
+    "labels": [{"label": label['label'], "count": int(label['count'])} for label in facets.get('labels') or []],
+  }
 
 
 def metadata_values_sql(filters: InputFilters, key: bool = False, search: bool = False, key_param: str = 'facet_key') -> str:
@@ -1583,6 +1639,12 @@ def missing_members(version_id: int) -> int:
     SELECT count(*) AS n FROM collection_members m JOIN test_inputs ti ON ti.id = m.test_input_id
     WHERE m.version_id = :version_id AND ti.file_missing_since IS NOT NULL
   """, {"version_id": version_id}) or {}).get('n') or 0)
+
+
+def member_regions(version_id: int) -> List[dict]:
+  """[{test_input_id, region}] of a version's members about a region of their input (crops)"""
+  return rows_of("SELECT test_input_id, region FROM collection_members WHERE version_id = :version_id AND region IS NOT NULL",
+                 {"version_id": version_id})
 
 
 def member_ids(version_id: int) -> set:

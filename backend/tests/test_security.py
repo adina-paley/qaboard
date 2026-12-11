@@ -1734,7 +1734,7 @@ PROJECT_CHECKS = {
   "check_sender",
   # exports to a folder and as a zip (api/export_files.py, export_zip.py): require_project_access, then check_runs_access
   "read_request",
-  "get_milestone", "get_collection", "get_annotation_group", "get_annotation", "editable_annotation", "resolved", "managed_account", "check_read_access", "readable_file", "_video_path", "input_path", "github_workflow", "gitlab_project", "jenkins_trigger_access",
+  "get_milestone", "get_collection", "get_fact_set", "get_fact", "editable_fact", "resolved", "managed_account", "check_read_access", "readable_file", "_video_path", "input_path", "github_workflow", "gitlab_project", "jenkins_trigger_access",
 }
 UNCHECKED_PROJECT_ROUTES = {
   # the first admin of a new server saves the recommended projects.* settings: no project yet, the setup token checks

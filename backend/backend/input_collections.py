@@ -85,16 +85,17 @@ def clean_text(value, max_length: int, name: str) -> str:
 Member = Tuple[int, Optional[dict]]
 
 # A region's keys: x, y, w, h in the input's pixels (as shown: EXIF orientation applied), the input's size they're in,
-# and where it came from (an annotation, its group: their public or integer ids, as the client sent them)
+# and the box it came from (`fact`: a fact's id, sent as an integer or public id, stored as its public id once the API
+# checked that the user sees it: api/collections.py check_regions)
 REGION_COORDINATES = ('x', 'y', 'w', 'h')
-REGION_KEYS = (*REGION_COORDINATES, 'image_width', 'image_height', 'annotation', 'group')
+REGION_KEYS = (*REGION_COORDINATES, 'image_width', 'image_height', 'fact')
 MAX_COORDINATE = 1_000_000
 
 
 def clean_region(value, where: str = 'region') -> Optional[dict]:
   """
   A member's region: {x, y, w, h} (integers, w, h > 0) and optionally image_width, image_height (both: x + w and
-  y + h within them), annotation, group (ids). None for none. Raises CollectionError.
+  y + h within them), fact (an id: the box it came from). None for none. Raises CollectionError.
   """
   from .public_ids import parse_ref
   if value is None:
@@ -121,19 +122,20 @@ def clean_region(value, where: str = 'region') -> Optional[dict]:
     raise CollectionError(f"`{where}`: send both image_width and image_height, or neither", reason='invalid_region')
   if 'image_width' in region and (region['x'] + region['w'] > region['image_width'] or region['y'] + region['h'] > region['image_height']):
     raise CollectionError(f"`{where}` goes out of the image ({region['image_width']}x{region['image_height']})", reason='invalid_region')
-  for key in ('annotation', 'group'):
-    if value.get(key) is not None:
-      parsed = parse_ref(value[key])
-      if parsed is None:
-        raise CollectionError(f"`{where}.{key}` must be an id", reason='invalid_region')
-      region[key] = parsed[1]
+  if value.get('fact') is not None:
+    parsed = parse_ref(value['fact']) if not isinstance(value['fact'], bool) else None
+    if parsed is None:
+      raise CollectionError(f"`{where}.fact` must be an id", reason='invalid_region')
+    region['fact'] = parsed[1]
   return region
 
 
-def region_key(region: Optional[dict]) -> Optional[str]:
-  """What makes two regions the same member: their JSON, keys sorted"""
-  import json
-  return None if region is None else json.dumps(region, sort_keys=True)
+def region_key(region: Optional[dict]) -> Optional[tuple]:
+  """
+  What makes two regions of an input the same member: x, y, w, h (the web app's member_key in src/inputs/api.js), not
+  where they came from nor the size they were sent with
+  """
+  return None if region is None else tuple(region.get(k) for k in REGION_COORDINATES)
 
 
 def clean_members(value) -> List[Member]:

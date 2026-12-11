@@ -73,7 +73,7 @@ def apis(monkeypatch):
                'input_runs', 'input_batches', 'input_collections', 'inputs_outside', 'collections_of', 'collection_by_id', 'find_collection', 'name_taken',
                'create_collection', 'add_version', 'update_collection', 'versions_of', 'version_of', 'members', 'member_ids',
                'member_refs', 'favorite_ids', 'set_favorite', 'pins_of', 'set_pin', 'group_ids_of', 'groups_of', 'group_exists', 'add_inputs', 'clear_pins', 'archived_count', 'metadata_values',
-               'image_sizes_of', 'image_size_of', 'record_image_size'):
+               'image_sizes_of', 'image_size_of', 'record_image_size', 'member_regions'):
     mock = MagicMock(name=name)
     monkeypatch.setattr(catalog, name, mock)
     setattr(fake, name, mock)
@@ -91,14 +91,16 @@ def apis(monkeypatch):
   fake.image_sizes_of.return_value = []
   fake.image_size_of.return_value = (None, None)
   fake.record_image_size.return_value = True
-  # the annotation groups the Inputs page and collections count annotations in (backend/annotation_catalog.py)
-  from backend import annotation_catalog
-  for name in ('groups_of', 'annotation_counts', 'group_by_id'):
-    mock = MagicMock(name=f"annotations.{name}")
-    monkeypatch.setattr(annotation_catalog, name, mock)
-    setattr(fake, f"annotations_{name}", mock)
-  fake.annotations_groups_of.return_value = []
-  fake.annotations_annotation_counts.return_value = {}
+  fake.member_regions.return_value = []
+  # the sets the Inputs page and collections count facts in (backend/fact_catalog.py)
+  from backend import fact_catalog
+  for name in ('sets_of', 'fact_counts', 'set_by_id', 'facts_by_ref'):
+    mock = MagicMock(name=f"facts.{name}")
+    monkeypatch.setattr(fact_catalog, name, mock)
+    setattr(fake, f"facts_{name}", mock)
+  fake.facts_sets_of.return_value = []
+  fake.facts_fact_counts.return_value = {}
+  fake.facts_facts_by_ref.return_value = []
   yield SimpleNamespace(inputs=inputs, collections=collections, sql=fake, permissions=permissions, user=user, db=db_session, audited=audited)
 
 
@@ -701,12 +703,13 @@ def test_resolve(apis, dummy_app):
 def test_crops_are_members_with_a_region(apis, dummy_app):
   """A member is an input, or a region of it (a crop): the same input with two regions is two members"""
   apis.sql.create_collection.return_value = 3
-  left, right = {'x': 0, 'y': 0, 'w': 10, 'h': 10}, {'x': 20, 'y': 5, 'w': 10, 'h': 10, 'image_width': 100, 'image_height': 80, 'annotation': 'abcdefghijklmnop', 'group': 7}
+  left, right = {'x': 0, 'y': 0, 'w': 10, 'h': 10}, {'x': 20, 'y': 5, 'w': 10, 'h': 10, 'image_width': 100, 'image_height': 80}
   def create(inputs, name='crops'):
     return call(dummy_app, apis.collections.create_collection, url='/api/v1/collections', method='POST', json={'project': 'a', 'name': name, 'inputs': inputs})
-  response = create([{'input': 5, 'region': left}, {'input': 5, 'region': right}, 5, {'input': 5, 'region': dict(left)}, 6])
+  response = create([{'input': 5, 'region': left}, {'input': 5, 'region': right}, 5, {'input': 5, 'region': dict(left)}, 6,
+                     {'input': 5, 'region': {**left, 'image_width': 100, 'image_height': 80}}])
   assert response.status_code == 201
-  # duplicates (the same input, the same region) once
+  # duplicates (the same input, the same x, y, w, h: the web app's member_key) once
   assert apis.sql.create_collection.call_args[0][3] == [(5, left), (5, right), (5, None), (6, None)]
   assert apis.sql.inputs_outside.call_args[0] == ([5, 6], ['a', 'a/b'])
   assert apis.audited[-1][1]['meta']['regions'] == 2
@@ -721,7 +724,8 @@ def test_crops_are_members_with_a_region(apis, dummy_app):
   # what a region can't be
   for region in ({'x': 0, 'y': 0, 'w': 0, 'h': 1}, {'x': 0, 'y': 0, 'w': 1}, {'x': -1, 'y': 0, 'w': 1, 'h': 1}, {'x': 0, 'y': 0, 'w': 1, 'h': 1, 'color': 'red'},
                  {'x': 0, 'y': 0, 'w': 1, 'h': 1, 'image_width': 5}, {'x': 4, 'y': 0, 'w': 2, 'h': 1, 'image_width': 5, 'image_height': 5},
-                 {'x': True, 'y': 0, 'w': 1, 'h': 1}, {'x': 0, 'y': 0, 'w': 1, 'h': 1, 'annotation': 'not an id'}, 'x'):
+                 {'x': True, 'y': 0, 'w': 1, 'h': 1}, {'x': 0, 'y': 0, 'w': 1, 'h': 1, 'fact': 'not an id'},
+                 {'x': 0, 'y': 0, 'w': 1, 'h': 1, 'annotation': 1}, 'x'):
     response = create([{'input': 5, 'region': region}])
     assert (response.status_code, response.get_json()['reason']) == (400, 'invalid_region'), region
   assert create([{'region': left}]).status_code == 400
@@ -739,10 +743,10 @@ def test_crops_in_a_collections_pages_and_for_batches(apis, dummy_app):
     {'id': 5, 'database': '/d', 'path': 'x.png', 'data': {}, 'position': 0, 'region': {'x': 1, 'y': 2, 'w': 3, 'h': 4}, 'image_width': 100, 'image_height': 80},
     {'id': 5, 'database': '/d', 'path': 'x.png', 'data': {}, 'position': 1, 'region': None, 'image_width': 100, 'image_height': 80},
   ], "total": 2, "missing": 0}
-  apis.sql.annotations_groups_of.return_value = [{'id': 7}]
-  apis.sql.annotations_annotation_counts.return_value = {5: 2}
+  apis.sql.facts_sets_of.return_value = [{'id': 7}]
+  apis.sql.facts_fact_counts.return_value = {5: 2}
   data = call(dummy_app, apis.collections.collection_inputs, 3, url='/api/v1/collections/3/inputs?project=a').get_json()
-  assert [(i['position'], i.get('region'), i['image_width'], i['annotations']) for i in data['inputs']] == [(0, {'x': 1, 'y': 2, 'w': 3, 'h': 4}, 100, 2), (1, None, 100, 2)]
+  assert [(i['position'], i.get('region'), i['image_width'], i['facts']) for i in data['inputs']] == [(0, {'x': 1, 'y': 2, 'w': 3, 'h': 4}, 100, 2), (1, None, 100, 2)]
   # qa batch and scripts get the regions
   apis.sql.find_collection.return_value = collection_row()
   apis.sql.member_refs.return_value = [{'id': 5, 'database': '/d', 'path': 'x.png', 'region': {'x': 1, 'y': 2, 'w': 3, 'h': 4}}, {'id': 5, 'database': '/d', 'path': 'x.png', 'region': None}]
@@ -751,8 +755,54 @@ def test_crops_in_a_collections_pages_and_for_batches(apis, dummy_app):
   assert 'region' not in data['inputs'][1]
 
 
+def test_new_versions_check_the_crops_they_add_only(apis, dummy_app):
+  """Crops already in the version saved before are kept as they were: an input whose size changed since doesn't block new versions"""
+  apis.sql.add_version.return_value = 3
+  apis.sql.version_of.side_effect = lambda collection_id, version: version_row(min(version, 2))
+  old = {'x': 50, 'y': 50, 'w': 40, 'h': 40, 'image_width': 100, 'image_height': 100, 'fact': 'abcdefghijklmnop'}
+  apis.sql.member_regions.return_value = [{'test_input_id': 5, 'region': old}]
+  # the input is now smaller: the old crop goes out of it
+  apis.sql.image_sizes_of.return_value = [{'id': 5, 'image_width': 60, 'image_height': 60}]
+  new = {'x': 0, 'y': 0, 'w': 10, 'h': 10}
+  # sent back as the page shows it (maybe without its size), and a new crop
+  response = call(dummy_app, apis.collections.save_version, 3, url='/api/v1/collections/3/versions', method='POST',
+                  json={'base_version': 2, 'inputs': [{'input': 5, 'region': {k: old[k] for k in 'xywh'}}, {'input': 5, 'region': new}]})
+  assert response.status_code == 201, response.get_json()
+  assert apis.sql.add_version.call_args[0][2] == [(5, old), (5, {**new, 'image_width': 60, 'image_height': 60})]
+  assert apis.sql.image_sizes_of.call_args[0] == ([5],)
+  # a new crop out of the input is still refused
+  response = call(dummy_app, apis.collections.save_version, 3, url='/api/v1/collections/3/versions', method='POST',
+                  json={'base_version': 2, 'inputs': [{'input': 5, 'region': {'x': 55, 'y': 0, 'w': 10, 'h': 10}}]})
+  assert (response.status_code, response.get_json()['reason']) == (400, 'invalid_region')
+
+
+def test_crops_say_which_box_they_came_from(apis, dummy_app):
+  """A crop's `fact`: a box the user sees from the project, on that input, stored by its public id"""
+  apis.sql.create_collection.return_value = 3
+  def create(region, input_id=5):
+    return call(dummy_app, apis.collections.create_collection, url='/api/v1/collections', method='POST',
+                json={'project': 'a', 'name': 'crops', 'inputs': [{'input': input_id, 'region': region}]})
+  box = {'id': 40, 'public_id': 'abcdefghijklmnop', 'set_id': 7, 'input_id': 5, 'deleted_at': None}
+  apis.sql.facts_facts_by_ref.return_value = [box]
+  apis.sql.facts_set_by_id.return_value = {'id': 7, 'project_id': 'a', 'shared': True, 'created_by_id': 1}
+  region = {'x': 0, 'y': 0, 'w': 10, 'h': 10}
+  # by its integer or public id: stored by its public id
+  for ref in (40, 'abcdefghijklmnop'):
+    assert create({**region, 'fact': ref}).status_code == 201
+    assert apis.sql.create_collection.call_args[0][3] == [(5, {**region, 'fact': 'abcdefghijklmnop'})]
+  # another input's box, a box that doesn't exist
+  for input_id, ref in ((6, 40), (5, 41)):
+    response = create({**region, 'fact': ref}, input_id)
+    assert (response.status_code, response.get_json()['reason']) == (400, 'fact_not_found'), (input_id, ref)
+  # a box of someone else's personal set, of a project not seen from here
+  for fact_set in ({'id': 7, 'project_id': 'a', 'shared': False, 'created_by_id': 1}, {'id': 7, 'project_id': 'z', 'shared': True, 'created_by_id': 2}):
+    apis.sql.facts_set_by_id.return_value = fact_set
+    response = create({**region, 'fact': 40})
+    assert (response.status_code, response.get_json()['reason']) == (400, 'fact_not_found'), fact_set
+
+
 def test_inputs_sizes_are_recorded(apis, image, dummy_app, monkeypatch):
-  """Annotations are in the input's pixels: the server records its size when it decodes it, or reads its header"""
+  """Boxes are in the input's pixels: the server records its size when it decodes it, or reads its header"""
   from PIL import Image
   # a photo taken in portrait: 600x300 pixels, shown 300x600 (EXIF orientation 6)
   photo = Image.new('RGB', (600, 300), (20, 200, 20))
@@ -761,15 +811,17 @@ def test_inputs_sizes_are_recorded(apis, image, dummy_app, monkeypatch):
   photo.save(image / 'portrait.jpg', exif=exif)
   apis.sql.input_in_scope.side_effect = lambda input_id, scope: {'id': input_id, 'database': str(image), 'path': 'portrait.jpg' if input_id == 6 else 'red.png', 'data': {}, 'runs': 1}
   apis.sql.input_runs.return_value = []
-  # the input's page reads the header when the size isn't known
+  # the input's page doesn't read the file (GET /inputs/<id>/facts does, when there are sets: test_facts_api.py)
   data = call(dummy_app, apis.inputs.get_input, 6, url='/api/v1/inputs/6?project=a').get_json()
-  assert (data['image_width'], data['image_height']) == (300, 600)
-  assert apis.sql.record_image_size.call_args[0] == (6, 300, 600)
+  assert (data['image_width'], data['image_height']) == (None, None)
+  apis.sql.record_image_size.assert_not_called()
   # a thumbnail records it when it decodes the input (it's shown as browsers show it: rotated)
   apis.sql.record_image_size.reset_mock()
   response = call(dummy_app, apis.inputs.input_thumbnail, 1, url='/api/v1/inputs/1/thumbnail?project=a&size=1024')
   assert response.status_code == 200
   assert apis.sql.record_image_size.call_args[0] == (1, 600, 300)
+  response = call(dummy_app, apis.inputs.input_thumbnail, 6, url='/api/v1/inputs/6/thumbnail?project=a&size=1024')
+  assert apis.sql.record_image_size.call_args[0] == (6, 300, 600)
   response = call(dummy_app, apis.inputs.input_thumbnail, 6, url='/api/v1/inputs/6/thumbnail?project=a&size=128')
   import io
   assert Image.open(io.BytesIO(response.get_data())).size == (64, 128)
