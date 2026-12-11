@@ -96,11 +96,19 @@ A write always names its set ("Draw into: review/flare"). Never "edit what the v
 3. **Tools sync back** into sets named after their task (CVAT/COCO first), one direction.
 
 ## What exists already
-The branch `feature/region-annotations` (adina-paley/qaboard) ports the first version of step 1, built before this
-RFC: `annotation_groups` and `annotations` tables with the same shape as above (groups = sets, an annotation = a
-box fact with labels and fields), history, the editor, filters and crops. If this RFC is accepted, it is renamed
-to `fact_sets` / `facts`, its team-edited groups become shared sets with collections' permissions, and its labels
-move into `key`/`value` as above, before merging.
+A first version of step 1 was built before this RFC, with `annotation_groups` and `annotations` tables of the same
+shape (groups = sets, an annotation = a box fact with labels and fields), history, the editor, filters and crops.
+It is renamed to `fact_sets` / `facts` as above, its team-edited groups become shared sets with collections'
+permissions, and its labels move into `key`/`value`, before it is proposed for merging.
+
+### Two kinds of crops
+Export to a collection (commit page, `docs/design/export-to-collection.md`) can also cut regions out of runs'
+images: those crops are **new files**, registered as new inputs with a lineage edge (`producer.region`). They are a
+different thing from the crops above, which are **regions of an existing input** (`item.region`, no new file):
+- a region member is the canonical crop of an input: training code reads the input and crops it, the input's facts
+  and size stay its own, and nothing is copied;
+- an exported crop is derived data, for when the pixels must exist as a file (a tool that can't crop, an archive).
+  It has no `item.region`: it *is* the region, and its lineage says where it came from.
 
 ## Questions for review
 1. **Names**: `fact_sets` / `facts`, or `input_sets` / `input_facts`?
