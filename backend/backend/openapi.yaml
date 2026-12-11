@@ -1979,6 +1979,34 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
 
+  /collections/name-check:
+    get:
+      tags: [Collections]
+      operationId: checkCollectionName
+      summary: Whether a collection's name is free in a project
+      description: >-
+        Names are unique per project, personal collections included. A name taken by someone else's personal
+        collection is said to be taken, without saying by which.
+      parameters:
+        - {name: project, in: query, required: true, schema: {type: string}}
+        - {name: name, in: query, required: true, schema: {type: string}, example: "sim/training"}
+      responses:
+        "200":
+          description: "`{name, ref, available, error, reason}`: `name` normalized; `error` says why it can't be used (`reason`: `name_taken`), else null."
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: {type: string}
+                  ref: {type: string}
+                  available: {type: boolean}
+                  error: {type: [string, "null"]}
+                  reason: {type: [string, "null"]}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+
   /collections/{collection_id}:
     get:
       tags: [Collections]
@@ -2263,7 +2291,7 @@ paths:
         "403": {$ref: "#/components/responses/Forbidden"}
         "404": {$ref: "#/components/responses/NotFound"}
         "409":
-          description: Several files would have the same name, paths are too long for Windows, or the collection's name is taken.
+          description: Several files would have the same name, paths are too long for Windows, or the collection's name is taken or its files are already in the folder.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/Error"}
@@ -3085,9 +3113,10 @@ components:
           description: >-
             Folders only: save the exported files as a collection of the project. Each file becomes an input (its
             database is the export's folder) with a lineage edge to the run it comes from and the run's input
-            (`made_from` in `GET /inputs/{input_id}`). Copies only, and `collections.write` on the project. The
-            registration runs after the files are written: when it fails, the files stay and the answer's `collection`
-            says why.
+            (`made_from` in `GET /inputs/{input_id}`). Copies only, into files that aren't in the folder yet, and
+            `collections.write` on the project. The registration runs after the files are written: when it fails, the
+            files stay and the answer's `collection` says why. The preview takes it without `name` (`{}`): it then
+            checks all but the name (`GET /collections/name-check`).
           properties:
             name: {type: string, example: "sim/training"}
             description: {type: string}
@@ -3131,12 +3160,12 @@ components:
           type: object
           description: >-
             With `collection`: whether the files can be saved as that collection, `{name, ref, shared, error, reason}`
-            (`reason`: `forbidden`, `links_break`, `too_many_files`, `name_taken`; null when it can).
+            (`reason`: `forbidden`, `links_break`, `files_exist`, `too_many_files`, `name_taken`; null when it can).
         collection:
           type: object
           description: >-
             The export, with `collection`: what was saved, `{id, public_id, name, project, ref, version, size, shared,
-            nb_registered, nb_new, nb_edges}`, or `{error, reason, name}` (`reason`: `name_taken`,
+            nb_registered, nb_new, nb_edges}`, or `{error, reason, name}` (`reason`: `name_taken`, `not_copies`,
             `registration_failed`, `nothing_exported`) with the files exported all the same.
     OAuthClient:
       type: object

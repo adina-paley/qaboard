@@ -26,13 +26,24 @@ records where they are and where they came from.
   endpoint fed by the export's result. The server has the list of what it wrote, with each file's run, input and
   region, in memory. A follow-up would trust either the client or `0.export.json`, in a folder everyone can write
   in: lineage would be forgeable. The preview (`/exports/preview`) checks the collection the same way
-  (`collection_check`), so the dialog says "name taken" or "too many files" before anything is written.
+  (`collection_check`), so the dialog says "name taken" or "too many files" before anything is written. The
+  dialog's preview sends `collection: {}`, without the name, description or notes, so that typing them doesn't plan
+  the export again: the name is checked apart (`GET /collections/name-check`, a single query).
 - **Copies only.** Links (hard or symbolic) are the runs' own files: they break, or change, when runs are cleaned up,
   redone or moved to a bucket. With a collection, `type` must be `copy` (400 otherwise); the dialog switches to
-  copies and says why. Crops are new files anyway; files of buckets are downloaded.
+  copies and says why (and remembers the user's own choice for the next export). Crops are new files anyway; files of
+  buckets are downloaded. An export of copies never counts a link to the run's file already at the destination (an
+  earlier export of links into the folder) as exported: in QA-Board's exports' folders it replaces it with a copy,
+  elsewhere it's an error. And `save` refuses (`not_copies`) any file that is a symbolic link, or the same inode as
+  its run's file.
+- **Never into files that are there.** Re-exporting into a folder replaces files (in QA-Board's exports' folders),
+  and earlier collections' immutable versions point at them. With a collection, the export refuses (409
+  `files_exist`, said by the preview) when any of its files is already in the folder: export into a new folder.
 - **Permission: `collections.write`** on the project (developers), whether the collection is personal or shared:
   registering inputs puts them in the project's Inputs page, like `POST /inputs`. `shared` only says who sees the
-  collection (Only me / Everyone on the project, as in the collections' save dialog).
+  collection (Only me / Everyone on the project, as in the collections' save dialog). The dialog's switch is off,
+  with why, unless `GET /collections` says `can_share` (which is `collections.write`). A name taken by someone else's
+  personal collection is said to be taken, not by which (as `POST /collections` answers).
 - **Failures don't lose files.** Registration and the collection are one transaction, after the files are written
   and the export recorded. If it fails (name taken meanwhile, a database error), it rolls back, and the answer has
   `collection: {error, reason}`: the files and `0.export.csv` stay, the dialog says so, and `qa inputs add` can
@@ -55,21 +66,25 @@ input_edges                      migration e7b3d9f1a5c2 (on 204d9e088ffa)
   created_at       timestamp
 ```
 `producer` keeps what the run was when the edge was written (batch, commit, configurations, the file's path in the
-run, the region of a crop: `{name, crop: "x,y,w,h"}` in the source's pixels), so the edge says something after the
-run is deleted (`output_id` then null). An export into a folder that already holds the file (an earlier export,
-replaced) adds an edge only if the same one isn't there.
+run, the region of a crop: `{name, crop: "x,y,w,h"}` in the source's pixels, and the export: `{public_id, folder,
+name}`), so the edge says something after the run is deleted (`output_id` then null). It is served as is, and
+`integer_ids.scrub` doesn't look into it: it holds public ids only (the run's `output`, the export's `public_id`).
+Edges are unique per (child, parent, run, file and region in the run), whatever the export: an export of the same
+file to the same path (its file deleted meanwhile) adds no edge. When an export writes a child, the edges earlier
+exports wrote for it that differ (another run's file at that path) are deleted (`record_edges(replace_exports=True)`).
 
 ## API
 - `POST /api/v1/exports[/preview]`: `collection: {name, description?, notes?, shared?}`. The preview answers
-  `collection_check: {name, ref, error, reason}` (`reason`: `name_taken`, `links_break`, `too_many_files`,
-  `invalid_name`, `forbidden`). The export answers `collection: {id, public_id, name, ref, version, size, url}` or
+  `collection_check: {name, ref, error, reason}` (`reason`: `name_taken`, `links_break`, `files_exist`,
+  `too_many_files`, `invalid_name`, `forbidden`; without `name`, all but the name is checked). The export answers `collection: {id, public_id, name, ref, version, size, url}` or
   `collection: {error, reason}`, and `nb_registered`. Empty `notes`: the server writes the provenance (commit,
   batch, filter, pattern, crops, folder).
 - `GET /api/v1/inputs/<id>?project=` adds `made_from: [{input, run, producer, created_at}]` and
   `used_to_make: {count, inputs: [first 5]}`. A run (and its input and producer) of a project the user can't read is
   `{hidden: true}`. `used_to_make` counts the inputs made from it that the project sees.
-- `GET /api/v1/inputs?origin=runs`: inputs made from runs (an edge with a run). The facets count them (`from_runs`),
-  whatever `origin` is.
+- `GET /api/v1/inputs?origin=runs`: inputs made from runs (an edge with a run, or from an export: its run may be
+  deleted since, Made from still shows it). The facets count them (`from_runs`), whatever `origin` is.
+- `GET /api/v1/collections/name-check?project=&name=`: `{name, ref, available, error, reason}`, for the dialog.
 - Audit: `collection.from_export` (project's history), with the folder, the counts and the collection.
 
 ## Web app

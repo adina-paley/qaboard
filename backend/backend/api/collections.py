@@ -5,6 +5,7 @@ The rules are in backend/input_collections.py, the SQL in backend/input_catalog.
 GET          /api/v1/collections?project=&archived=0     the project's and its ancestors'
 POST         /api/v1/collections                          create one, with its version 1
 GET          /api/v1/collections/resolve?project=&ref=    for the CLI: night/hard@2 => its inputs
+GET          /api/v1/collections/name-check?project=&name=   whether a name is free (the export dialog)
 GET          /api/v1/collections/<id>?version=&project=   one, with a version and the list of versions
 PATCH        /api/v1/collections/<id>                     rename, describe, archive (POST works too)
 GET          /api/v1/collections/<id>/inputs              a version's inputs, in their order
@@ -28,7 +29,7 @@ from .. import input_catalog as catalog
 from ..input_collections import (
   CollectionError, clean_project, normalize_name, clean_text, clean_input_ids, clean_version, clean_group_id, parse_ref,
   lookup_projects, is_visible_from, ref_of, search_tokens, clean_page, flag, serialize_collection, serialize_version,
-  serialize_input, export_yaml, stale_error, is_shared, is_owner, is_visible_to, MAX_DESCRIPTION, MAX_NOTES,
+  serialize_input, export_yaml, stale_error, is_shared, is_owner, is_visible_to, name_taken_message, MAX_DESCRIPTION, MAX_NOTES,
 )
 from ..access import can
 from ..audit import audit, capped, diff
@@ -226,9 +227,29 @@ def name_taken_response(project_id: str, name: str, taken_id: Optional[int], use
   which (no id: the web app then only asks for another name).
   """
   taken = catalog.collection_by_id(taken_id) if taken_id is not None else None
-  if taken is not None and not is_visible_to(taken, user_id):
-    return jsonify({"error": f"The name {name} is taken in {project_id}, by a collection you don't see (someone's personal one): pick another.", "reason": "name_taken"}), 409
-  return jsonify({"error": f"{project_id} already has a collection named {name}.", "reason": "name_taken", "id": taken_id}), 409
+  message, visible = name_taken_message(project_id, name, taken, user_id)
+  return jsonify({"error": message, "reason": "name_taken", **({"id": taken_id} if visible else {})}), 409
+
+
+@app.route("/api/v1/collections/name-check", methods=['GET'])
+def check_collection_name():
+  """
+  ?project=&name= => {name, ref, available, error, reason}: whether the name is free, as the export dialog's
+  "Save as a collection" asks while people type it (POST /exports/preview plans the export, and doesn't check it).
+  Someone else's personal collection: taken, without saying which.
+  """
+  try:
+    project_id = clean_project(request.args.get('project'))
+    name = normalize_name(request.args.get('name'))
+  except CollectionError as e:
+    return error_response(e)
+  if forbidden := require_project_access(None, project_id, 'project.read'):
+    return forbidden
+  _, user_id = current_user_info()
+  taken_id = catalog.name_taken(project_id, name)
+  error = name_taken_message(project_id, name, catalog.collection_by_id(taken_id), user_id)[0] if taken_id is not None else None
+  return jsonify({"name": name, "ref": ref_of(name, project_id, project_id), "available": taken_id is None, "error": error,
+                  "reason": "name_taken" if error else None})
 
 
 def resolved(ref_text, project_id, with_metadata=False):

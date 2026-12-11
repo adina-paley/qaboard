@@ -634,6 +634,16 @@ def is_visible_to(row, user_id: Optional[int]) -> bool:
   return is_shared(row) or is_owner(row, user_id)
 
 
+def name_taken_message(project_id: str, name: str, taken: Optional[dict], user_id: Optional[int]) -> Tuple[str, bool]:
+  """
+  (what to say, whether the user sees the collection that has the name). Names are unique per project, personal
+  collections included: of someone else's personal one, we say the name is taken, not by which, nor that it's theirs.
+  """
+  if taken is not None and not is_visible_to(taken, user_id):
+    return f"The name {name} is taken in {project_id}, by a collection you don't see (someone's personal one): pick another.", False
+  return f"{project_id} already has a collection named {name}.", True
+
+
 def serialize_version(row) -> dict:
   return {
     'version': row['version'],

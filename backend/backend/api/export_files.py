@@ -16,8 +16,9 @@ The request: {project, runs: [{id, side, fields, regions}], files (a pattern), t
 (link|copy), folder: {name, id} or {path}, sides, file_in_names, whole_files, folders, collection}.
 - `collection`: {name, description?, notes?, shared?}: the exported files are saved as a collection of the project, each
   file an input with a lineage edge to its run (backend/export_collections.py, docs/design/export-to-collection.md).
-  Copies only. The preview says if it can (`collection_check`), the export answers `collection`: what was saved, or
-  {error, reason} with the files exported all the same.
+  Copies only, into files that aren't there yet. The preview says if it can (`collection_check`; without `name`, it
+  checks all but the name), the export answers `collection`: what was saved, or {error, reason} with the files
+  exported all the same.
 - `folders`: true (the default) exports the folders the pattern matches with the files in them, e.g. "dma_out": the
   folder is named with the template (its path is the {file}), and keeps its files' names and subfolders, e.g.
   "scenes_a__dma_out__new/frame_0.bin". Folders with files the pattern matches too (e.g. "**/*") export those files,
@@ -101,7 +102,7 @@ from backend import app, db_session
 
 from backend.fs_utils import as_user, can_write, mkdir_shared, unix_identity, UnknownAccountError
 from backend.storage import check_storage_path, check_inside, UnsafePathError, shared_paths
-from backend.export_problems import Problems, DownloadError, MISSING, REFUSED, what_about, user_error
+from backend.export_problems import Problems, DownloadError, NotACopyError, MISSING, REFUSED, what_about, user_error
 from backend import buckets
 from backend import export_collections
 from backend.accounts import groups_known
@@ -1052,6 +1053,14 @@ class FolderWriter(Writer):
       check_inside(dest, self.export_dir)
     if os.path.lexists(dest):
       same = not f.get('bucket') and os.path.exists(dest) and os.path.samefile(dest, f['source'])
+      if same and not f['region'] and self.type == 'copy':
+        # a link to the run's file (hard or symbolic), e.g. from an export of links into this folder: not a copy.
+        # Collections register copies (backend/export_collections.py): we copy it, in our exports' folders only
+        if not self.replace:
+          raise NotACopyError(f"{f['to']} is a link to the run's file, not a copy, in a folder QA-Board doesn't replace files in")
+        doing.step, doing.actor = 'replace', 'server'
+        dest.unlink()
+        return None
       if same and not f['region']:
         return EXPORTED
       if same:
@@ -1389,7 +1398,8 @@ def run_export(req, export_dir, dry_run, collection=None, user_id=None):
     check_can_copy(g.actor.user)
     result["copy_check"] = check_copies(g.actor.user, None if created else export_dir, plan, req.items)
   if collection is not None:
-    result["collection_check"] = export_collections.check(collection, req.project_id, req.export_type, len(plan['files']), user_id)
+    result["collection_check"] = export_collections.check(collection, req.project_id, req.export_type, len(plan['files']), user_id,
+                                                          nb_existing=len(plan['existing']))
   # downloads happen in this request: not a 200 GB one by mistake
   if dry_run:
     return result
@@ -1412,7 +1422,7 @@ def run_export(req, export_dir, dry_run, collection=None, user_id=None):
   writer.write_report(report_files(plan, exported, problems, req, reference=reference, where=export_dir, folder=export_dir))
   # users see their exports, and their size, in "Storage usage" (backend/exports.py), and can delete them:
   # not folders that were there before
-  export_id = None
+  export_id, export_public_id = None, None
   new = req.sides.get('new') or {}
   try:
     from ..exports import record
@@ -1422,6 +1432,7 @@ def run_export(req, export_dir, dry_run, collection=None, user_id=None):
                                                            "windows": req.windows, "runs": plan['runs'], "nb_crops": plan['nb_crops']}) if ours else None
     db_session.commit()
     export_id = export.id if export else None
+    export_public_id = export.public_id if export else None
   except Exception as e:
     db_session.rollback()
     logger.warning("Could not track the export %s: %s", export_dir, e)
@@ -1429,7 +1440,7 @@ def run_export(req, export_dir, dry_run, collection=None, user_id=None):
   saved = None
   if collection is not None:
     saved = export_collections.save(collection, project_id=req.project_id, items=req.items, exported=exported, export_dir=export_dir,
-                                    user_id=user_id, export_id=export_id,
+                                    user_id=user_id, export_id=export_id, export_public_id=export_public_id,
                                     details={**req.details, "nb_crops": plan['nb_crops']}) if exported else \
             {"error": "Nothing was exported: no collection was saved.", "reason": "nothing_exported", "name": collection.name}
   return {
@@ -1616,8 +1627,9 @@ def export_runs():
     req, refused = read_request(body)
     if refused:
       return refused
-    # saved as a collection (backend/export_collections.py)
-    collection = export_collections.parse(body.get('collection'))
+    # saved as a collection (backend/export_collections.py). The preview checks the name only if it has one: the web
+    # app checks it apart (GET /collections/name-check), so that typing it doesn't plan the export again
+    collection = export_collections.parse(body.get('collection'), name_required=not dry_run)
     export_dir = export_folder(body, g.user['user_name'], req.project_id, req.first.batch.ci_commit, req.key)
     return jsonify(run_export(req, export_dir, dry_run, collection=collection,
                               user_id=current_user_info()[1] if collection is not None else None))

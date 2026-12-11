@@ -194,13 +194,17 @@ The files are **copied**, into the export's folder (on your quota, as you): link
 when the runs are cleaned up, so the dialog switches to copies and **Links** is off. Each copied file becomes an input
 of the project, and remembers what it was [made from](/docs/user-guide/inputs-and-collections#made-from): its run's
 input, and the run (its commit, batch, configuration, the file in the run, and the region for crops). Saving a
-collection needs the developer role, like [adding inputs](/docs/user-guide/inputs-and-collections#add-inputs).
+collection needs the developer role, like [adding inputs](/docs/user-guide/inputs-and-collections#add-inputs): for
+others, the switch is off and says why.
+
+A collection's files are never replaced: its versions keep pointing at them. So export a collection into a new
+folder (the default), or into a folder that doesn't have these files yet.
 
 <details>
 <summary>If something goes wrong</summary>
 
 - The preview says before anything is copied if the name is taken, if the export would have more than 50,000 files,
-  or if you can't add inputs to the project.
+  if some of the files are already in the folder (choose a new folder), or if you can't add inputs to the project.
 - If the files are copied but saving the collection fails, the dialog says why: the files and `0.export.csv` stay in
   the folder. Add them later with `qa inputs add`, or export again with another name.
 - Deleting the export in [Storage usage](/docs/user-guide/storage-usage#exports) deletes the collection's files: its

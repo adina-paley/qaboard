@@ -14,9 +14,11 @@ from . import input_catalog as catalog
 from .input_collections import iso, full_path
 
 
-# On test_inputs `{alias}`: made from a run (GET /inputs?origin=runs, InputFilters' `origin`)
+# On test_inputs `{alias}`: made from a run (GET /inputs?origin=runs, InputFilters' `origin`). Edges from exports
+# count even once their run is deleted (output_id then null): Made from still shows the run, from what `producer` kept
 def from_runs_sql(alias: str = 'ti') -> str:
-  return f"EXISTS (SELECT 1 FROM input_edges e WHERE e.child_input_id = {alias}.id AND e.output_id IS NOT NULL)"
+  return (f"EXISTS (SELECT 1 FROM input_edges e WHERE e.child_input_id = {alias}.id "
+          f"AND (e.output_id IS NOT NULL OR e.producer ? 'export'))")
 
 
 ORIGINS = ('runs',)
@@ -25,10 +27,13 @@ USED_TO_MAKE_LISTED = 5
 MADE_FROM_LISTED = 20
 
 
-def record_edges(edges: Sequence[dict], user_id: Optional[int]) -> int:
+def record_edges(edges: Sequence[dict], user_id: Optional[int], replace_exports: bool = False) -> int:
   """
-  Writes edges [{child_input_id, parent_input_id, output_id, producer}], those not already there (the same child,
-  parent, run and producer: an export again into the same folder). How many were written.
+  Writes edges [{child_input_id, parent_input_id, output_id, producer}], those not already there: the same child,
+  parent, run, and file and region in the run (`producer`'s), whatever else `producer` says (e.g. which export).
+  How many were written.
+  `replace_exports`: the children are new files, written by an export: the edges an earlier export wrote for them
+  (another run's file at the same path) are deleted.
   """
   if not edges:
     return 0
@@ -40,6 +45,16 @@ def record_edges(edges: Sequence[dict], user_id: Optional[int]) -> int:
     "producers": [json.dumps(e.get('producer') or {}, default=str) for e in edges],
     "user_id": user_id, "now": now,
   }
+  if replace_exports:
+    catalog.execute("""
+      DELETE FROM input_edges e
+      USING unnest(CAST(:children AS integer[]), CAST(:parents AS integer[]), CAST(:outputs AS integer[]), CAST(:producers AS text[]))
+        AS t(child, parent, output, producer)
+      WHERE e.child_input_id = t.child AND e.producer ? 'export'
+        AND NOT (e.parent_input_id IS NOT DISTINCT FROM t.parent AND e.output_id IS NOT DISTINCT FROM t.output
+                 AND e.producer->'file' IS NOT DISTINCT FROM CAST(t.producer AS jsonb)->'file'
+                 AND e.producer->'region' IS NOT DISTINCT FROM CAST(t.producer AS jsonb)->'region')
+    """, params)
   result = catalog.execute("""
     INSERT INTO input_edges (child_input_id, parent_input_id, output_id, producer, created_by, created_at)
     SELECT DISTINCT t.child, t.parent, t.output, CAST(t.producer AS jsonb), CAST(:user_id AS integer), CAST(:now AS timestamp)
@@ -48,7 +63,9 @@ def record_edges(edges: Sequence[dict], user_id: Optional[int]) -> int:
     WHERE NOT EXISTS (
       SELECT 1 FROM input_edges e
       WHERE e.child_input_id = t.child AND e.parent_input_id IS NOT DISTINCT FROM t.parent
-        AND e.output_id IS NOT DISTINCT FROM t.output AND e.producer = CAST(t.producer AS jsonb)
+        AND e.output_id IS NOT DISTINCT FROM t.output
+        AND e.producer->'file' IS NOT DISTINCT FROM CAST(t.producer AS jsonb)->'file'
+        AND e.producer->'region' IS NOT DISTINCT FROM CAST(t.producer AS jsonb)->'region'
     )
   """, params)
   return result.rowcount or 0

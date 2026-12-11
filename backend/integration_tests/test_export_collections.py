@@ -107,6 +107,72 @@ def test_export_saved_as_a_collection(setup):
   again = body(runs, folder={"name": "again", "id": "4444dddd"})
   assert alice.post('/api/v1/exports/preview?project=proj', json=again).get_json()["collection_check"]["reason"] == "name_taken"
   assert alice.post('/api/v1/exports?project=proj', json=again).status_code == 409
+  # the preview without a name checks all but the name: the web app checks it apart, as people type it
+  unnamed = alice.post('/api/v1/exports/preview?project=proj', json=body(runs, folder={"name": "again", "id": "4444dddd"}, collection={}))
+  assert unnamed.get_json()["collection_check"] == {"name": None, "ref": None, "shared": False, "error": None, "reason": None}
+  assert alice.post('/api/v1/exports?project=proj', json=body(runs, folder={"name": "again", "id": "4444dddd"}, collection={})).get_json()["reason"] == "invalid_name"
+  check = lambda name: alice.get('/api/v1/collections/name-check', query_string={"project": "proj", "name": name}).get_json()
+  assert check(" sim / training ") == {"name": "sim/training", "ref": "sim/training", "available": False, "reason": "name_taken",
+                                       "error": "proj already has a collection named sim/training."}
+  assert check("sim/other")["available"] is True and check("sim/other")["error"] is None
+
+
+def test_names_of_others_personal_collections_are_not_told(setup, logged_in):
+  """A name taken by someone else's personal collection: taken, not by what (api/collections.py name_taken_response)"""
+  alice, runs = setup
+  bob = logged_in('bob')
+  inputs = alice.get('/api/v1/inputs?project=proj').get_json()["inputs"]
+  assert bob.post('/api/v1/collections', json={"project": "proj", "name": "bob/secret", "inputs": [inputs[0]["id"]], "shared": False}).status_code == 201
+  hidden = "The name bob/secret is taken in proj, by a collection you don't see (someone's personal one): pick another."
+  preview = alice.post('/api/v1/exports/preview?project=proj', json=body(runs, collection={"name": "bob/secret"})).get_json()
+  assert preview["collection_check"]["error"] == hidden
+  assert alice.get('/api/v1/collections/name-check?project=proj&name=bob/secret').get_json()["error"] == hidden
+
+
+def test_files_already_in_the_folder_are_never_replaced_for_a_collection(setup):
+  """A collection's versions point at its files: an export as a collection only writes files that aren't there"""
+  alice, runs = setup
+  first = alice.post('/api/v1/exports?project=proj', json=body(runs)).get_json()
+  assert first["collection"]["size"] == 6
+  again = body(runs, folder={"path": first["folder"], "id": "5555eeee"}, collection={"name": "sim/training-2"})
+  preview = alice.post('/api/v1/exports/preview?project=proj', json=again).get_json()
+  assert preview["collection_check"]["reason"] == "files_exist" and "Export into a new folder" in preview["collection_check"]["error"]
+  refused = alice.post('/api/v1/exports?project=proj', json=again)
+  assert refused.status_code == 409 and "already in the folder" in refused.get_json()["error"]
+  # without a collection, the export replaces them as before (the folder is one of QA-Board's exports)
+  assert alice.post('/api/v1/exports?project=proj', json={**again, "collection": None}).get_json()["nb_files_exported"] == 6
+
+
+def test_copies_never_reuse_links_to_the_runs_files(setup, storage, monkeypatch):
+  """
+  Links exported into a folder, then copies into the same folder: in QA-Board's exports' folders, the links are
+  replaced by copies; elsewhere they're errors, never "already exported" (export_files.FolderWriter.place)
+  """
+  alice, runs = setup
+  links = alice.post('/api/v1/exports?project=proj', json=body(runs, type="link", collection=None)).get_json()
+  gt = os.path.join(links["folder"], "scene-0__scene_gt.raw")
+  source = runs[0].output_dir / 'scene_gt.raw'
+  assert os.path.samefile(gt, source)
+  copies = alice.post('/api/v1/exports?project=proj', json=body(runs, folder={"path": links["folder"], "id": "6666ffff"}, collection=None)).get_json()
+  assert copies["nb_files_exported"] == 6 and copies["nb_failed"] == 0
+  assert not os.path.islink(gt) and not os.path.samefile(gt, source) and open(gt, 'rb').read() == b'gt'
+
+  # a folder QA-Board didn't create: it doesn't replace files there
+  chosen = storage / 'chosen'
+  chosen.mkdir()
+  os.chmod(chosen, 0o777)
+  assert alice.post('/api/v1/exports?project=proj', json=body(runs, type="link", folder={"path": str(chosen), "id": "7777aaaa"}, collection=None)).get_json()["nb_files_exported"] == 6
+  copies = alice.post('/api/v1/exports?project=proj', json=body(runs, folder={"path": str(chosen), "id": "8888bbbb"}, collection=None)).get_json()
+  assert copies["nb_files_exported"] == 0 and copies["nb_failed"] == 6
+  assert copies["problems"][0]["code"] == "NotACopyError" and copies["problems"][0]["hint"] == "Export into a new folder."
+  assert os.path.samefile(chosen / "scene-0__scene_gt.raw", source)
+
+  # and a collection never registers a link, e.g. one made while exporting
+  from backend.api import export_files
+  monkeypatch.setattr(export_files.FolderWriter, 'write_file', lambda self, f: os.link(f['source'], self.export_dir / f['to']) or ())
+  result = alice.post('/api/v1/exports?project=proj', json=body(runs, folder={"name": "raced", "id": "9999cccc"})).get_json()
+  assert result["nb_files_exported"] == 6 and result["collection"]["reason"] == "not_copies"
+  assert alice.get('/api/v1/collections?project=proj').get_json()["collections"] == []
 
 
 def test_crops_and_edges_are_not_duplicated(setup, storage):
@@ -124,9 +190,25 @@ def test_crops_and_edges_are_not_duplicated(setup, storage):
   producer = alice.get(f"/api/v1/inputs/{crop['id']}?project=proj").get_json()["made_from"][0]["producer"]
   assert producer["region"] == {"name": "face", "crop": "10,5,8,4"}
 
-  # into the same folder, as another collection: the same inputs, no new edges
-  result = alice.post('/api/v1/exports?project=proj', json={**request, "folder": {"path": result["folder"], "id": "5555eeee"}, "collection": {"name": "crops-again"}}).get_json()
-  assert result["collection"]["nb_new"] == 0 and result["collection"]["nb_edges"] == 0 and result["collection"]["size"] == 4
+  # the files deleted, then exported again into the same folder, as another collection: the same inputs, no new edges
+  # (another export: the edges are the same run's file and region)
+  folder = result["folder"]
+  for m in members:
+    os.remove(m["full_path"])
+  again = alice.post('/api/v1/exports?project=proj', json={**request, "folder": {"path": folder, "id": "5555eeee"}, "collection": {"name": "crops-again"}}).get_json()
+  assert again["collection"]["nb_new"] == 0 and again["collection"]["nb_edges"] == 0 and again["collection"]["size"] == 4
+  assert len(alice.get(f"/api/v1/inputs/{crop['id']}?project=proj").get_json()["made_from"]) == 1
+
+  # once more, the runs swapped: each path is now another run's file, whose edge replaces the earlier one
+  for m in members:
+    os.remove(m["full_path"])
+  swapped = {**request, "runs": [{**r, "fields": {"input": f"scene-{1 - i}"}} for i, r in enumerate(request["runs"])],
+             "folder": {"path": folder, "id": "6666ffff"}, "collection": {"name": "crops-swapped"}}
+  third = alice.post('/api/v1/exports?project=proj', json=swapped).get_json()
+  assert third["collection"]["nb_new"] == 0 and third["collection"]["nb_edges"] == 4
+  made_from = alice.get(f"/api/v1/inputs/{crop['id']}?project=proj").get_json()["made_from"]
+  scene = int(crop["path"].split('__')[0][-1])
+  assert len(made_from) == 1 and made_from[0]["run"]["id"] == runs[1 - scene].id
 
 
 def test_registration_failures_keep_the_files(setup, monkeypatch):
@@ -141,6 +223,33 @@ def test_registration_failures_keep_the_files(setup, monkeypatch):
   # rolled back: no inputs, no collection
   assert alice.get('/api/v1/inputs?project=proj').get_json()["total"] == 2
   assert alice.get('/api/v1/collections?project=proj').get_json()["collections"] == []
+
+
+def test_no_integer_ids_in_lineage(setup, monkeypatch):
+  """`producer` is served as written: it names the export by its public id (api.hide_integer_ids)"""
+  from backend.models import Export
+  alice, runs = setup
+  result = alice.post('/api/v1/exports?project=proj', json=body(runs)).get_json()
+  export = Export.query.filter(Export.path == result["folder"]).one()
+  members = alice.get(f"/api/v1/collections/{result['collection']['public_id']}/inputs").get_json()["inputs"]
+  monkeypatch.setenv('QABOARD_HIDE_INTEGER_IDS', '1')
+  details = alice.get(f"/api/v1/inputs/{members[0]['public_id']}?project=proj").get_json()
+  made_from = details["made_from"][0]
+  assert made_from["producer"]["export"] == {"public_id": export.public_id, "folder": result["folder"], "name": members[0]["path"]}
+  assert made_from["run"]["id"] == made_from["run"]["public_id"] and made_from["input"]["id"] == made_from["input"]["public_id"]
+  assert isinstance(made_from["producer"]["output"], str)
+
+
+def test_inputs_from_deleted_runs_are_still_from_runs(setup):
+  """Made from still shows a deleted run (from what the edge kept): the Origin filter counts it too"""
+  from backend.database import db_session
+  from backend.models import Output
+  alice, runs = setup
+  alice.post('/api/v1/exports?project=proj', json=body(runs))
+  db_session.delete(db_session.get(Output, runs[0].id))
+  db_session.commit()
+  listed = alice.get('/api/v1/inputs?project=proj&origin=runs&unreachable=show').get_json()
+  assert listed["total"] == 6 and listed["from_runs"] == 6
 
 
 def test_runs_of_projects_people_dont_read_are_hidden(setup, make_user, make_client, admin):
