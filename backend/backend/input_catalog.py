@@ -132,7 +132,8 @@ HIDDEN = "coalesce(hidden_runs = runs AND runs > 0, false)"
 # it into a join). Joined, PostgreSQL read every input of every project (test_inputs is global) and filtered them
 # before keeping the scope's: the cost grew with the whole server's inputs, not the project's (~100 ms for 220k).
 SCOPE_INPUTS = """s CROSS JOIN LATERAL (
-  SELECT t.id, t.public_id, t.database, t.path, t.data, t.meta, t.full_path, t.file_missing_since FROM test_inputs t WHERE t.id = s.test_input_id OFFSET 0
+  SELECT t.id, t.public_id, t.database, t.path, t.data, t.meta, t.full_path, t.file_missing_since, t.image_width, t.image_height
+  FROM test_inputs t WHERE t.id = s.test_input_id OFFSET 0
 ) ti"""
 
 
@@ -384,11 +385,17 @@ class InputFilters:
   storage and the data folders, None: not checked), or under one of the `unreachable` folders (not mounted in the
   server's container, input_files.unreachable_folders), and under none of the `own` folders (the viewer's home:
   they see their own inputs, even without thumbnails). Inputs of the repository (relative paths) are never out of reach.
+  Annotations (docs/design/annotations.md): `annotation_groups` are the groups whose annotations count (those the user
+  sees from the project, not archived: the API lists them), `annotation_group` one to filter by (even archived),
+  `label` a label its annotations have, `annotated` only inputs with annotations (in the group, else in any of
+  `annotation_groups`).
   """
   def __init__(self, tokens: Iterable[str] = (), folder: str = '', database: Optional[str] = None, live: bool = True,
                metadata: Optional[Dict[str, Union[List[str], Dict[str, Optional[float]]]]] = None, prefix: str = 'meta',
                only: Optional[dict] = None, exclude: Optional[dict] = None, missing: str = 'hide', reach: str = 'show',
-               readable: Optional[List[str]] = None, unreachable: Optional[List[str]] = None, own: Optional[List[str]] = None):
+               readable: Optional[List[str]] = None, unreachable: Optional[List[str]] = None, own: Optional[List[str]] = None,
+               annotation_groups: Sequence[int] = (), annotation_group: Optional[int] = None, label: Optional[str] = None,
+               annotated: bool = False):
     from .input_collections import match_sql
     self.only, self.exclude = only or None, exclude or None
     self.matches: List[str] = []
@@ -417,6 +424,10 @@ class InputFilters:
     self.meta_keys = list(self.metadata)
     # whether `m` has a column `passes` (matches_sql): its bit i set when the input passes the i-th key's filter
     self.m_passes = False
+    self.annotation_groups = sorted(set(annotation_groups or []))
+    self.annotation_group = annotation_group
+    self.label = label or None
+    self.annotated = bool(annotated)
 
   def key(self) -> str:
     """The filters as JSON, e.g. to cache what they match (from_key gives them back)"""
@@ -424,7 +435,9 @@ class InputFilters:
     return json.dumps({"tokens": self.tokens, "folder": self.folder, "database": self.database, "live": self.live,
                        "metadata": self.metadata, "prefix": self.prefix, "only": self.only, "exclude": self.exclude,
                        "missing": self.missing, "reach": self.reach, "readable": self.readable,
-                       "unreachable": self.unreachable, "own": self.own}, sort_keys=True)
+                       "unreachable": self.unreachable, "own": self.own, "annotation_groups": self.annotation_groups,
+                       "annotation_group": self.annotation_group, "label": self.label, "annotated": self.annotated},
+                      sort_keys=True)
 
   @classmethod
   def from_key(cls, key: str) -> 'InputFilters':
@@ -451,7 +464,35 @@ class InputFilters:
         params[f'{p}_values_{i}'] = list(wanted)
     for name in ('readable', 'unreachable', 'own'):
       params[f'{self.prefix}_reach_{name}'] = [like_escape(folder.rstrip('/')) + '/%' for folder in getattr(self, name) or []]
+    params[f'{self.prefix}_annotation_groups'] = self.annotation_groups
+    params[f'{self.prefix}_annotation_group_ids'] = self.counted_groups()
+    if self.label:
+      params[f'{self.prefix}_annotation_label'] = self.label
     return {**params, **self.match_params}
+
+  def counted_groups(self) -> List[int]:
+    """The groups whose annotations the filters and counts look at: the group filtered by, else all those shown"""
+    return [self.annotation_group] if self.annotation_group is not None else self.annotation_groups
+
+  def has_annotation_filters(self) -> bool:
+    return self.annotated or self.annotation_group is not None or self.label is not None
+
+  def in_annotations(self, alias: str = 'ti', group: bool = True, label: bool = True) -> List[str]:
+    """
+    The annotation filters: an EXISTS per input, a probe in the partial index ix_annotations_live_test_input_id.
+    Facets ignore their own: the groups' counts the group filter (`group` False), the labels' the label filter.
+    """
+    by_group = group and self.annotation_group is not None
+    by_label = label and self.label is not None
+    if not (self.annotated or by_group or by_label):
+      return []
+    p = self.prefix
+    groups = f"{p}_annotation_group_ids" if by_group else f"{p}_annotation_groups"
+    with_label = f" AND a.labels @> ARRAY[CAST(:{p}_annotation_label AS text)]" if by_label else ""
+    return [f"""EXISTS (
+      SELECT 1 FROM annotations a
+      WHERE a.test_input_id = {alias}.id AND a.deleted_at IS NULL AND a.group_id = ANY(CAST(:{groups} AS integer[])){with_label}
+    )"""]
 
   def search(self, live: bool = True) -> List[str]:
     """
@@ -477,8 +518,11 @@ class InputFilters:
     return [f"{alias}.database = :database"] if self.database else []
 
   def in_metadata(self, alias: str = 'ti') -> List[str]:
-    """The metadata filters: every key, any of its values, or a number in its range; and `only`, `exclude`"""
-    return self.in_keys(alias) + self.in_matches(alias)
+    """
+    The metadata filters: every key, any of its values, or a number in its range; `only`, `exclude`; and the
+    annotations' (facts about inputs too: every facet but theirs counts with them)
+    """
+    return self.in_keys(alias) + self.in_matches(alias) + self.in_annotations(alias)
 
   def in_keys(self, alias: str = 'ti') -> List[str]:
     """A clause per metadata filter, in the order of `meta_keys`; on `m` with `m_passes`, one for them all"""
@@ -579,7 +623,8 @@ def common_folder(first: Optional[str], last: Optional[str]) -> str:
   return first[:n].rpartition('/')[0]
 
 
-INPUT_COLUMNS = "ti.id, ti.public_id, ti.database, ti.path, ti.data, ti.file_missing_since, s.first_run_at, s.last_run_at, s.runs"
+INPUT_COLUMNS = ("ti.id, ti.public_id, ti.database, ti.path, ti.data, ti.file_missing_since, ti.image_width, ti.image_height, "
+                 "s.first_run_at, s.last_run_at, s.runs")
 ORDERS = {
   'last_run': "s.last_run_at DESC, ti.id DESC",
   'first_run': "s.first_run_at DESC, ti.id DESC",
@@ -660,7 +705,7 @@ def list_inputs(projects: Sequence[str], filters: InputFilters, sort: str = 'las
     with_facets = offset == 0
   if not with_facets:
     return {"inputs": page, "total": None, "databases": None, "folders": None, "root": None, "location": None,
-            "here": None, "metadata": None}
+            "here": None, "metadata": None, "annotation_groups": None, "labels": None}
   if cached:
     facets = cached_facets(tuple(projects), filters.key(), with_metadata, with_folders, facets_version(projects))
   else:
@@ -682,6 +727,9 @@ def list_inputs(projects: Sequence[str], filters: InputFilters, sort: str = 'las
 FACETS_TTL = 24 * 3600
 FACETS_TTL_ALONE = 300
 METADATA_GENERATION = "qaboard:inputs:metadata-generation"
+# annotations added, deleted, restored or relabeled (annotations_changed): the annotation facets change, not the
+# metadata store (its version is facets_version's first 4 items)
+ANNOTATIONS_GENERATION = "qaboard:inputs:annotations-generation"
 
 FACETS_VERSION_SQL = f"""
   SELECT count(*) AS n, max(test_input_id) AS last, count(*) FILTER (WHERE {HIDDEN}) AS hidden,
@@ -698,18 +746,33 @@ def facets_version(projects: Sequence[str]) -> tuple:
   import time
   row = one_of(FACETS_VERSION_SQL, {"projects": list(projects)}) or {}
   generation: object = ('alone', int(time.time() // FACETS_TTL_ALONE))
+  annotations_generation: object = generation
   # Not asked again for a while after it failed: redis-py tries to connect for seconds, and every facets request asks
   if redis_available():
     try:
-      generation = redis_client.get(METADATA_GENERATION)
+      generation, annotations_generation = redis_client.mget([METADATA_GENERATION, ANNOTATIONS_GENERATION])
     except Exception:
       redis_failed()
   return (int(row.get('n') or 0), row.get('last'), generation, local_generation[0],
-          (int(row.get('hidden') or 0), int(row.get('hidden_ids') or 0)))
+          (int(row.get('hidden') or 0), int(row.get('hidden_ids') or 0)), (annotations_generation, local_annotations_generation[0]))
 
 
 # metadata_changed in this process: without Redis, its own changes still reach its cached facets
 local_generation = [0]
+local_annotations_generation = [0]
+
+
+def annotations_changed():
+  """
+  Annotations were added, deleted, restored or relabeled: the cached annotation facets are stale (of every project:
+  groups are seen from subprojects). After the commit. Best effort, like metadata_changed.
+  """
+  local_annotations_generation[0] += 1
+  if redis_available():
+    try:
+      redis_client.incr(ANNOTATIONS_GENERATION)
+    except Exception:
+      redis_failed()
 
 
 def metadata_changed(project_id: str):
@@ -837,9 +900,11 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
             SELECT m.database, count(*) AS count FROM m {where(filters.in_folder('m') + filters.in_metadata('m') + filters.in_files('m'))}
             GROUP BY m.database ORDER BY count(*) DESC, m.database LIMIT {MAX_DATABASES}
           ) d) AS databases""")
+  if with_metadata and filters.annotation_groups:
+    columns += annotation_facets_sql(filters)
   if store is not None:
     # counted in memory (backend/metadata_store.py): the matches, and which metadata filters each passes
-    base = filters.in_folder('m') + filters.in_database('m') + filters.in_matches('m') + filters.in_files('m')
+    base = filters.in_folder('m') + filters.in_database('m') + filters.in_matches('m') + filters.in_annotations('m') + filters.in_files('m')
     passes = "m.passes" if filters.meta_keys else "0"
     columns.append(f"(SELECT string_agg(m.id || ' ' || {passes}, ' ') FROM m {where(base)}) AS metadata_matches")
   elif with_metadata:
@@ -879,7 +944,43 @@ def facets_of(scope: str, params: dict, filters: InputFilters, with_metadata: bo
     "folders": [{"folder": folder_of(f), "name": f['name'], "count": int(f['count'])} for f in facets.get('folders') or []] if with_folders else None,
     "databases": [{"database": d['database'], "count": int(d['count'])} for d in facets.get('databases') or []] if with_metadata else None,
     "metadata": metadata_facets(filters, metadata_rows, key_facets) if with_metadata else None,
+    # {id, count} of the groups with annotations on the matches (the API adds their names), and their labels
+    "annotation_groups": [{"id": g['id'], "count": int(g['count'])} for g in facets.get('annotation_groups') or []] if with_metadata else None,
+    "labels": [{"label": label['label'], "count": int(label['count'])} for label in facets.get('labels') or []] if with_metadata else None,
   }
+
+
+# the labels facet: at most that many, the most frequent first
+MAX_LABELS = 200
+
+
+def annotation_facets_sql(filters: InputFilters) -> List[str]:
+  """
+  The annotation facets, columns of facets_of's query on the matches `m`: how many inputs have annotations in each
+  group (with the label filtered by, if any: not the group filter), and with each label (in the group filtered by,
+  else in the groups shown: not the label filter). The other filters apply.
+  """
+  p = filters.prefix
+  others = filters.in_folder('m') + filters.in_database('m') + filters.in_keys('m') + filters.in_matches('m') + filters.in_files('m')
+  label = f" AND a.labels @> ARRAY[CAST(:{p}_annotation_label AS text)]" if filters.label else ""
+  # "has annotations" restricts the labels and groups listed to annotated inputs anyway: nothing to add for it
+  return [
+    f"""(SELECT coalesce(json_agg(ag), '[]') FROM (
+          SELECT a.group_id AS id, count(DISTINCT m.id) AS count
+          FROM m JOIN annotations a ON a.test_input_id = m.id AND a.deleted_at IS NULL
+            AND a.group_id = ANY(CAST(:{p}_annotation_groups AS integer[])){label}
+          {where(others)}
+          GROUP BY a.group_id
+        ) ag) AS annotation_groups""",
+    f"""(SELECT coalesce(json_agg(al), '[]') FROM (
+          SELECT l.label, count(DISTINCT m.id) AS count
+          FROM m JOIN annotations a ON a.test_input_id = m.id AND a.deleted_at IS NULL
+            AND a.group_id = ANY(CAST(:{p}_annotation_group_ids AS integer[]))
+          CROSS JOIN LATERAL unnest(a.labels) AS l(label)
+          {where(others)}
+          GROUP BY l.label ORDER BY count(DISTINCT m.id) DESC, l.label LIMIT {MAX_LABELS}
+        ) al) AS labels""",
+  ]
 
 
 def metadata_values_sql(filters: InputFilters, key: bool = False, search: bool = False, key_param: str = 'facet_key') -> str:
@@ -1163,7 +1264,31 @@ def add_inputs(project_id: str, inputs: Sequence[dict], now: Optional[datetime.d
 
 
 def input_by_id(input_id: int) -> Optional[dict]:
-  return one_of("SELECT id, public_id, database, path, data, file_missing_since FROM test_inputs WHERE id = :id", {"id": input_id})
+  return one_of("SELECT id, public_id, database, path, data, file_missing_since, image_width, image_height FROM test_inputs WHERE id = :id", {"id": input_id})
+
+
+def image_size_of(input_id: int) -> tuple:
+  """(width, height) of the input's image, as the server recorded it (record_image_size), (None, None) if unknown"""
+  row = one_of("SELECT image_width, image_height FROM test_inputs WHERE id = :id", {"id": input_id}) or {}
+  return row.get('image_width'), row.get('image_height')
+
+
+def image_sizes_of(input_ids: Sequence[int]) -> List[dict]:
+  """[{id, image_width, image_height}] of the inputs whose size the server recorded"""
+  if not input_ids:
+    return []
+  return rows_of("""
+    SELECT id, image_width, image_height FROM test_inputs
+    WHERE id = ANY(CAST(:ids AS integer[])) AND image_width IS NOT NULL AND image_height IS NOT NULL
+  """, {"ids": list(set(input_ids))})
+
+
+def record_image_size(input_id: int, width: int, height: int) -> bool:
+  """Records the size of the input's image (as shown, EXIF applied): whether it changed. The caller commits."""
+  return execute("""
+    UPDATE test_inputs SET image_width = :width, image_height = :height
+    WHERE id = :id AND (image_width IS DISTINCT FROM :width OR image_height IS DISTINCT FROM :height)
+  """, {"id": input_id, "width": int(width), "height": int(height)}).rowcount > 0
 
 
 def input_in_scope(input_id: int, projects: Sequence[str]) -> Optional[dict]:
@@ -1318,22 +1443,32 @@ def name_taken(project_id: str, name: str, except_id: Optional[int] = None) -> O
 
 
 INSERT_MEMBERS = """
-  INSERT INTO collection_members (version_id, position, test_input_id)
-  SELECT :version_id, t.position - 1, t.id FROM unnest(CAST(:ids AS integer[])) WITH ORDINALITY AS t(id, position)
+  INSERT INTO collection_members (version_id, position, test_input_id, region)
+  SELECT :version_id, t.position - 1, t.id, CAST(t.region AS jsonb)
+  FROM unnest(CAST(:ids AS integer[]), CAST(:regions AS text[])) WITH ORDINALITY AS t(id, region, position)
 """
 
 
-def insert_version(collection_id: int, version: int, input_ids: Sequence[int], notes: str, user_id: Optional[int], now: datetime.datetime) -> int:
+def as_members(members) -> List[tuple]:
+  """[(input id, region or None)] from input ids, or (id, region) pairs (input_collections.clean_members)"""
+  return [m if isinstance(m, tuple) else (m, None) for m in members]
+
+
+def insert_version(collection_id: int, version: int, members: Sequence, notes: str, user_id: Optional[int], now: datetime.datetime) -> int:
+  """`members`: input ids, or (input id, region or None) for members about a region of their input (a crop)"""
+  import json
+  members = as_members(members)
   row = one_of("""
     INSERT INTO collection_versions (collection_id, version, created_by, created_at, notes, size)
     VALUES (:collection_id, :version, :user_id, :now, :notes, :size) RETURNING id
-  """, {"collection_id": collection_id, "version": version, "user_id": user_id, "now": now, "notes": notes, "size": len(input_ids)})
-  if input_ids:
-    execute(INSERT_MEMBERS, {"version_id": row['id'], "ids": list(input_ids)})
+  """, {"collection_id": collection_id, "version": version, "user_id": user_id, "now": now, "notes": notes, "size": len(members)})
+  if members:
+    execute(INSERT_MEMBERS, {"version_id": row['id'], "ids": [m[0] for m in members],
+                             "regions": [json.dumps(m[1], sort_keys=True) if m[1] is not None else None for m in members]})
   return row['id']
 
 
-def create_collection(project_id: str, name: str, description: str, input_ids: Sequence[int], notes: str,
+def create_collection(project_id: str, name: str, description: str, input_ids: Sequence, notes: str,
                       user_id: Optional[int], now: Optional[datetime.datetime] = None, shared: bool = True) -> int:
   """A new collection, with its version 1, shared with the project or personal (its creator's). Its id."""
   now = now or utcnow()
@@ -1351,7 +1486,7 @@ class StaleVersion(Exception):
     self.latest_version = latest_version
 
 
-def add_version(collection_id: int, base_version: int, input_ids: Sequence[int], notes: str, user_id: Optional[int],
+def add_version(collection_id: int, base_version: int, input_ids: Sequence, notes: str, user_id: Optional[int],
                 now: Optional[datetime.datetime] = None) -> int:
   """Saves version N+1 if `base_version` is still the latest (N), else raises StaleVersion. The new version's number."""
   now = now or utcnow()
@@ -1412,9 +1547,11 @@ def members(version_id: int, projects: Sequence[str], tokens: Iterable[str] = ()
   search = "".join(f" AND {full_path_sql()} ILIKE :token_{i} ESCAPE '\\'" for i in range(len(tokens)))
   # the page first, then its runs: the total counts members, not their runs (versions have up to MAX_MEMBERS)
   rows = rows_of(f"""
-    SELECT p.position, p.id, p.public_id, p.database, p.path, p.data, p.file_missing_since, s.first_run_at, s.last_run_at, coalesce(s.runs, 0) AS runs, p.total
+    SELECT p.position, p.region, p.id, p.public_id, p.database, p.path, p.data, p.file_missing_since, p.image_width, p.image_height,
+           s.first_run_at, s.last_run_at, coalesce(s.runs, 0) AS runs, p.total
     FROM (
-      SELECT m.position, ti.id, ti.public_id, ti.database, ti.path, ti.data, ti.file_missing_since, count(*) OVER () AS total
+      SELECT m.position, m.region, ti.id, ti.public_id, ti.database, ti.path, ti.data, ti.file_missing_since, ti.image_width, ti.image_height,
+             count(*) OVER () AS total
       FROM collection_members m JOIN test_inputs ti ON ti.id = m.test_input_id
       WHERE m.version_id = :version_id{search}
       ORDER BY m.position
@@ -1453,14 +1590,17 @@ def member_ids(version_id: int) -> set:
 
 
 def member_refs(version_id: int, with_metadata: bool = False) -> List[dict]:
-  """[{id, database, path}] of a version, in their order: what the CLI runs. `with_metadata`: and their `metadata`"""
+  """
+  [{id, database, path, region}] of a version, in their order: what the CLI runs (`region`: the member is about a region
+  of the input, else None). `with_metadata`: and their `metadata`
+  """
   rows = rows_of(f"""
-    SELECT ti.id, ti.public_id, ti.database, ti.path{', ti.data' if with_metadata else ''} FROM collection_members m JOIN test_inputs ti ON ti.id = m.test_input_id
+    SELECT ti.id, ti.public_id, ti.database, ti.path, m.region{', ti.data' if with_metadata else ''} FROM collection_members m JOIN test_inputs ti ON ti.id = m.test_input_id
     WHERE m.version_id = :version_id ORDER BY m.position
   """, {"version_id": version_id})
   if not with_metadata:
     return rows
-  return [{"id": r['id'], "public_id": r['public_id'], "database": r['database'], "path": r['path'],
+  return [{"id": r['id'], "public_id": r['public_id'], "database": r['database'], "path": r['path'], "region": r.get('region'),
            "metadata": (r.get('data') or {}).get('metadata') or {} if isinstance(r.get('data'), dict) else {}} for r in rows]
 
 

@@ -1732,7 +1732,7 @@ PROJECT_CHECKS = {
   "dispatch_owner",
   # who sends a commit's artifacts (api/commit_artifacts.py): is_authorized_user, then ingest_access with a token
   "check_sender",
-  "get_milestone", "get_collection", "resolved", "managed_account", "check_read_access", "readable_file", "_video_path", "input_path", "github_workflow", "gitlab_project", "jenkins_trigger_access",
+  "get_milestone", "get_collection", "get_annotation_group", "get_annotation", "editable_annotation", "resolved", "managed_account", "check_read_access", "readable_file", "_video_path", "input_path", "github_workflow", "gitlab_project", "jenkins_trigger_access",
 }
 UNCHECKED_PROJECT_ROUTES = {
   # the first admin of a new server saves the recommended projects.* settings: no project yet, the setup token checks

@@ -26,7 +26,7 @@ from sqlalchemy.exc import IntegrityError
 from backend import app, db_session
 from .. import input_catalog as catalog
 from ..input_collections import (
-  CollectionError, clean_project, normalize_name, clean_text, clean_input_ids, clean_version, clean_group_id, parse_ref,
+  CollectionError, clean_project, normalize_name, clean_text, clean_members, clean_version, clean_group_id, parse_ref,
   lookup_projects, is_visible_from, ref_of, search_tokens, clean_page, flag, serialize_collection, serialize_version,
   serialize_input, export_yaml, stale_error, is_shared, is_owner, is_visible_to, MAX_DESCRIPTION, MAX_NOTES,
 )
@@ -34,7 +34,7 @@ from ..access import can
 from ..audit import audit, capped, diff
 from ..access.policy import prefixes
 from .auth import login_required, require_project_access, hidden_refusal
-from .inputs import error_response, current_user_info, readable_scope
+from .inputs import error_response, current_user_info, readable_scope, shown_annotation_groups, with_annotation_counts
 from ..public_ids import resolves
 from ..models import Collection
 
@@ -128,12 +128,38 @@ def json_body() -> dict:
 
 def check_inputs(project_id: str, input_ids, allowed=frozenset()):
   """The inputs must be inputs of the project's runs (or of its subprojects the user can read), or in `allowed`"""
+  input_ids = list(dict.fromkeys(input_ids))
   outside = [i for i in catalog.inputs_outside(input_ids, readable_scope(project_id)) if i not in allowed]
   if outside:
     raise CollectionError(
       f"{len(outside)} input{'s are' if len(outside) > 1 else ' is'} not among the inputs of {project_id}'s runs: {', '.join(map(str, outside[:20]))}"
       + ('...' if len(outside) > 20 else ''),
       reason='unknown_inputs')
+
+
+def check_regions(members):
+  """
+  Members about a region of their input (crops) are in the input's pixels: when the server knows the input's size, a
+  region of another size is refused (a client that sent a preview's pixels), and one without a size gets the input's.
+  The members, with their regions' sizes. Raises CollectionError.
+  """
+  ids = [input_id for input_id, region in members if region is not None]
+  if not ids:
+    return members
+  sizes = {row['id']: (row['image_width'], row['image_height']) for row in catalog.image_sizes_of(ids)}
+  checked = []
+  for index, (input_id, region) in enumerate(members):
+    width, height = sizes.get(input_id, (None, None))
+    if region is not None and width is not None and height is not None:
+      sent = (region.get('image_width'), region.get('image_height'))
+      if sent != (None, None) and sent != (width, height):
+        raise CollectionError(f"inputs[{index}].region is in a {sent[0]}x{sent[1]} image, the input is {width}x{height}:"
+                              " send regions in the input's own pixels", reason='image_size_mismatch')
+      region = {**region, 'image_width': width, 'image_height': height}
+      if region['x'] + region['w'] > width or region['y'] + region['h'] > height:
+        raise CollectionError(f"inputs[{index}].region goes out of the image ({width}x{height})", reason='invalid_region')
+    checked.append((input_id, region))
+  return checked
 
 
 @app.route("/api/v1/collections", methods=['GET'])
@@ -178,8 +204,9 @@ def list_collections():
 @login_required
 def create_collection():
   """
-  {project, name, description?, inputs: [id], notes?, shared?} => the Collection, 201. 409 if the name is taken.
-  `shared` (default true): with the project, needs collections.write. false: personal, anyone who reads the project.
+  {project, name, description?, inputs: [id or {input, region}], notes?, shared?} => the Collection, 201. 409 if the
+  name is taken. `shared` (default true): with the project, needs collections.write. false: personal, anyone who
+  reads the project. A `region` ({x, y, w, h}, in the input's pixels): the member is about that region of the input.
   """
   _, user_id = current_user_info()
   if not user_id:
@@ -200,17 +227,19 @@ def create_collection():
     name = normalize_name(body.get('name'))
     description = clean_text(body.get('description'), MAX_DESCRIPTION, 'description')
     notes = clean_text(body.get('notes'), MAX_NOTES, 'notes')
-    input_ids = clean_input_ids(body.get('inputs', []))
+    members = clean_members(body.get('inputs', []))
     taken = catalog.name_taken(project_id, name)
     if taken is None:
-      check_inputs(project_id, input_ids)
+      check_inputs(project_id, [input_id for input_id, _ in members])
+      members = check_regions(members)
   except CollectionError as e:
     return error_response(e)
   if taken is not None:
     return name_taken_response(project_id, name, taken, user_id)
   try:
-    collection_id = catalog.create_collection(project_id, name, description, input_ids, notes, user_id, shared=shared)
-    audit('collection.create', 'collection', collection_id, name, project_id=project_id, meta={"version": 1, "size": len(input_ids), "shared": shared})
+    collection_id = catalog.create_collection(project_id, name, description, members, notes, user_id, shared=shared)
+    audit('collection.create', 'collection', collection_id, name, project_id=project_id,
+          meta={"version": 1, "size": len(members), "shared": shared, **regions_meta(members)})
     db_session.commit()
   except IntegrityError:
     # saved by someone else meanwhile
@@ -218,6 +247,12 @@ def create_collection():
     return name_taken_response(project_id, name, catalog.name_taken(project_id, name), user_id)
   row = catalog.collection_by_id(collection_id)
   return jsonify(answer(row, project_id, user_id)), 201
+
+
+def regions_meta(members) -> dict:
+  """For the audit log: how many members are regions of their input (crops), when some are"""
+  regions = sum(1 for _, region in members if region is not None)
+  return {"regions": regions} if regions else {}
 
 
 def name_taken_response(project_id: str, name: str, taken_id: Optional[int], user_id: Optional[int]):
@@ -266,7 +301,10 @@ def resolved(ref_text, project_id, with_metadata=False):
     "version": version['version'],
     "project": row['project_id'],
     "inputs": [
-      {"id": r['id'], "public_id": r.get('public_id'), "database": r['database'], "path": r['path'], **({"metadata": r.get('metadata') or {}} if with_metadata else {})}
+      {"id": r['id'], "public_id": r.get('public_id'), "database": r['database'], "path": r['path'],
+       # a member about a region of its input (a crop): `qa batch` gives it to the run (RunContext.input_region)
+       **({"region": r['region']} if r.get('region') is not None else {}),
+       **({"metadata": r.get('metadata') or {}} if with_metadata else {})}
       for r in (catalog.member_refs(version['id'], with_metadata=True) if with_metadata else catalog.member_refs(version['id']))
     ],
   }, None
@@ -374,7 +412,10 @@ def edit_collection(collection_id):
 @app.route("/api/v1/collections/<ref:collection_id>/inputs", methods=['GET'])
 @resolves(Collection, 'collection_id')
 def collection_inputs(collection_id):
-  """{inputs: [Input with position], total, version, limit, offset}: a version's inputs, in their order. ?q= filters by path."""
+  """
+  {inputs: [Input with position], total, version, limit, offset}: a version's inputs, in their order. ?q= filters by
+  path. Members about a region of their input (crops) have its `region`. Inputs have `annotations` like on the Inputs page.
+  """
   row, project_id, error = get_collection(collection_id)
   if error:
     return error
@@ -386,8 +427,11 @@ def collection_inputs(collection_id):
   except CollectionError as e:
     return error_response(e)
   found = catalog.members(version['id'], readable_scope(project_id), search_tokens(request.args.get('q')), limit, offset)
+  # how many annotations each has, in the groups seen from the project, like on the Inputs page
+  groups = shown_annotation_groups(project_id, current_user_info()[1]) or []
+  inputs = with_annotation_counts([serialize_input(r, project_id) for r in found['inputs']], [g['id'] for g in groups])
   return jsonify({
-    "inputs": [serialize_input(r, project_id) for r in found['inputs']], "total": found['total'],
+    "inputs": inputs, "total": found['total'],
     # how many of its inputs have a missing file: batches on it would fail on them (first page only)
     "missing": found.get('missing'),
     "version": version['version'], "limit": limit, "offset": offset,
@@ -399,7 +443,10 @@ def collection_inputs(collection_id):
 @login_required
 @resolves(Collection, 'collection_id')
 def save_version(collection_id):
-  """{inputs: [id], base_version, notes?} => the Collection with its new `version`, 201. 409 if base_version isn't the latest."""
+  """
+  {inputs: [id or {input, region}], base_version, notes?} => the Collection with its new `version`, 201. 409 if
+  base_version isn't the latest. Members are given in full, regions included: a member left out is removed.
+  """
   _, user_id = current_user_info()
   if not user_id:
     return sign_in_error()
@@ -412,17 +459,19 @@ def save_version(collection_id):
     if base_version is None:
       raise CollectionError("`base_version` is required: the version your changes start from")
     notes = clean_text(body.get('notes'), MAX_NOTES, 'notes')
-    input_ids = clean_input_ids(body.get('inputs'))
+    members = clean_members(body.get('inputs'))
     if base_version != row['latest_version']:
       return jsonify(stale_error(base_version, row['latest_version'])), 409
     # inputs already in the collection stay allowed, e.g. if their runs were deleted with their project
     latest = catalog.version_of(collection_id, row['latest_version'])
-    check_inputs(row['project_id'], input_ids, allowed=catalog.member_ids(latest['id']) if latest else frozenset())
+    check_inputs(row['project_id'], [input_id for input_id, _ in members], allowed=catalog.member_ids(latest['id']) if latest else frozenset())
+    members = check_regions(members)
   except CollectionError as e:
     return error_response(e)
   try:
-    number = catalog.add_version(collection_id, base_version, input_ids, notes, user_id)
-    audit('collection.version', 'collection', collection_id, f"{row['name']}@{number}", project_id=row['project_id'], meta={"version": number, "size": len(input_ids)})
+    number = catalog.add_version(collection_id, base_version, members, notes, user_id)
+    audit('collection.version', 'collection', collection_id, f"{row['name']}@{number}", project_id=row['project_id'],
+          meta={"version": number, "size": len(members), **regions_meta(members)})
     db_session.commit()
   except catalog.StaleVersion as e:
     db_session.rollback()

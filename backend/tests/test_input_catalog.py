@@ -1,7 +1,7 @@
 """
 The SQL of inputs and collections (backend/input_catalog.py), on a real PostgreSQL: set QABOARD_TEST_DATABASE_URL
 (postgresql://user:password@host/db). It works in temporary tables, in a transaction that is rolled back: nothing is
-written. The tables are those of the migration b8d0f2a4c6e1, and the columns of the others that the SQL reads.
+written. The tables are those of the migrations b8d0f2a4c6e1 and a6c8e0f2b4d6, and the columns of the others that the SQL reads.
 """
 import os
 import re
@@ -44,7 +44,7 @@ def db(request, monkeypatch):
         UNIQUE (scope, database, path),
         meta jsonb GENERATED ALWAYS AS (CASE WHEN json_typeof(data -> 'metadata') = 'object' THEN (data -> 'metadata')::jsonb END) STORED,
         full_path text GENERATED ALWAYS AS (CASE WHEN database IN ('', '.') THEN path ELSE rtrim(database, '/') || '/' || ltrim(path, '/') END) STORED,
-        file_missing_since timestamp
+        file_missing_since timestamp, image_width integer, image_height integer
       ) ON COMMIT DROP;
       CREATE TEMPORARY TABLE ci_commits (id serial PRIMARY KEY, hexsha text, project_id text REFERENCES projects (id), branch text) ON COMMIT DROP;
       CREATE TEMPORARY TABLE batches (id serial PRIMARY KEY, public_id varchar(32) UNIQUE, ci_commit_id integer, label text, origin text) ON COMMIT DROP;
@@ -98,6 +98,35 @@ def db(request, monkeypatch):
         test_input_id integer NOT NULL REFERENCES test_inputs (id) ON DELETE CASCADE, key_id integer NOT NULL,
         value_id integer NOT NULL, type smallint NOT NULL, PRIMARY KEY (test_input_id, key_id) INCLUDE (value_id, type)
       ) ON COMMIT DROP;
+
+      -- the migration a6c8e0f2b4d6 (docs/design/annotations.md)
+      CREATE TEMPORARY TABLE annotation_groups (
+        id serial PRIMARY KEY, public_id varchar(32) UNIQUE, project_id text NOT NULL REFERENCES projects (id) ON DELETE CASCADE, name text NOT NULL,
+        description text NOT NULL DEFAULT '', team_id integer REFERENCES groups (id) ON DELETE SET NULL,
+        personal boolean NOT NULL DEFAULT false, created_by integer REFERENCES users (id) ON DELETE SET NULL,
+        created_at timestamp NOT NULL, updated_at timestamp NOT NULL, archived_at timestamp,
+        CONSTRAINT uq_annotation_groups_project_id_name UNIQUE (project_id, name)
+      ) ON COMMIT DROP;
+      CREATE TEMPORARY TABLE annotations (
+        id bigserial PRIMARY KEY, public_id varchar(32) UNIQUE, group_id integer NOT NULL REFERENCES annotation_groups (id) ON DELETE CASCADE,
+        test_input_id integer NOT NULL REFERENCES test_inputs (id) ON DELETE CASCADE,
+        x integer NOT NULL, y integer NOT NULL, w integer NOT NULL, h integer NOT NULL, image_width integer, image_height integer,
+        labels text[] NOT NULL DEFAULT '{}', fields jsonb NOT NULL DEFAULT '{}', method text NOT NULL DEFAULT 'manual',
+        output_id integer REFERENCES outputs (id) ON DELETE SET NULL,
+        created_by integer REFERENCES users (id) ON DELETE SET NULL, created_at timestamp NOT NULL,
+        updated_by integer REFERENCES users (id) ON DELETE SET NULL, updated_at timestamp NOT NULL,
+        deleted_at timestamp, version integer NOT NULL DEFAULT 1,
+        CONSTRAINT ck_annotations_size CHECK (w > 0 AND h > 0)
+      ) ON COMMIT DROP;
+      CREATE INDEX ON annotations (test_input_id) WHERE deleted_at IS NULL;
+      CREATE INDEX ON annotations (group_id, test_input_id);
+      CREATE INDEX ON annotations USING gin (labels);
+      CREATE TEMPORARY TABLE annotation_changes (
+        id bigserial PRIMARY KEY, annotation_id bigint NOT NULL REFERENCES annotations (id) ON DELETE CASCADE,
+        version integer NOT NULL, action text NOT NULL, changed_by integer REFERENCES users (id) ON DELETE SET NULL,
+        changed_at timestamp NOT NULL, before jsonb, after jsonb NOT NULL
+      ) ON COMMIT DROP;
+      CREATE INDEX ON annotation_changes (annotation_id, version);
     """)
     # the triggers that fill input_metadata (backend/metadata_sync.py), on the temporary test_inputs
     cursor.execute(sync_sql('pg_temp.'))
