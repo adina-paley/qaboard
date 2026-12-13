@@ -31,8 +31,11 @@ volumes:
 
 services:
   db:
-    image: postgres:16-alpine
+    # A database only starts with the PostgreSQL that created it: quickstarts from before December 2026 have 16, run
+    # them with QABOARD_POSTGRES_VERSION=16 (or start over: `docker compose down --volumes`)
+    image: postgres:${QABOARD_POSTGRES_VERSION:-19}-alpine
     environment:
+      PGDATA: /var/lib/postgresql/data   # where images before 18 keep it, and where this volume is
       POSTGRES_USER: qaboard
       POSTGRES_PASSWORD: password
       POSTGRES_DB: qaboard

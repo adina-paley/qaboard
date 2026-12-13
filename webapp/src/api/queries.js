@@ -25,6 +25,10 @@ export const default_site_config = {
   // shared_folders: runs may name folders of a storage the server reads; shared_paths: people open the server's folders
   // from their machines. Without it the web app offers no paths to copy and no exports to a folder (useSharedPaths)
   storage: { shared_folders: true, shared_paths: true },
+  // where people can export runs' files (backend/export_destinations, storage.export_destinations): null until the server
+  // says, then e.g. { destinations: ["folder"] }. Without it, what servers offer by default: folders where people open
+  // the server's folders, else zips (exportDestinations in utils/paths.js)
+  exports: null,
   // where the image viewer finds annotations (backend/backend/annotations.py)
   annotation_sources: [],
   docs_root: '/',
@@ -369,7 +373,8 @@ export const manifestQuery = output => {
       });
       if (saved !== undefined && typeof saved !== 'string') return saved;
       // Missing (runs that crashed before saving it) or corrupt (e.g. a running output updated it while it ended):
-      // the server lists the run's files again and saves them. For people who aren't signed in, it lists them only.
+      // the server lists the run's files again and saves them, for who sends results to the project. For the others
+      // (viewers, people not signed in), it lists them only.
       const api_url = `/api/v1/output/${run_ref(output)}/manifest/`;
       const { data } = await http.post(api_url, undefined, { signal, background: true }).catch(error => {
         if (![401, 403].includes(errorStatus(error))) throw error;

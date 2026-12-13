@@ -123,6 +123,9 @@ jobs:
         run: |
           if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then exit 0; fi
           .github/scripts/check_migrations.py "$BASE"
+      - name: nginx, for the tests that run its configuration (tests/test_nginx_files.py)
+        # the runners' image has it; else Ubuntu's
+        run: command -v nginx || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends nginx)
       - name: Unit Tests
         run: |
           # git is needed in the tests and setup to fail if not setup
@@ -136,6 +139,12 @@ jobs:
           else
             uv run --no-sync green -vvv --quiet-stdout tests
           fi
+      - name: Tests of SIRC's site package (deployments/sirc/cli), on this checkout's qaboard
+        # its windows runner's PowerShell scripts run in pwsh, which GitHub's runners have
+        if: matrix.python == '3.14'
+        env:
+          PWSH: pwsh  # those tests fail without it, instead of being skipped
+        run: uv run --no-sync --with pytest python -m pytest -q -p no:cacheprovider -rs deployments/sirc/cli/tests
       # Same build as the PyPI publish workflow (pypy.yml)
       - name: Build the package
         if: matrix.python == '3.11'
@@ -290,6 +299,20 @@ jobs:
           -e BACKEND_TEST_MODE=no-mock
           -e QABOARD_TEST_DATABASE_URL=postgresql://qaboard:password@db:5432/qaboard
           backend python -m pytest -q -p no:cacheprovider -n 4 integration_tests
+      - name: Backend tests on PostgreSQL 12
+        # The server above runs docker-compose.yml's default PostgreSQL; SIRC and DSK still run 12, pinned by
+        # QABOARD_POSTGRES_VERSION until they upgrade (docs/known-issues.md): the queries and migrations must work there too.
+        # Remove this step once they upgraded.
+        run: |
+          docker run -d --name pg12 --network qaboard_default -e POSTGRES_USER=qaboard -e POSTGRES_PASSWORD=password \
+            -e POSTGRES_DB=qaboard --health-cmd "pg_isready -U qaboard -d qaboard" --health-interval 2s postgres:12-alpine
+          timeout 60 sh -c 'until [ "$(docker inspect -f {{.State.Health.Status}} pg12)" = healthy ]; do sleep 1; done'
+          pytest_on_pg12() {
+            ./deployments/deploy.py deployments/production.env compose exec -T \
+              -e QABOARD_TEST_DATABASE_URL=postgresql://qaboard:password@pg12:5432/qaboard "$@"
+          }
+          pytest_on_pg12 backend python -m pytest -q -p no:cacheprovider -n 4 tests
+          pytest_on_pg12 -e BACKEND_TEST_MODE=no-mock backend python -m pytest -q -p no:cacheprovider -n 4 integration_tests
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           enable-cache: true

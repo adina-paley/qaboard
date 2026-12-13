@@ -3,7 +3,7 @@
 Status: a first version is implemented, November 2026, as experimental: see "What ships" at the end, with what
 changed from the proposal below and what was left out. Owner: the maintainers, with the MLOps team.
 Related: the roadmap's "Log from your code" section; `qaboard/results.py` (what shipped: `runs(url)`,
-`run.log_metrics()`, `run.log_artifact()`); `docs/dag-pipelines-proposal.md`.
+`run.log_metrics()`, `run.log_artifact()`); `docs/rfcs/dag-pipelines.md`.
 
 ## Why
 Today `qa` is the entrypoint: `qa run` calls your `run(context)` on one input and `qa batch` on many. That fits

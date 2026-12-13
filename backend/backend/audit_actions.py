@@ -51,7 +51,8 @@ ACTIONS = {
   'auth.signup': Action("Signed up", 'sign_in'),
   # auth.signups_per_day: the new account waits for an admin (backend/sign_in/signup_limits.py)
   'auth.signup_held': Action("Signed up over the day's limit of new accounts: waits for an admin", 'sign_in'),
-  # auth.signups_per_address_per_day (the first refusal per address and day), auth.blocked_email_domains
+  # auth.signups_per_address_per_day (the first refusal per address and day), the cap of twice auth.signups_per_day
+  # (the first refusal of the day), auth.blocked_email_domains
   'auth.signup_refused': Action("Was refused signing up", 'sign_in'),
   'auth.email_verify': Action("Confirmed their email", 'sign_in'),
   'auth.email_verify_resend': Action("Asked for the link to confirm their email again", 'sign_in'),
@@ -92,6 +93,8 @@ ACTIONS = {
   'user.password_reset': Action("Reset a password", 'users'),
   # what admins set for one person instead of the server's limits on runs and requests (backend/limits.py)
   'user.limits': Action("Changed a person's limits", 'users'),
+  # accounts that never got in (waiting for an admin, or to confirm their email), in bulk: meta.users has their names
+  'user.delete_pending': Action("Deleted accounts that waited for an admin", 'users'),
   'group.create': Action("Created a group", 'users'),
   'group.update': Action("Changed a group", 'users'),
   'group.delete': Action("Deleted a group", 'users'),
@@ -164,6 +167,10 @@ ACTIONS = {
   # Storage
   'storage.delete': Action("Deleted runs' files", 'storage'),
   'storage.delete_exports': Action("Deleted exports", 'storage'),
+  # exports made later (backend/export_jobs.py): a zip to download from a link... meta.destination says which
+  'storage.start_export': Action("Started an export", 'storage', project=True),
+  # an agent took an export to write into a folder of its machine (backend/export_agents.py)
+  'storage.claim_export': Action("An agent took an export to write", 'storage', project=True),
   'storage.delete_paths': Action("Deleted untracked files", 'storage'),
   'storage.delete_scan': Action("Deleted a storage scan", 'storage'),
   'storage.import_runs': Action("Imported runs from a scan", 'storage'),
@@ -230,6 +237,9 @@ NOT_AUDITED = {
   'outputs.py:authorize_upload': "ingest: checks a run may send its files",
   'outputs.py:upload_output_file': "ingest: a run's files",
   'agents.py:agent_report': "an agent's progress on the batch it claimed (batch.claim), like runs' progress",
+  'export_agents.py:agent_export_report': "an agent's progress on the export it claimed (storage.claim_export), like the export job's",
+  'export_agents.py:agent_export_plan': "the agent of an export it claimed plans it (storage.claim_export): saves how many files, nothing else",
+  'export_agents.py:agent_export_report_files': "the report's files of an export an agent writes (storage.claim_export): reads only",
   'inputs.py:put_input_preview': "ingest: a preview of a run's input, kept per project with the thumbnails (a cache)",
   'outputs.py:plan_upload': "ingest: where a run sends its big files; nothing changes",
   'outputs.py:plan_upload_parts': "ingest: the URLs of a run's file sent in parts; nothing changes",

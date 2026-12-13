@@ -20,7 +20,7 @@ meant for others (public, or about the caller only) fails here until it's listed
 The owner's own GETs are called first, to check that the generic requests reach the endpoints, and at the end nothing
 the project holds has changed. tests/test_security.py checks from the code that routes that change things need a login.
 Not covered, for lack of objects to name: routes of runs started by agents, commit artifacts, storage jobs and exports,
-videos, project buckets (their ids), and SSH tasks.
+videos, and project buckets (their ids).
 """
 import json
 import re
@@ -98,6 +98,7 @@ SELF = {
   'my_storage_quotas': "the caller's", 'storage_untracked': "admins' (answers the caller's own: none)",
   'activity_overview': "the runs the caller can see", 'activity_items': "the runs the caller can see", 'activity_runs': "the runs the caller can see",
   'activity_fail': "marks the caller's own runs as failed, and refuses projects they can't change",
+  'task_celery': "an SSH session on a Celery worker (WebCDE), for any signed-in user: no project. Off here, as on new servers",
   'audit_actions': "the labels of audit events: no data", 'storage_delete_exports': "the caller's own", 'storage_delete': "deletes the caller's own runs",
   'storage_delete_untracked': "deletes files only their owners may, from the latest scan",
   'authorize_upload': "nginx's check before a file's body: a token that can send results. The file's endpoint checks the project",
@@ -105,8 +106,6 @@ SELF = {
 # POSTs that don't change what the project holds, and what viewers and read-only tokens may call
 READS = {
   'check_tuning': "dry run: says what starting a batch would do",
-  'check_files': "records which input files exist, like thumbnails do (not audited: a cache of the disk)",
-  'refresh_output_manifest': "lists the run's files again: the web app asks it for whoever reads the run",
   'storage_preview': "dry run of a delete",
   'favorite_collection': "the caller's favorites", 'favorite_milestone': "the caller's favorites",
   'request_project_access': "outsiders ask the owners for a role",
@@ -126,9 +125,7 @@ OWNED = {
 }
 ADMIN_ENDPOINTS = {'admin_buckets'}
 # Routes that can't be called with a generic request: the reason, and where they're checked
-SKIPPED = {
-  'task_celery': "starts an SSH session in a Celery worker: refused unless admins enable server_actions' ssh_sessions (tests/test_server_actions.py)",
-}
+SKIPPED: dict = {}
 
 # self routes that anonymous visitors may call: they answer what a visitor can see
 SELF_FOR_ANONYMOUS = {'get_projects', 'directory', 'check_new_project', 'audit_actions'}
@@ -136,12 +133,11 @@ SELF_FOR_ANONYMOUS = {'get_projects', 'directory', 'check_new_project', 'audit_a
 # without the project's name or its owners, even when the server doesn't hide projects (access/__init__.py hidden_refusal)
 OBJECT_IDS = {'output_id', 'batch_id', 'collection_id', 'milestone_id', 'request_id', 'account_id', 'grant_id', 'set_id', 'fact_id'}
 BODY_IDS = {'stop_batch', 'redo_batch', 'rename_batch', 'move_batch'}
-# What outsiders can tell with projects.hide_from_outsiders, because it is what the request names, not who has what
-HIDDEN_DIFFERS = {
-  'authorize_files': "a path in a private project's storage is refused, others' are open: the path names the project (docs/warts.md)",
-  'run_of_folder': "same: the folder's project",
-  'list_files': "same: the folder's project",
-}
+# What outsiders can tell with projects.hide_from_outsiders, because it is what the request names, not who has what.
+# (The files under /s/ answer like paths of no project since December 2026: authorize_files, run_of_folder, list_files)
+HIDDEN_DIFFERS = {}
+# With projects.hide_from_outsiders, they answer what they answer for what doesn't exist, which isn't a refusal
+ANSWERED_LIKE_ABSENT = {'run_of_folder': '{"run": null}, as for folders in no run'}
 # Answers "done" to callers who can't see what they delete, and deletes nothing (checked at the end)
 IDEMPOTENT = {('update_output', 'DELETE'): "deleting a run that isn't there (anymore) is done: the same for runs the caller can't see"}
 # Routes the owner's GET can't reach with the fixture's objects: they're refused to the others by the same checks as their siblings
@@ -157,6 +153,10 @@ UNCHECKED_CONTROL = {
   'storage_job': "needs a deletion job", 'storage_job_errors': "needs a deletion job",
   'user_picture': "needs a picture",
   'object_location': "needs a project's bucket",
+  'files_host_sign_in': "answers on the hosts of users' files only (QABOARD_FILES_URL, their /_auth): 404 here",
+  'get_export': "needs an export made later (integration_tests/test_exports.py: 404 to others)",
+  'download_export': "needs an export made later (integration_tests/test_exports.py: 404 to others)",
+  'agent_export_file': "needs an agent's claim and its token (integration_tests/test_export_agents.py)",
 }
 # They're sent a project's name and say what they know about it (only what outsiders may know: compared in the shared-server setup)
 ECHOES_THE_NAME = {
@@ -165,6 +165,8 @@ ECHOES_THE_NAME = {
   'metrics': "the backend's own port, inside the deployment: nginx doesn't route it, the admin checklist says so (monitoring.py)",
 }
 SAFE = {'GET', 'HEAD'}
+# redirects to another host, that the test client can't follow: who can read gets a 302 there, the others a refusal
+LEAVES_THE_APP = {'open_file': 'links to the host of users\' files (QABOARD_FILES_URL)'}
 
 
 def kind_of(rule, endpoint: str) -> str:
@@ -230,6 +232,8 @@ def world(team, setting, make_client):
   db_session.remove()
   # the way `qa` sends results: with a token (ingest.auth's default), not anonymously
   setting('QABOARD_INGEST_AUTH', 'token')
+  # as on new servers: the signed-in users of the walk don't start SSH sessions on Celery workers (task_celery)
+  setting('QABOARD_ACTIONS_SSH_SESSIONS', 'false')
   return {"values": values, "folder": str(STORAGE / PROJECT / 'output'), "team": team, "tokens": {
     # alice owns the project: tokens that can't use it
     "other_projects": new_token(alice, projects=['other/*'])["token"],
@@ -379,7 +383,9 @@ def walk(app):
 
 
 @pytest.mark.parametrize('strict', [False, True], ids=['defaults', 'shared-server'])
-def test_every_route_refuses_who_has_no_role(world, app, make_client, setting, strict):
+def test_every_route_refuses_who_has_no_role(world, app, make_client, setting, strict, monkeypatch):
+  # users' files on a host of their own (api/files.py open_file): links there are made for who can read
+  monkeypatch.setenv('QABOARD_FILES_URL', 'https://qaboard-files.example.net')
   if strict:
     setting('QABOARD_HIDE_FROM_OUTSIDERS', '1')
     setting('QABOARD_USERS_DIRECTORY', 'shared')
@@ -410,7 +416,7 @@ def test_every_route_refuses_who_has_no_role(world, app, make_client, setting, s
     kind = kind_of(rule, endpoint)
     if method in SAFE and kind in ('project', 'owned') and endpoint not in UNCHECKED_CONTROL and not (rule.endpoint == 'list_files' and rule.rule == '/s/'):
       url, query, body = request_for(rule, kind, values, PROJECT, folder, SHA)
-      response = callers["alice"].open(url, method=method, query_string=query, follow_redirects=True)
+      response = callers["alice"].open(url, method=method, query_string=query, follow_redirects=endpoint not in LEAVES_THE_APP)
       if response.status_code >= 400:
         problems.append(f"control: alice, who owns the project, gets {response.status_code} on {method} {rule.rule} ({endpoint}): {response.get_data(as_text=True)[:120]}")
   for rule, method, endpoint in walk(app):
@@ -431,7 +437,7 @@ def test_every_route_refuses_who_has_no_role(world, app, make_client, setting, s
       if who == "alice's read-only token" and (not writes or kind not in ('project', 'owned') or reads_only):
         continue
       url, query, body = request_for(rule, kind, values, PROJECT, folder, SHA)
-      response = client.open(url, method=method, query_string=query, json=body if writes else None, headers=headers.get(who, {}), follow_redirects=True)
+      response = client.open(url, method=method, query_string=query, json=body if writes else None, headers=headers.get(who, {}), follow_redirects=endpoint not in LEAVES_THE_APP)
       calls += 1
       verdict = Verdict(response)
       label = f"{method} {rule.rule} ({endpoint}) as {who}"
@@ -459,7 +465,7 @@ def test_every_route_refuses_who_has_no_role(world, app, make_client, setting, s
         continue
       if (endpoint, method) in IDEMPOTENT and verdict.status == 200:
         continue
-      if not verdict.refused():
+      if not verdict.refused() and not (strict and endpoint in ANSWERED_LIKE_ABSENT):
         problems.append(f"{label}: {verdict.status}, expected a refusal (401/403/404): {verdict.text[:150]}")
         continue
       if by_id(rule) and who in ("anonymous", "dave (no role)"):
@@ -469,7 +475,7 @@ def test_every_route_refuses_who_has_no_role(world, app, make_client, setting, s
       # servers shared by several organizations: what outsiders are told is what they're told about what doesn't exist
       if strict and who in ("anonymous", "dave (no role)") and endpoint not in HIDDEN_DIFFERS:
         url_, query_, body_ = request_for(rule, kind, absent, MISSING, folder.replace(PROJECT, MISSING), MISSING_SHA)
-        twin = Verdict(client.open(url_, method=method, query_string=query_, json=body_ if writes else None, follow_redirects=True))
+        twin = Verdict(client.open(url_, method=method, query_string=query_, json=body_ if writes else None, follow_redirects=endpoint not in LEAVES_THE_APP))
         if same(verdict, replacements) != same(twin, replacements):
           problems.append(f"{label}: hidden and absent differ:\n      {same(verdict, replacements)[:200]}\n      {same(twin, replacements)[:200]}")
   # nothing was changed

@@ -29,7 +29,7 @@ done over three days on three commits is three pages. Runs outside the CI also l
   ran them and where from (`data.origin`, `submitted_by`), when (`created_date`, `started_at`, `finished_at`), and
   `data.sdk` for runs started from code.
 - `GET /api/v1/batches` already lists batches across commits, by scope (mine, others) and origin, with aggregated
-  metrics (`docs/home-and-project-pages-proposal.md`): the pattern for a list that is not commit-first.
+  metrics (`docs/rfcs/home-and-project-pages.md`): the pattern for a list that is not commit-first.
 - The series viewer's comparison (`webapp/src/viewers/SeriesComparison.jsx`) takes a list of runs, not a batch: it
   names them by what differs, colors them by a parameter, and only needs each run's folder.
 - **Tuning Analysis** already has a parameters-and-metrics table, parallel coordinates and parameter importance,
@@ -122,7 +122,7 @@ that opens with its outputs in full viewers and against a reference.
   project's main metrics). Measure on a production copy before choosing.
 - **Web app**: the page, the table (virtualized, like the benchmark viewer's), the selection in the URL, and the
   comparison component accepting runs from several commits (it already only needs `output_dir_url`). The sidebar
-  gets **Runs** (`SIDEBAR.md`).
+  gets **Runs** (`webapp/src/AppSider.jsx`).
 - **Python**: `qaboard.runs(project=..., since=..., scope="mine")` without a commit, on the same endpoint, so that
   notebooks can do their own analysis.
 - **Docs**: a user guide page, and the deep learning page rewritten around it.
@@ -133,7 +133,7 @@ that opens with its outputs in full viewers and against a reference.
    project setting (`project.home: runs` in *qaboard.yaml*, or in the project's admin page). Lean: automatic for
    showing it, a setting for making it the home.
 2. **Three units in one sidebar.** Commits, batches and runs are three lists of the same results. The home and
-   project pages already mix commits and batches (`docs/home-and-project-pages-proposal.md`): decide whether
+   project pages already mix commits and batches (`docs/rfcs/home-and-project-pages.md`): decide whether
    **Batches** stays a tab of the commits list while **Runs** is its own page, and say in one sentence each what
    they are for.
 3. **Which reference does a training run have?** The reference bar compares with a commit's batch. For a training,

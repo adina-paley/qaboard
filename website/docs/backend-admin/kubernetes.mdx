@@ -154,6 +154,20 @@ config:
   QABOARD_FILES_THROTTLE_AFTER: 20m
 ```
 
+To serve users' files from hosts of their own, one per project on another domain
+([why](/docs/backend-admin/security#files-host)), add the domain and a wildcard certificate for it: the ingress routes
+`*.files.example.net` to the same proxy, and the chart sets `QABOARD_FILES_URL`. The secret holds a certificate for
+`*.files.example.net`, e.g. from cert-manager with a DNS-01 issuer (its Cloudflare solver, if Cloudflare runs your DNS:
+[with Cloudflare](/docs/backend-admin/deployment#files-host)). The base can be an apex domain of its own, e.g.
+`filesHost: qaboard-files.example`.
+
+```yaml title="my-values.yaml"
+ingress:
+  filesHost: files.example.net
+  filesTls:
+    - secretName: qaboard-files-tls
+```
+
 ### Authentication
 Set the [sign-in settings](./managing-users.mdx#environment-variables) in `config`, and their secrets in the secret.
 Name your first admins in `config.QABOARD_ADMINS` ([user management](./managing-users.mdx)).

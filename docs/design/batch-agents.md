@@ -86,7 +86,8 @@ what batches need.
   Admin → Service accounts) with a token **restricted to the agent endpoints** (a new scope, `agent`, refused
   everywhere else like the tokens for images are in `actor.resolve_actor`) and to that prefix (tokens' project
   patterns: `tokens.matches_project`). Created by the prefix's owners (the owner role on the namespace or folder),
-  or admins. An organization of several namespaces, when QA-Board has them, is a longer list of prefixes.
+  or admins. Its account must be a developer where it runs batches (`agents.AGENT_PERMISSION`, `runs.ingest`): they
+  send results as the people who start them (migration 9d1e4c7a2b35 made the agents set up as viewers developers). An organization of several namespaces, when QA-Board has them, is a longer list of prefixes.
 - Anyone can create a project under a prefix they may write to: what protects the agent is its own lists of
   repositories and refs, not which projects exist.
 - `qa agent run`: asks `POST /api/v1/agents/requests` every few seconds (a short, indexed query: no long poll, the
@@ -130,6 +131,14 @@ had), plus a small table to claim them (`command_id`, project, status, agent, le
 - No agent seen recently: the form says so before submitting, with the command that starts one.
 - The form offers the commit's batches. Batches saved in QA-Board are shown as not available with agents, and why.
 - Refusals by the agent are shown as they are: "this commit isn't on main or release/*: the agent only runs those".
+
+### Exports (December 2026)
+`qa agent run --export-to NAME=FOLDER` also writes exports into folders of its machine
+(`docs/no-shared-storage-audit.md` §3): its claims say `export_roots` (and `batches: false` without `--repos`); the
+same `/api/v1/agents/claim` answers either a batch or `{kind: "export", token, root, folder}`. Exports never go to
+agents that don't advertise the folder asked for (older agents never get them). The export's token is of who asked,
+confined to that export's endpoints; the agent reports with its own token, like for batches. The agent decides where:
+the folder is always a new one inside FOLDER, whatever names the server sends.
 
 ### Listing the tests before running (the tuning form)
 The form lists the inputs a batch would run on. Without the project's code and its inputs on the server, only

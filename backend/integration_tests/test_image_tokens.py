@@ -68,6 +68,8 @@ def test_reads_its_images_from_the_image_server_and_nothing_else(logged_in, make
   ('GET', '/api/v1/user/tokens'),
   ('GET', '/api/v1/config'),
   ('GET', '/s/'),
+  # where users' files open, on their own host (QABOARD_FILES_URL): a link for whoever asks
+  ('GET', '/api/v1/files/open'),
   # the output of a batch an agent ran (api/agents.py)
   ('GET', '/api/v1/agents/requests/some-id/log.txt'),
   ('GET', '/api/v1/agents/dispatch'),
@@ -80,6 +82,9 @@ def test_reads_its_images_from_the_image_server_and_nothing_else(logged_in, make
   # exports: the server reads runs' files for whoever asks (api/export_files.py)
   ('POST', '/api/v1/exports'),
   ('POST', '/api/v1/exports/zip'),
+  ('POST', '/api/v1/exports/archive'),
+  ('POST', '/api/v1/exports/bucket'),
+  ('GET', '/api/v1/exports/1/download'),
   ('POST', '/api/v1/user/tokens'),
   ('POST', '/api/v1/output/image/access'),
   ('POST', '/api/v1/output/image/diff'),

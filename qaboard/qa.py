@@ -1143,6 +1143,18 @@ default_lsf_concurrency = lsf_config.get('concurrency', 0)
 dask_config = (config.get('runners') or {}).get('dask') or {}
 default_dask_concurrency = dask_config.get('concurrency')
 
+def shell_value(value) -> str:
+  """
+  A value in the runs' commands, that runners give to a POSIX shell (a site's runner may translate them, e.g. to
+  PowerShell). Labels, inputs and databases come from batch files, from the web app, or from the server when an agent
+  runs us: they stay values.
+  """
+  if not on_windows:
+    return quote(str(value))
+  from .compat import escaped_for_cli
+  return escaped_for_cli(str(value))
+
+
 def batch_json_output(command):
   """
   `qa batch --json` and `--list-batches`, around the command: it runs as usual with --save-runs, printing on stderr,
@@ -1319,7 +1331,7 @@ BATCH_HELP_SECTIONS = [
   ("Runs done before", ['action_on_existing', 'action_on_pending', 'prefix_outputs_path']),
   ("Listing instead of running", ['list_batches', 'list_contexts', 'list_output_dirs', 'list_inputs']),
   ("Output", ['as_json', 'save_runs', 'no_wait']),
-  ("Runner", ['runner'], "The celery, kubernetes and windows runners take their options from `runners:` in qaboard.yaml."),
+  ("Runner", ['runner'], "The celery and kubernetes runners take their options from `runners:` in qaboard.yaml."),
   ("Local runner (--runner local)", ['local_concurrency', 'local_timeout'], "Defaults: runners.local in qaboard.yaml."),
   ("LSF runner (--runner lsf)", ['lsf_queue', 'lsf_resources', 'lsf_max_threads', 'lsf_max_memory', 'lsf_priority', 'lsf_concurrency', 'lsf_options'], "Defaults: runners.lsf in qaboard.yaml."),
   ("Dask runner (--runner dask)", ['dask_concurrency'], "Defaults: runners.dask in qaboard.yaml."),
@@ -1340,7 +1352,7 @@ BATCH_HELP_SECTIONS = [
 @click.option('--list-output-dirs', is_flag=True, help="Only print where the results of each run are saved now (their latest attempt).")
 @click.option('--save-runs', type=PathType(), default=None, help="Once the runs are started (and done, without --no-wait), write to this JSON file the details of each, as --list prints them: where they were saved, and whether they were skipped. For scripts that read the results next.")
 @click.option('--list-inputs', is_flag=True, help="Print to stdout a JSON with a list of the inputs we would call qa run on.")
-@click.option('--runner', default=default_runner, shell_complete=complete_runners, help="Where runs run: local, lsf, celery, dask, kubernetes or windows. Default: runners.default in qaboard.yaml, else the first runner under runners:, else local.")
+@click.option('--runner', default=default_runner, shell_complete=complete_runners, help="Where runs run: local, lsf, celery, dask, kubernetes, or a runner of your site package. Default: runners.default in qaboard.yaml, else the first runner under runners:, else local.")
 @click.option('--local-concurrency', default=default_local_concurrency, type=int, help="How many runs run at the same time (joblib's n_jobs): 1=one at a time (if not set), 2=2 at a time, -1=one per CPU, -2=all CPUs but one")
 @click.option('--local-timeout', default=default_local_timeout, type=int, help="Stop local runs after this many seconds. 0=no timeout")
 @click.option('--lsf-max-threads', default=default_lsf_max_threads, type=int, help="How many threads each job may use. 0=no limit")
@@ -1423,7 +1435,7 @@ def batch(ctx, on_commit, batches, batches_files, runs_file, tuning_search_dict,
       where = " (runners.default in qaboard.yaml)"
     else:
       where = ""
-    raise click.UsageError(f"Unknown runner: {runner}{where}. The runners are {ui._quoted(runners)}.", ctx)
+    raise click.UsageError(f"Unknown runner: {runner}{where}. The runners are {ui._quoted(runners)}. Site packages can add runners.", ctx)
 
   analytics.note(runner=runner, n_batches=len(batches) if batches else None)
   print_url(ctx)
@@ -1778,22 +1790,22 @@ def batch(ctx, on_commit, batches, batches_files, runs_file, tuning_search_dict,
       if getattr(Runner, "platform", default_platform) != default_platform:
         run_context.platform = getattr(Runner, "platform")
       if run_context.platform != default_platform:
-        platform_cli = f'--platform "{run_context.platform}"'
+        platform_cli = f'--platform {shell_value(run_context.platform)}'
       # We could serialize properly the run_context/runner_options, and e.g. call "qa --pickled-cli" and use the CLI command below just for logs... 
       args = [
           f"qa",
           # runs share like their batch: those of a batch that can't share stay local too (config.default_share)
           '--offline' if ctx.obj['offline'] or not ctx.obj['share'] else None,
-          f'--label "{ctx.obj["raw_batch_label"]}"' if ctx.obj["raw_batch_label"] != default_batch_label else None,
+          f'--label {shell_value(ctx.obj["raw_batch_label"])}' if ctx.obj["raw_batch_label"] != default_batch_label else None,
           platform_cli,
-          f'--type "{run_context.type}"' if run_context.type != default_input_type else None,
-          f'--database "{run_context.database.as_posix()}"' if run_context.database != get_default_database(ctx.obj['inputs_settings']) else None,
+          f'--type {shell_value(run_context.type)}' if run_context.type != default_input_type else None,
+          f'--database {shell_value(run_context.database.as_posix())}' if run_context.database != get_default_database(ctx.obj['inputs_settings']) else None,
           configuration_cli,
           tuning_cli,
           # there is no `qa skip` or `qa assert-exists`: here those runs are pending (see --action-on-pending)
           'run' if should_run or action_on_existing in ('skip', 'assert-exists') else action_on_existing,
-          f'--input "{run_context.rel_input_path}"',
-          f'--output "{run_context.output_dir}"' if prefix_outputs_path else None,
+          f'--input {shell_value(run_context.rel_input_path)}',
+          f'--output {shell_value(run_context.output_dir)}' if prefix_outputs_path else None,
           # we can't use "--" here directly since we want to allow "qa batch mybatch --some-flag-for-qa-run-like --save-manifests-in-database"
           # we would need to be a little bit accurate in how we handle this...
           forwarded_args_cli if forwarded_args_cli else None,
@@ -1806,7 +1818,7 @@ def batch(ctx, on_commit, batches, batches_files, runs_file, tuning_search_dict,
         # we want to make sure we test the current code
         command = re.sub('^qa', 'python -m qaboard', command) 
       if str(subproject) != '.':
-        command = f"cd {subproject} && {command}"
+        command = f"cd {shell_value(subproject)} && {command}"
 
       run_context.command = command
       run_context.job_options['command_id'] = command_id
@@ -2186,7 +2198,7 @@ def init(ctx):
 
 
 @qa.command()
-@click.option('--runner', default=default_runner, show_default=True, shell_complete=complete_runners, help="The runner to check: local, lsf, celery, dask, windows... By default, the one `qa batch` uses.")
+@click.option('--runner', default=default_runner, show_default=True, shell_complete=complete_runners, help="The runner to check: local, lsf, celery, dask... By default, the one `qa batch` uses.")
 @click.option('--test-job', is_flag=True, help="Also start a small job with the runner, to check that it runs, where, as who, and what it can access. It can take a few minutes, e.g. waiting for a slot.")
 @click.option('--json', 'as_json', is_flag=True, help="Print the checks as JSON on stdout (ok, exit_code, errors, warnings, next_step, checks: section, name, status, message, fix); only the summary line goes to stderr.")
 @click.pass_context

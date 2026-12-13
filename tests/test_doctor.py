@@ -592,7 +592,11 @@ class TestRunnerChecks(TempDirTestCase):
     self.assertEqual(options['batch_dir'], str(self.tmp))
     self.assertEqual(runner_job_options('local', config, None, 'alice', self.tmp, self.tmp)['concurrency'], 2)
     self.assertEqual(runner_job_options('local', config, None, 'alice', self.tmp, self.tmp, environ={'QA_BATCH_CONCURRENCY': '3'})['concurrency'], '3')
-    self.assertEqual(runner_job_options('windows', config, None, 'alice', self.tmp, self.tmp)['build_url'], 'http://j/job/x')
+    # a runner whose settings are elsewhere, like a site's `windows` runner under runners.jenkins
+    class Windows:
+      settings_key = 'jenkins'
+    with mock.patch.dict('qaboard.runners.runners', {'windows': Windows}):
+      self.assertEqual(runner_job_options('windows', config, None, 'alice', self.tmp, self.tmp)['build_url'], 'http://j/job/x')
     self.assertEqual(runner_job_options('dask', config, Path('a/b'), 'alice', self.tmp, self.tmp)['lsf'], {'project': 'a/b', 'queue': 'q'})
     self.assertTrue(runner_job_options('local', {}, None, 'alice', self.tmp, self.tmp)['command_id'])
 
@@ -602,8 +606,12 @@ class TestRunnerChecks(TempDirTestCase):
     self.assertEqual(check.status, ERROR)
     self.assertIn('local, lsf', check.message)
     self.assertIn('default: local', check.fix)
-    [check] = check_runner('jenkins', {}, registry={'windows': None})
+    self.assertIn('Site packages can add runners', check.fix)
+    class Windows:
+      settings_key = 'jenkins'
+    [check] = check_runner('jenkins', {}, registry={'windows': Windows})
     self.assertIn('named `windows`', check.fix)
+    self.assertIn('under runners.jenkins', check.fix)
 
   def test_runner_exceptions(self):
     from qaboard.doctor import check_runner
@@ -624,7 +632,7 @@ class TestRunnerChecks(TempDirTestCase):
   def test_all_runners_have_checks(self):
     from qaboard.doctor import check_runner
     from qaboard.runners import runners
-    for name in ('local', 'lsf', 'celery', 'windows'):
+    for name in ('local', 'lsf', 'celery'):
       with self.subTest(name), mock.patch('requests.get', FakeGet({})), mock.patch('qaboard.runners.lsf.shutil.which', return_value=None):
         checks = list(check_runner(name, {'command_id': 'abcdefgh-1', 'cwd': str(self.tmp), 'batch_dir': str(self.tmp)}, registry=runners))
         self.assertTrue(checks)
@@ -685,6 +693,12 @@ class TestLocalRunner(TempDirTestCase):
 
 REAL_RUN = subprocess.run
 
+def heredoc_of(command):
+  """The script bsub gets as its here-document"""
+  import re
+  return re.search(r'<< "(QABOARD_EOF_[0-9a-f]+)"\n(.*)\n\1$', command, re.S).group(2)
+
+
 def fake_lsf(bqueues='QUEUE_NAME PRIO STATUS\nnormal 30 Open:Active\n', bqueues_code=0, run_jobs=True, stat='DONE', bwait=0):
   """
   Replaces subprocess.run for LSF commands: bsub runs its script with bash, here (unless not `run_jobs`).
@@ -695,7 +709,7 @@ def fake_lsf(bqueues='QUEUE_NAME PRIO STATUS\nnormal 30 Open:Active\n', bqueues_
     commands.append(command)
     if 'bsub' in command:
       if run_jobs:
-        script = command.split('<< "EOF"\n', 1)[1].rsplit('\nEOF', 1)[0]
+        script = heredoc_of(command)
         REAL_RUN(['bash', '-c', script], check=True)
       return subprocess.CompletedProcess(command, 0, stdout='Job <1> is submitted', stderr='')
     if 'bqueues' in command:
@@ -863,67 +877,6 @@ class TestCeleryRunner(unittest.TestCase):
     self.assertNotIn('secret', masked)
     self.assertIn('region=eu', masked)
     self.assertEqual(mask_url_password('https://alice:11a2b3@jenkins.example/job/x'), 'https://alice:****@jenkins.example/job/x')
-
-
-class TestJenkinsRunner(TempDirTestCase):
-  def doctor(self, get=None, env=None, **job_options):
-    from qaboard.runners.jenkins_windows import JenkinsWindowsRunner
-    with mock.patch.dict(os.environ, env or {}), mock.patch('requests.get', get or FakeGet({})):
-      for name in ('QA_RUNNERS_JENKINS_BUILD_URL', 'QA_RUNNERS_JENKINS_TOKEN'):
-        if name not in (env or {}):
-          os.environ.pop(name, None)
-      return list(JenkinsWindowsRunner.doctor({'cwd': '/home/alice/project', **job_options}))
-
-  def test_not_configured(self):
-    checks = self.doctor()
-    self.assertEqual(statuses(checks), [ERROR])
-    self.assertIn('build_url:', checks[0].fix)
-    self.assertIn('/docs/jenkins-integration', checks[0].fix)
-    checks = self.doctor(env={'QA_RUNNERS_JENKINS_TOKEN': '1234'}, build_url='http://j/job/x')
-    self.assertIn('ignores qaboard.yaml', checks[0].message)
-    self.assertEqual(statuses(self.doctor(build_url='jenkins/job/x')), [ERROR])
-
-  def test_configured(self):
-    url = 'https://jenkins.example/job/team/job/WindowsExecutor'
-    get = FakeGet({'/job/team/job/WindowsExecutor/api/json': response(403, {})})
-    checks = self.doctor(get, build_url=url, token='1234')
-    self.assertEqual([c.name for c in checks], ['Jenkins job', 'Jenkins', 'Windows paths'])
-    self.assertEqual(statuses(checks)[:2], [OK, OK])
-    self.assertNotIn('1234', ' '.join(f"{c.message} {c.fix}" for c in checks))
-    # no mapping for /home/alice/project
-    self.assertEqual(checks[2].status, WARNING)
-    self.assertIn('QABOARD_PATH_MAPPINGS', checks[2].fix)
-    checks = self.doctor(FakeGet({}), build_url=url)
-    self.assertEqual(statuses(checks)[:3], [OK, WARNING, ERROR])
-    self.assertIn('no such job', checks[2].message)
-    checks = self.doctor(FakeGet({'/job/team/job/WindowsExecutor/api/json': requests.ConnectionError()}), build_url=url, token='1')
-    self.assertEqual(checks[1].status, WARNING)
-
-  def test_credentials_in_url(self):
-    url = 'https://alice:jenkinsapitoken@jenkins.example/job/team/job/WindowsExecutor'
-    for get in (FakeGet({}), FakeGet({'/job/team/job/WindowsExecutor/api/json': requests.ConnectionError()}), FakeGet({'/job/team/job/WindowsExecutor/api/json': response(500, {})})):
-      checks = self.doctor(get, build_url=url, token='1')
-      self.assertNotIn('jenkinsapitoken', ' '.join(f"{c.message} {c.fix}" for c in checks))
-    checks = self.doctor(build_url='ftp://alice:jenkinsapitoken@x')
-    self.assertNotIn('jenkinsapitoken', checks[0].message)
-
-  def test_test_build_still_running(self):
-    from qaboard.runners.jenkins_windows import JenkinsWindowsRunner
-    options = {'command_id': 'abcdefgh-1', 'batch_dir': str(self.tmp / 'batch')}
-    with mock.patch('qaboard.runners.jenkins_windows.trigger_run', return_value={'web_url': 'https://j/job/x/12/'}), \
-         mock.patch('qaboard.runners.jenkins_windows._poll_jenkins_status', return_value='running'):
-      checks = list(JenkinsWindowsRunner.doctor_test_job(options))
-    self.assertEqual(checks[-1].status, WARNING)
-    self.assertIn('still running', checks[-1].message)
-    self.assertIn('https://j/job/x/12/', checks[-1].message)
-    # the build may still write there
-    self.assertTrue((self.tmp / 'batch' / 'doctor' / 'abcdefgh' / 'run.bat').exists())
-    self.assertIn('rm -r', checks[-1].fix)
-    with mock.patch('qaboard.runners.jenkins_windows.trigger_run', return_value={'web_url': 'https://j/job/x/12/'}), \
-         mock.patch('qaboard.runners.jenkins_windows._poll_jenkins_status', return_value='failure'):
-      checks = list(JenkinsWindowsRunner.doctor_test_job(options))
-    self.assertIn('ended as failure', checks[-1].message)
-    self.assertFalse((self.tmp / 'batch' / 'doctor' / 'abcdefgh').exists())
 
 
 class TestConfigLoading(unittest.TestCase):
@@ -1188,7 +1141,8 @@ class TestDocsLinks(unittest.TestCase):
       folder = path.parent.relative_to(docs_dir).as_posix()
       page_id = match.group(1) if match else path.stem
       ids.add(page_id if folder == '.' else f"{folder}/{page_id}")
-    sources = [root_repo / 'qaboard' / 'doctor.py', *[root_repo / 'qaboard' / 'runners' / f for f in ('local.py', 'lsf.py', 'celery.py', 'jenkins_windows.py')]]
+    sources = [root_repo / 'qaboard' / 'doctor.py', *[root_repo / 'qaboard' / 'runners' / f for f in ('local.py', 'lsf.py', 'celery.py')],
+               root_repo / 'deployments' / 'sirc' / 'cli' / 'qaboard_site_sirc' / 'jenkins_windows.py']
     linked = set()
     for source in sources:
       text = source.read_text()

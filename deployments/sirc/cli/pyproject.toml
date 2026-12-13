@@ -22,9 +22,17 @@ iqe = "qaboard_site_sirc.iqe"
 [project.entry-points."qaboard.thumbnails"]
 cde = "qaboard_site_sirc.thumbnails:thumbnail"
 
+# The windows runner: Jenkins builds on Windows hosts (qa batch --runner windows)
+[project.entry-points."qaboard.runners"]
+windows = "qaboard_site_sirc.jenkins_windows:JenkinsWindowsRunner"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.metadata]
 allow-direct-references = true
+
+# uv run --with pytest python -m pytest deployments/sirc/cli/tests, from the repository's root (tests/conftest.py)
+[tool.pytest.ini_options]
+pythonpath = ["."]

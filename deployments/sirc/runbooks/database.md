@@ -199,8 +199,8 @@ production deploys manual, and commit `QABOARD_DB_CONFIG=none` to `deployments/s
 connections from the backends, 196 during a deploy: don't deploy while rolled back, or raise it).
 
 ## Changing a setting
-1. Change `services/db/qaboard.conf` in a merge request, check the value is valid for PostgreSQL 12 **and** 18 (start
-   both `postgres:12-alpine` and `postgres:18-alpine` with it), and merge it. The deploy updates the checkout, but
+1. Change `services/db/qaboard.conf` in a merge request, check the value is valid for PostgreSQL 12 **and** 19 (start
+   both `postgres:12-alpine` and `postgres:19-alpine` with it), and merge it. The deploy updates the checkout, but
    does not restart the database: the db container mounts the `services/db` folder, its definition didn't change.
 2. After the deploy, copy the file and reload. Settings that don't need a restart (`work_mem`, `random_page_cost`,
    the `log_*`, timeouts...) apply at once:
@@ -272,6 +272,22 @@ Check it works:
 dc logs --since 48h cron-backup-db | grep -E "deleting|keeping|error"
 ls -lht /home/ispq/qaboard_data_prod/database_backups/ | head
 ```
+
+## Upgrading PostgreSQL
+Production and staging run PostgreSQL 12 (EOL), pinned by `QABOARD_POSTGRES_VERSION=12` in their env files while
+`docker-compose.yml` defaults to 19. The procedure is the generic one: dump with 12, new volume, restore with 19
+(website/docs/backend-admin/deployment.mdx, "Upgrading PostgreSQL"). At SIRC:
+1. **Staging first**, from a production dump: it checks the restore and measures how long production will be down.
+   On alginfra1, follow the doc (volume `qaboard_staging_db`) with `export QABOARD_POSTGRES_VERSION=19` from step 3
+   on (the shell wins over the env file), restoring the latest production backup (`restore-db latest`), then remove
+   the line from `deployments/sirc/staging.env` in a merge request, or the next deploy goes back to 12, which refuses
+   the new data. `seed-db` keeps working: the pg_dump of 19 reads production's 12.
+2. **Production** in a maintenance window: set `QABOARD_PROD_DEPLOY=manual` in GitLab, follow the doc the same way
+   (volume `qaboard_prod_db`, dump `before-pg-upgrade.dump`), merge the removal of the line from
+   `deployments/sirc/production.env`, and deploy. Check with the [post-checks](#5-post-checks); `CREATE EXTENSION` is already done by `init.sh`.
+3. **After**: remove the PostgreSQL 12 step of CI's docker job, the `-alpine` 12 mentions in `qaboard.conf` and this
+   runbook, and the 12-only workarounds (`backend/integration_tests/conftest.py`: `DROP DATABASE ... WITH (FORCE)`).
+   Slow queries: `total_exec_time`/`mean_exec_time` in `pg_stat_statements`. Keep `before-pg-upgrade.dump` a month.
 
 ## pgAdmin
 QA-Board's admins open pgAdmin at https://qa/pgadmin4/ (`/pgadmin` redirects there), without a pgAdmin password:
