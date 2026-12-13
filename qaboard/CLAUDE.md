@@ -39,6 +39,7 @@ are theirs), `local_changes.py`, `system_metrics.py` (+ `.series`). The web app 
 - `qa` always shares results (`config.default_share`: not with `--offline`, without a server, or without the storage
   here). `--share` is a hidden no-op.
 - Reference branch: `reference_branch()` in `config.py`, in sync with the backend and web app (root `CLAUDE.md`).
+- `qa agent run --export-to`: `export_agent.py` talks to the backend's `api/export_agents.py` (root `CLAUDE.md`).
 - **No shared storage needed**: without `storage` in qaboard.yaml (or `storage: upload`), `qa run` and `start_run()`
   save runs in the project's `output/` and send their files (`upload.py`) to the server's `QABOARD_UPLOAD_ROOT`.
 - When the project connected a bucket (`docs/design/bring-your-own-bucket.md`), the uploader asks the server where
@@ -71,7 +72,9 @@ it gets the tools without an app. Its viewers read whole files with `read_output
 `image_access` (a token for those images only, from the server), tools only the app sees (`output_content`,
 `image_access` in `evidence.py`); models get `look_at_output`. The token only goes to the server's origin.
 `qa mcp --http` (`mcp_http.py`) is the remote server, an OAuth protected resource: each call uses its caller's token,
-never the machine's, and keeps no cookies (threads answer every caller). Tests: `tests/test_mcp_server.py` against `tests/fake_qaboard.py` (answers like the real
+never the machine's, and keeps no cookies (threads answer every caller). The tokens apps get for it only call the
+endpoints in `MCP_TOKEN_ENDPOINTS` (`backend/backend/actor.py`): a tool's new API call is added there (the backend's
+`tests/test_oauth.py` fails until it is). Tests: `tests/test_mcp_server.py` against `tests/fake_qaboard.py` (answers like the real
 endpoints: change them together), `tests/test_mcp_http.py`; the app in a real host: `tests/mcp_app/README.md`.
 Design and what's left: `docs/rfcs/mcp-server.md`; user docs: `website/docs/mcp.mdx`.
 
@@ -92,6 +95,8 @@ fingerprint. `qa restore` (`restore.py`) gets the code back. Design: `docs/rfcs/
   `qa batch` (or `qa optimize`, its search sent to the server so any agent continues it) for them from its own clone, `--jobs` at a time, as who started them with `--run-as-command`; one working copy per commit, built once (`acquire_build`), with the commit's saved artifacts added around tracked files (`fetch_artifacts`); it redoes runs the server lists (`redo_runs`), and gives back what another agent may run (`Declined`). It trusts its checkout, not the server: the repositories (`--repos`) and
   branches (`--refs`) it runs are its own lists, the command is built as arguments, the batch's environment is
   chosen (never the agent's token). Server side: `backend/backend/agents.py`. Design: `docs/design/batch-agents.md`.
+  With `--export-to NAME=FOLDER` it also writes exports (`export_agent.py`) into new folders inside FOLDER, never
+  outside, with the token of who asked that the claim gives; server side `backend/backend/export_agents.py`.
 - An image per commit (`{commit}` in `runners.kubernetes.image`, with `workdir`) is looked up in its registry before
   pods start (`runners/registry.py`).
 - Without a shared storage, `qa save-artifacts` sends a commit's artifacts to the server and `qa fetch-artifacts`

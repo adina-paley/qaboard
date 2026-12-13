@@ -1,4 +1,4 @@
-"""IQE's annotations, for QA-Board's image viewer. Run with: uv run --with pytest --with requests pytest deployments/sirc/cli/tests"""
+"""IQE's annotations, for QA-Board's image viewer. Run with: uv run --with pytest python -m pytest deployments/sirc/cli/tests"""
 from qaboard_site_sirc import iqe
 
 

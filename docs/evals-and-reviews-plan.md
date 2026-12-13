@@ -3,7 +3,7 @@
 Status: working plan, November 2026. Nothing here is on the public roadmap (`website/docs/roadmap.mdx`) yet: move
 items there when they're ready to be announced. Neighbors: `docs/quality-ledger-plan.md` (noise, the gate, the
 decision record), `docs/rfcs/python-sdk-runs.md` (runs from code, steps), `docs/design/logged-media.md`,
-`docs/dag-pipelines-proposal.md`.
+`docs/rfcs/dag-pipelines.md`.
 
 Two needs met in the same discussion, and they share most of their parts:
 
@@ -84,7 +84,7 @@ configurations), a protocol, and reviewers.
 
 ### Re-scoring
 A scoring step over outputs that exist: new metrics for a batch without running it again, with the scorer's version
-recorded. It is the first concrete use of `docs/dag-pipelines-proposal.md` (`needs:`). Until then, projects re-score
+recorded. It is the first concrete use of `docs/rfcs/dag-pipelines.md` (`needs:`). Until then, projects re-score
 in a second batch that reads the first one's outputs.
 
 ## Roadmap

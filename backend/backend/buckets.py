@@ -14,13 +14,14 @@ Design, threat model and what's next (quotas): docs/design/bring-your-own-bucket
   no CORS to set up on the bucket.
 - **Who**: a project's owners connect a bucket for their project (and its sub-projects), admins for a group or for
   everyone ("*"). The most specific one takes a project's new runs; the others stay to read the runs already there.
-- **What for** (`purposes`): runs' files, commits' artifacts (`qa save-artifacts`, api/commit_artifacts.py), or both.
-  Rows from before purposes are for runs: a project's artifacts move to a bucket only when its owners say so.
+- **What for** (`purposes`): runs' files, commits' artifacts (`qa save-artifacts`, api/commit_artifacts.py), the
+  exports people ask for (export_destinations/bucket.py), or several. Rows from before purposes are for runs: a project's
+  artifacts move to a bucket only when its owners say so.
 - **Credentials**: an access key (encrypted, backend/encryption.py, never sent back), or an IAM role the server
   assumes with an external id it chose (AWS), or the server's own identity (admins only: owners could otherwise make
   the server read buckets they can't).
 - **Endpoints**: AWS's, and the ones admins list in $QABOARD_BUCKET_ENDPOINTS. Never one a user typed: the server and
-  its proxy send requests there.
+  its proxy send requests there. With `*` there, any public host, checked at each connection (`address_checks`).
 """
 import base64
 import datetime
@@ -89,8 +90,8 @@ MAX_PLANNED_FILES = 1000
 INDEX_FILES = frozenset({'log.txt', 'series.jsonl', 'media.jsonl', 'series.json', 'run.json', 'metrics.json',
                          'manifest.outputs.json', 'manifest.inputs.json'})
 PROVIDERS = ('aws', 'r2', 's3')
-# What a bucket takes: runs' files, commits' artifacts. One enabled bucket per scope and purpose
-PURPOSES = ('runs', 'artifacts')
+# What a bucket takes: runs' files, commits' artifacts, exports (export_destinations/bucket.py). One enabled bucket per scope and purpose
+PURPOSES = ('runs', 'artifacts', 'exports')
 CREDENTIALS = ('keys', 'role', 'server')
 BUCKET_NAME = re.compile(r'[a-z0-9][a-z0-9.\-_]{1,61}[a-z0-9]')
 REGION = re.compile(r'[a-z0-9][a-z0-9\-]{0,30}')
@@ -187,6 +188,123 @@ def check_endpoint(endpoint: str) -> str:
                     "QABOARD_BUCKET_ENDPOINTS; Amazon S3 needs no endpoint.", 'endpoint_not_allowed')
 
 
+ENDPOINT_ADVICE = "Its administrators can list the bucket's endpoint in QABOARD_BUCKET_ENDPOINTS."
+
+
+def address_checks(options: dict):
+  """
+  How the server checks where it connects for a bucket (an outbound.Policy), or None for the endpoints admins trust:
+  AWS's (from a region we validated), and those they listed in QABOARD_BUCKET_ENDPOINTS, wherever they are.
+  The others, allowed by `*`, were public when saved, but a host can resolve elsewhere later (DNS rebinding), and with
+  virtual addressing the bucket's name is in the host: they reach public addresses only, checked at each connection
+  (`client_for`, `http_session`), and nginx and the image server are given addresses checked here (`proxy_target`,
+  api/files.py `image_server_object`). Not actions.webhooks_private_networks: `*` was always public hosts only.
+  """
+  endpoint = options.get('endpoint')
+  if not endpoint:
+    return None
+  try:
+    if normalize_endpoint(endpoint) in allowed_endpoints():
+      return None
+  except BucketError:
+    pass
+  from . import outbound
+  return outbound.Policy(frozenset(outbound.environment_proxy_hosts()), private_networks=False, advice=ENDPOINT_ADVICE)
+
+
+def check_connections(s3, checks) -> None:
+  """
+  Makes a boto3 client check the addresses of the connections it opens (outbound.py), also through a proxy
+  (to the proxy, which resolves the host itself: the environment's proxies are trusted, as for webhooks). botocore
+  follows no redirect (urllib3's are off), and its region redirects stay on the client's endpoint. Its connection
+  pools are private attributes: tests/test_buckets.py fails if botocore changes them.
+  """
+  from botocore.awsrequest import AWSHTTPConnectionPool, AWSHTTPSConnectionPool
+  from . import outbound
+  pools = outbound.checked_pools(checks, AWSHTTPConnectionPool, AWSHTTPSConnectionPool)
+  http = s3._endpoint.http_session
+  http._pool_classes_by_scheme = pools  # for the proxies' managers, made at their first request
+  http._manager.pool_classes_by_scheme = pools
+
+
+_ca_bundles: Dict[tuple, str] = {}
+
+
+def ca_bundle(environ=os.environ) -> Optional[str]:
+  """
+  The CAs the server verifies buckets with, the proxy's too (services/nginx/bucket-cas.sh): the system's, and
+  $QABOARD_BUCKET_CA_FILE's (a PEM file, e.g. the private CA of a MinIO). The system's: $AWS_CA_BUNDLE, else
+  $REQUESTS_CA_BUNDLE, which the backend's image sets to them (boto3 would read certifi's), else certifi's. None: the
+  libraries' defaults. Both together are written once per process to a file: boto3 and requests take one path.
+  """
+  system = environ.get('AWS_CA_BUNDLE') or environ.get('REQUESTS_CA_BUNDLE') or environ.get('CURL_CA_BUNDLE') or None
+  extra = (environ.get('QABOARD_BUCKET_CA_FILE') or '').strip()
+  if not extra:
+    return system
+  if system is None:
+    import certifi
+    system = certifi.where()
+  with _clients_lock:
+    path = _ca_bundles.get((system, extra))
+  if path and os.path.exists(path):
+    return path
+  try:
+    with open(extra, 'rb') as f:
+      more = f.read()
+    with open(system, 'rb') as f:
+      base = f.read()
+  except OSError as e:
+    raise BucketError(f"The server can't read the CAs it verifies buckets with (QABOARD_BUCKET_CA_FILE): {e}", 'bucket_ca_unreadable', 500)
+  if b'-----BEGIN CERTIFICATE-----' not in more:
+    raise BucketError(f"QABOARD_BUCKET_CA_FILE ({extra}) isn't a PEM file of certificates.", 'bucket_ca_unreadable', 500)
+  import tempfile
+  fd, path = tempfile.mkstemp(prefix='qaboard-bucket-cas-', suffix='.pem')
+  with os.fdopen(fd, 'wb') as f:
+    f.write(base + b'\n' + more)
+  # exports' copies read it as the user (fs_utils.as_user): certificates, nothing secret
+  os.chmod(path, 0o644)
+  with _clients_lock:
+    _ca_bundles[(system, extra)] = path
+  return path
+
+
+def http_session(checks):
+  """
+  A requests.Session for URLs we signed, that checks the addresses it connects to with `checks` (address_checks).
+  Its requests pass verify=ca_bundle(): requests prefers $REQUESTS_CA_BUNDLE to a session's `verify`.
+  """
+  import requests
+  from . import outbound
+  return outbound.session(checks) if checks is not None else requests.Session()
+
+
+def proxy_target(bucket: 'Bucket', url: str) -> Tuple[str, str]:
+  """
+  What nginx proxies for a URL we signed (/__qaboard/object): (the URL it connects to, the Host it sends, the one
+  the URL was signed for). For endpoints whose addresses are checked (address_checks), the URL names the address
+  checked here and now: nginx would look the host up again itself, and get what the host answers then.
+  """
+  parts = urlsplit(url)
+  hostname = parts.hostname or ''
+  default_port = 443 if parts.scheme == 'https' else 80
+  port = f":{parts.port}" if parts.port and parts.port != default_port else ''
+  host = (f"[{hostname}]" if ':' in hostname else hostname) + port
+  checks = address_checks(bucket.options)
+  if checks is None:
+    return url, host
+  from . import outbound
+  try:
+    addresses = [info[4][0] for info in outbound.resolve(hostname, parts.port or default_port)]
+  except (OSError, UnicodeError) as e:
+    raise BucketError(f"The bucket's endpoint {hostname} doesn't resolve: {e}", 'bucket_refused', 502)
+  refusal = checks.refusal(hostname, addresses)
+  if refusal:
+    raise BucketError(refusal, 'endpoint_not_allowed', 502)
+  address = addresses[0]
+  netloc = (f"[{address}]" if ':' in address else address) + (f":{parts.port}" if parts.port else '')
+  return parts._replace(netloc=netloc).geturl(), host
+
+
 # ==========================================
 # Rows, as the rest of the server uses them
 @dataclass(frozen=True)
@@ -262,7 +380,8 @@ def clean_purposes(value, existing=None) -> List[str]:
   if isinstance(value, str):
     value = [value]
   if not isinstance(value, (list, tuple)) or not value or any(p not in PURPOSES for p in value):
-    raise BucketError("What is the bucket for? `purposes` is a list of \"runs\" (runs' files) and \"artifacts\" (commits' artifacts, `qa save-artifacts`).")
+    raise BucketError("What is the bucket for? `purposes` is a list of \"runs\" (runs' files), \"artifacts\" (commits' artifacts, `qa save-artifacts`) "
+                      "and \"exports\" (the exports people ask for).")
   return [p for p in PURPOSES if p in value]
 
 
@@ -292,8 +411,8 @@ def covers(scope: str, project_id: str) -> int:
 
 def for_project(project_id: str, purpose: str = 'runs') -> Optional[Bucket]:
   """
-  Where the big files of the project's new runs go (or with `purpose="artifacts"`, its commits' new artifacts): the
-  most specific enabled bucket for that purpose, None for the server's storage
+  Where the big files of the project's new runs go (or with `purpose="artifacts"`, its commits' new artifacts; with
+  "exports", the exports people ask for): the most specific enabled bucket for that purpose, None for the server's storage
   """
   if policy() == 'off' or not project_id:
     return None
@@ -363,7 +482,7 @@ def _session_credentials(options: dict, secret: Optional[str]) -> Tuple[dict, Op
     return {"aws_access_key_id": options.get('access_key_id'), "aws_secret_access_key": secret}, None
   if kind == 'role':
     import boto3
-    sts = boto3.client('sts', region_name=options.get('region') or 'us-east-1', config=_config({}))
+    sts = boto3.client('sts', region_name=options.get('region') or 'us-east-1', config=_config({}), verify=ca_bundle())
     try:
       assumed = sts.assume_role(RoleArn=options['role_arn'], ExternalId=options['external_id'], RoleSessionName='qaboard', DurationSeconds=3600)['Credentials']
     except Exception as e:
@@ -387,7 +506,10 @@ def client_for(options: dict, secret: Optional[str] = None, cache_key: Optional[
       return cached[0]
   credentials, expires = _session_credentials(options, secret)
   client = boto3.client('s3', region_name=options.get('region') or 'us-east-1', endpoint_url=options.get('endpoint') or None,
-                        config=_config(options), **credentials)
+                        config=_config(options), verify=ca_bundle(), **credentials)
+  checks = address_checks(options)
+  if checks is not None:
+    check_connections(client, checks)
   if cache_key is not None:
     with _clients_lock:
       for key in [k for k in _clients if k[0] == cache_key[0] and k != cache_key]:
@@ -406,7 +528,8 @@ def describe(error: Exception) -> str:
   if isinstance(response, dict) and response.get('Error'):
     code, message = response['Error'].get('Code'), response['Error'].get('Message')
     return f"{code}: {message}" if message else str(code)
-  return f"{type(error).__name__}: {error}"
+  from .outbound import refusal_of
+  return refusal_of(error) or f"{type(error).__name__}: {error}"
 
 
 def error_code(error: Exception) -> Optional[str]:
@@ -692,7 +815,6 @@ def check(options: dict, secret: Optional[str]) -> dict:
   URL like `qa` does, read part of it, list it, delete it. Returns {"ok", "at", "steps": [{"id", "label", "ok",
   "error", "hint"}]}: the first step that fails stops the test.
   """
-  import requests
   steps: List[dict] = []
   probe = Bucket(id=None, scope='', url=url_of(options), options=options, secret_encrypted=None)
   key = f"{probe.prefix}.qaboard-connection-test/{uuid.uuid4().hex}.txt"
@@ -722,14 +844,16 @@ def check(options: dict, secret: Optional[str]) -> dict:
       params["ChecksumSHA256"] = base64.b64encode(bytes.fromhex(sha256)).decode()
       headers["x-amz-checksum-sha256"] = params["ChecksumSHA256"]
     url = probe_client.generate_presigned_url('put_object', Params=params, ExpiresIn=300)
-    answer = requests.put(url, data=body, headers=headers, timeout=(5, 20), allow_redirects=False)
+    with http_session(address_checks(options)) as http:
+      answer = http.put(url, data=body, headers=headers, timeout=(5, 20), allow_redirects=False, verify=ca_bundle())
     if answer.status_code >= 300:
       raise BucketError(f"HTTP {answer.status_code}: {s3_error_text(answer.text)}")
     state['written'] = True
 
   def read():
     url = state['s3'].generate_presigned_url('get_object', Params={"Bucket": probe.name, "Key": key}, ExpiresIn=300)
-    answer = requests.get(url, headers={"Range": "bytes=0-7"}, timeout=(5, 20), allow_redirects=False)
+    with http_session(address_checks(options)) as http:
+      answer = http.get(url, headers={"Range": "bytes=0-7"}, timeout=(5, 20), allow_redirects=False, verify=ca_bundle())
     if answer.status_code != 206 or answer.content != body[:8]:
       raise BucketError(f"HTTP {answer.status_code} for a Range request" + (f": {s3_error_text(answer.text)}" if answer.status_code >= 300 else " (expected 206 with the first 8 bytes)"))
 
@@ -1013,6 +1137,12 @@ def commits_in(row) -> int:
   return CiCommit.query.filter(CiCommit.storage_url.startswith(row.url, autoescape=True)).count()
 
 
+def exports_in(row) -> int:
+  """How many exports people made to a bucket are still there (export_destinations/bucket.py)"""
+  from .models import Export
+  return Export.query.filter(Export.path.startswith(row.url, autoescape=True), Export.deleted_at.is_(None)).count()
+
+
 def _take_over(row, purposes, record: Callable) -> None:
   """
   One enabled bucket per scope and purpose: the scope's other enabled buckets stop taking what `row` now takes. They
@@ -1109,21 +1239,25 @@ def set_enabled(row, enabled: bool, record: Optional[Callable] = None) -> None:
 
 def remove(row, force: bool = False, record: Optional[Callable] = None) -> int:
   """
-  Forgets a bucket, not its files. Refused while runs or commits' artifacts are in it, unless `force`: the web app
-  couldn't show their files, and batches couldn't fetch the artifacts
+  Forgets a bucket, not its files. Refused while runs, commits' artifacts or exports are in it, unless `force`: the web
+  app couldn't show their files, batches couldn't fetch the artifacts, exports couldn't be deleted
   """
   from backend import db_session
   from .audit import audit
   runs = runs_in(row)
   commits = commits_in(row)
+  exports = exports_in(row)
   if runs and not force:
     raise BucketError(f"{runs} runs have files in {row.url}: QA-Board couldn't show them anymore. Stop sending new runs there instead, "
                       "or remove it anyway.", 'has_runs', 409)
   if commits and not force:
     raise BucketError(f"{commits} commits have their artifacts in {row.url}: QA-Board couldn't start batches from them anymore. Stop "
                       "sending new artifacts there instead, or remove it anyway.", 'has_runs', 409)
+  if exports and not force:
+    raise BucketError(f"{exports} {'export is' if exports == 1 else 'exports are'} in {row.url}: QA-Board couldn't show how to get them, nor delete them anymore. Stop sending "
+                      "new exports there instead, or remove it anyway.", 'has_runs', 409)
   (record or audit)('bucket.delete', target_type='bucket', target_id=row.id, target_label=row.url, project_id=_project(row.scope),
-                    meta={"scope": row.scope, "runs": runs, "commits": commits})
+                    meta={"scope": row.scope, "runs": runs, "commits": commits, "exports": exports})
   db_session.delete(row)
   invalidate()
   return runs
@@ -1142,7 +1276,7 @@ def _project(scope: str) -> Optional[str]:
   return None if scope == '*' or scope.endswith('/') else scope
 
 
-def serialize(row, runs: Optional[int] = None, commits: Optional[int] = None) -> dict:
+def serialize(row, runs: Optional[int] = None, commits: Optional[int] = None, exports: Optional[int] = None) -> dict:
   options = dict(row.options or {})
   return {
     "id": row.id, "public_id": row.public_id,
@@ -1164,6 +1298,7 @@ def serialize(row, runs: Optional[int] = None, commits: Optional[int] = None) ->
     "updated_at": row.updated_at.isoformat() + 'Z' if isinstance(row.updated_at, datetime.datetime) else None,
     **({"runs": runs} if runs is not None else {}),
     **({"commits": commits} if commits is not None else {}),
+    **({"exports": exports} if exports is not None else {}),
   }
 
 

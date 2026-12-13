@@ -3,7 +3,7 @@ Written when exported files of runs are saved as a collection. A new, empty tabl
 foreign keys' (brief).
 
 Revision ID: e7b3d9f1a5c2
-Revises: 204d9e088ffa
+Revises: 9d1e4c7a2b35
 Create Date: 2026-12-10 10:00:00.000000
 
 """
@@ -14,7 +14,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 # revision identifiers, used by Alembic.
 revision = 'e7b3d9f1a5c2'
-down_revision = '204d9e088ffa'
+down_revision = '9d1e4c7a2b35'
 branch_labels = None
 depends_on = None
 

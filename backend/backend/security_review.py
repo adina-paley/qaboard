@@ -13,6 +13,7 @@ Docs: website/docs/backend-admin/security.mdx. API: GET /api/v1/admin/security (
 import logging
 import os
 from typing import Any, Callable, NamedTuple, Optional
+from urllib.parse import urlsplit
 
 from . import settings
 
@@ -147,18 +148,31 @@ def _sandbox_html() -> dict:
 
 def _files_host() -> dict:
   """
-  Users' files (runs' outputs, reports, artifacts) are served from the web app's own host: an HTML page anyone uploads,
-  e.g. a fake sign-in page, has an address on it. A host of their own (docs/design/user-content-host.md) isn't
-  available yet: the check says so on servers where people you don't know upload files
+  Users' files (runs' outputs, reports, artifacts) are served from the web app's own host, unless QABOARD_FILES_URL
+  gives them hosts of their own, one per project under its domain (backend/files_host.py), on another domain: a
+  subdomain of the app's shares its reputation on blocklists and its cookies. Not needed where only people you let in
+  upload files
   """
+  from . import files_host
+  configured = os.environ.get('QABOARD_FILES_URL', '').strip()
+  url = files_host.files_url()
+  if configured and url is None:
+    return {"current": configured, "ok": False, "set": True, "note": "Not a URL: set it like https://files.example.net, with DNS and a certificate for *.files.example.net."}
+  if url is not None:
+    app_url = os.environ.get('QABOARD_URL', '').strip()
+    if app_url and files_host.same_site(url, app_url):
+      return {"current": url, "ok": False, "set": True,
+              "note": f"On the same domain as QA-Board ({files_host.registrable_domain(urlsplit(url).hostname)}): blocklists "
+                      "that flag a file there flag QA-Board too, and its pages can set cookies for QA-Board. Use another domain."}
+    return {"current": url, "ok": True, "set": True}
   current = "The web app's host"
   closed = _signups_closed()
   anonymous = settings.setting('ingest.auth') != 'token'
   if closed and not anonymous:
     return {"current": current, "ok": True, "set": False, "not_needed": f"{closed} Only people you let in upload files."}
   return {"current": current, "ok": False, "set": False,
-          "note": "Not available yet. Meanwhile, users' HTML, SVG and XML files are sandboxed, and opened in a tab they "
-                  "show in a frame that says who uploaded them (QABOARD_SANDBOX_HTML, QABOARD_FRAME_HTML)."}
+          "note": "Meanwhile, users' HTML, SVG and XML files are sandboxed, and opened in a tab they show in a frame that "
+                  "says who uploaded them (QABOARD_SANDBOX_HTML, QABOARD_FRAME_HTML)."}
 
 
 def _https() -> dict:
@@ -278,7 +292,7 @@ CHECKS = [
         docs="/docs/backend-admin/project-access#servers-shared-by-several-organizations"),
   Check('hide_integer_ids', 'low', setting='api.hide_integer_ids', recommended=True,
         why="Integer ids in answers and links tell how many runs, users and projects the server has, and how fast they "
-            "grow. Older qa are refused once it's on: upgrade them first.",
+            "grow. Older qa can't read the answers once it's on (1.2.0 and older fail): upgrade them first.",
         docs="/docs/backend-admin/project-access#servers-shared-by-several-organizations"),
   Check('inputs_shared_by', 'low', setting='inputs.shared_by', recommended='namespace',
         why="\"server\" shares an input's metadata and list of runs with every project that names the same path. Choose "
@@ -371,7 +385,7 @@ CHECKS = [
         why="Off, a run's HTML or SVG report runs its scripts as whoever opens it, admins included.",
         docs="/docs/viewers#html-reports"),
   Check('files_host', 'medium', env='QABOARD_FILES_URL', label="A host for users' files", probe=_files_host,
-        recommended_text="A host of its own, on another domain (not available yet)",
+        recommended_text="Hosts of their own, on another domain",
         why="Users' files are served from this server's address: whoever can send results uploads an HTML page, e.g. a "
             "fake sign-in form, and links to it with your domain. People trust it for the domain, and browsers' "
             "phishing lists can block the whole domain.",

@@ -69,7 +69,13 @@ services:
     - ${QABOARD_RABBITMQ_HOST_IP:-0.0.0.0}:${QABOARD_PORT_RABBITMQ:-5672}:5672
     - 127.0.0.1:${QABOARD_PORT_RABBITMQ_MNGT:-15672}:15672
 
+  # PostgreSQL 12 until DSK upgrades its database (website/docs/backend-admin/deployment.mdx#upgrading-postgresql):
+  # docker-compose.yml defaults to a newer version, which refuses to start on its data. To upgrade, set
+  # QABOARD_POSTGRES_VERSION in .env, or remove these two `image:` lines once the database is on the default.
+  db:
+    image: postgres:${QABOARD_POSTGRES_VERSION:-12}-alpine
   cron-backup-db:
+    image: postgres:${QABOARD_POSTGRES_VERSION:-12}-alpine
     environment:
       - AS_USER_NAME=qaboard
       - AS_USER_UID=1001

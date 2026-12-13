@@ -67,13 +67,20 @@ services:
   # https://hub.docker.com/_/postgres
   # https://stackoverflow.com/questions/30848670/how-to-customize-the-configuration-file-of-the-official-postgresql-docker-image
   db:
-    image: postgres:12-alpine
+    # PostgreSQL's major version. A database only starts with the version that created it: existing deployments pin
+    # theirs (e.g. QABOARD_POSTGRES_VERSION=12 in their env file) until they upgrade it with a dump and a restore,
+    # see "Upgrading PostgreSQL" in website/docs/backend-admin/deployment.mdx. cron-backup-db (production.yml) follows it.
+    image: postgres:${QABOARD_POSTGRES_VERSION:-19}-alpine
     expose:
     - "5432"
     volumes:
       - db:/var/lib/postgresql/data
       - ./services/db:/opt
     environment:
+      # The data's place for every version: images 18+ default to /var/lib/postgresql/<major>/docker. Same place, so a
+      # version that isn't the database's refuses to start ("database files are incompatible with server") instead of
+      # starting an empty database
+      - PGDATA=/var/lib/postgresql/data
       - POSTGRES_USER=qaboard
       # Set QABOARD_DB_PASSWORD in .env, where the backend reads it too. It's only used when the database is created:
       # to change the password of an existing database, also run ALTER USER (see website/docs/backend-admin/deployment.mdx)
@@ -130,6 +137,8 @@ services:
     - QABOARD_JENKINS_ANONYMOUS_JOBS=${QABOARD_JENKINS_ANONYMOUS_JOBS:-}
     # Set it for the proxy too: the runs' HTML files can't act as whoever opens them (website/docs/viewers.mdx)
     - QABOARD_SANDBOX_HTML=${QABOARD_SANDBOX_HTML:-}
+    # Set it for the proxy too: users' files on hosts of their own (website/docs/backend-admin/deployment.mdx#files-host)
+    - QABOARD_FILES_URL=${QABOARD_FILES_URL:-}
     # The proxy's limits per client on files, off unless set: the backend only shows them (Admin → Security). See the proxy
     - QABOARD_FILES_REQUESTS_PER_SECOND=${QABOARD_FILES_REQUESTS_PER_SECOND:-}
     - QABOARD_FILES_REQUESTS_BURST=${QABOARD_FILES_REQUESTS_BURST:-}
@@ -286,6 +295,11 @@ services:
     - QABOARD_SANDBOX_HTML=${QABOARD_SANDBOX_HTML:-}
     # Users' HTML files opened in a tab show in QA-Board's file page, framed (website/docs/backend-admin/security.mdx)
     - QABOARD_FRAME_HTML=${QABOARD_FRAME_HTML:-}
+    # Users' files on hosts of their own, <label>.<its host> for each project, on another domain
+    # (website/docs/backend-admin/deployment.mdx#files-host): this server answers them too, with a wildcard TLS
+    # certificate. Files that need signing in go to QABOARD_URL
+    - QABOARD_FILES_URL=${QABOARD_FILES_URL:-}
+    - QABOARD_URL=${QABOARD_URL:-}
     # Behind a load balancer, an ingress or a CDN that adds X-Forwarded-For: how many. The limits per client count the
     # address they saw, like the backend's audit log and sign-up limits. deploy.py passes it from .env
     - QABOARD_TRUSTED_PROXY_HOPS=${QABOARD_TRUSTED_PROXY_HOPS:-}
@@ -298,6 +312,9 @@ services:
     - QABOARD_FILES_CONNECTIONS=${QABOARD_FILES_CONNECTIONS:-}
     - QABOARD_FILES_BYTES_PER_SECOND=${QABOARD_FILES_BYTES_PER_SECOND:-}
     - QABOARD_FILES_THROTTLE_AFTER=${QABOARD_FILES_THROTTLE_AFTER:-}
+    # A PEM file of CAs to trust for projects' buckets besides the system's, e.g. a MinIO's private CA: mount it in the
+    # proxy and the backend at that path, the backend reads it from .env (website/docs/backend-admin/uploads.mdx#buckets-tls)
+    - QABOARD_BUCKET_CA_FILE=${QABOARD_BUCKET_CA_FILE:-}
     ports:
     - ${QABOARD_PORT_HTTP:-5151}:80
     volumes:

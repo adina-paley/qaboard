@@ -56,7 +56,7 @@ records where they are and where they came from.
 
 ## Data model
 ```
-input_edges                      migration e7b3d9f1a5c2 (on 204d9e088ffa)
+input_edges                      migration e7b3d9f1a5c2 (on 9d1e4c7a2b35)
   id               serial
   child_input_id   int  FK test_inputs  ON DELETE CASCADE   index
   parent_input_id  int  FK test_inputs  ON DELETE SET NULL  index, null: made from no input (a run's own output)

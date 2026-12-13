@@ -79,6 +79,29 @@ class TestNginxSnippets(unittest.TestCase):
     regex = regex.replace("(?<", "(?P<")
     self.assertEqual(re.match(regex, "/iiif/2/mnt%2Fa%2Fb.png/full/max/0/default.jpg").group("identifier"), "mnt%2Fa%2Fb.png")
     self.assertEqual(re.match(regex, "/iiif/3/mnt%2Fb.png?x=1").group("identifier"), "mnt%2Fb.png")
+    self.assertEqual(re.match(regex, "/iiif/2/mnt%2Fb.png/info.json").group("identifier"), "mnt%2Fb.png")
+    # the image server resolves these: the URL may read another image than its first part's, it is checked alone
+    for url in ("/iiif/2/mnt%2Fpublic.png/../mnt%2Fprivate.png/info.json", "/iiif/2/x/%2e%2E/mnt%2Fprivate.png/info.json",
+                "/iiif/2/mnt%2Fpublic.png;/../mnt%2Fprivate.png/info.json", "/iiif/2/x/..;/mnt%2Fprivate.png/info.json",
+                "/iiif/2//mnt%2Fprivate.png/info.json", "/iiif/../iiif/2/mnt%2Fprivate.png/info.json", "/iiif/2/./mnt%2Fx.png/info.json"):
+      self.assertIsNone(re.match(regex, url), url)
+    self.assertIn("default $request_uri;", files[files.index("$qaboard_iiif_identifier {"):])
+
+  def test_the_files_check_is_asked_about_the_file_nginx_serves(self):
+    """$uri, not the raw $request_uri, that the backend would read another way (tests/test_nginx_files.py runs nginx)"""
+    auth = (SNIPPETS / "qaboard-files-auth.conf").read_text()
+    self.assertLess(auth.index("set $qaboard_files_uri $uri;"), auth.index("auth_request /__qaboard/files-auth;"))
+    server = (SNIPPETS / "qaboard-files-server.conf").read_text()
+    check = server[server.index("location = /__qaboard/files-auth {"):]
+    check = check[:check.index("\n}")]
+    self.assertIn("uwsgi_param QABOARD_ORIGINAL_PATH $qaboard_files_uri;", check)
+    self.assertNotIn("$request_uri", check)
+    api = (SNIPPETS.parent.parent.parent / "backend" / "backend" / "api" / "files.py").read_text()
+    self.assertIn("request.environ.get('QABOARD_ORIGINAL_PATH')", api)
+    # projects.hide_from_outsiders: the backend's header says to answer like for a file that doesn't exist
+    self.assertIn("auth_request_set $qaboard_files_hidden $upstream_http_x_qaboard_hidden;", auth)
+    self.assertIn("HIDDEN_HEADER = 'X-QABoard-Hidden'", api)
+    self.assertIn("error_page 403 = @qaboard_files_refused;", (SNIPPETS / "qaboard-files.conf").read_text())
 
   def test_the_backend_knows_nginx_checked_the_token(self):
     """The backend's yes reaches the endpoints that receive files (uploads.unchecked_by_proxy)"""
@@ -181,7 +204,8 @@ class TestNginxSnippets(unittest.TestCase):
     configure = (nginx / "configure.sh").read_text()
     self.assertIn('"${QABOARD_FRAME_HTML:-true}"', configure)
     self.assertIn("*) frame_html=$sandbox_html ;;", configure)
-    self.assertIn("map \\$host \\$qaboard_frame_html { default $frame_html; }", configure)
+    # never on the host of users' files (QABOARD_FILES_URL): served as they are there
+    self.assertIn("map \\$qaboard_on_files_host \\$qaboard_frame_html { default $frame_html; 1 off; }", configure)
 
   def test_servers_that_serve_files_include_the_server_snippet(self):
     """snippets/qaboard-files.conf sends the storage's 404 to @qaboard_object, a location of the server snippet. nginx
@@ -205,6 +229,8 @@ class TestNginxSnippets(unittest.TestCase):
     self.assertIn("recursive_error_pages on;", files)
     ask = server[server.index("location @qaboard_object {"):server.index("location = /__qaboard/object {")]
     self.assertIn("uwsgi_param PATH_INFO /api/v1/files/object;", ask)
+    # the file nginx looked for, and the URL for its query
+    self.assertIn("uwsgi_param QABOARD_ORIGINAL_PATH $uri;", ask)
     self.assertIn("uwsgi_param QABOARD_ORIGINAL_URI $request_uri;", ask)
     self.assertIn("uwsgi_param QABOARD_ORIGINAL_METHOD $request_method;", ask)
     # large downloads: the backend's 302 to the bucket reaches the browser (bucket_files.browser_redirect), and the
@@ -217,6 +243,11 @@ class TestNginxSnippets(unittest.TestCase):
     self.assertIn("internal;", proxy)
     self.assertIn("set $qaboard_object_url $upstream_http_x_qaboard_object_url;", proxy)
     self.assertIn("proxy_pass $qaboard_object_url;", proxy)
+    # the URL may name an address the backend checked (endpoints `*` allows: backend/buckets.py proxy_target): the
+    # host it was signed for goes in Host and SNI (nginx 1.24 tried: SNI without the port, Host as given)
+    self.assertIn("set $qaboard_object_host $upstream_http_x_qaboard_object_host;", proxy)
+    self.assertIn("proxy_set_header Host $qaboard_object_host;", proxy)
+    self.assertIn("proxy_ssl_name $qaboard_object_host;", proxy)
     # no cookie, no token to the bucket; its errors (bucket names, keys) and headers don't come back
     self.assertIn("proxy_pass_request_headers off;", proxy)
     self.assertIn("proxy_intercept_errors on;", proxy)
@@ -237,7 +268,7 @@ class TestNginxSnippets(unittest.TestCase):
     # the same header and endpoint as the backend's
     api = (SNIPPETS.parent.parent.parent / "backend" / "backend" / "api" / "files.py").read_text()
     self.assertIn("OBJECT_REDIRECT = '/__qaboard/object'", api)
-    self.assertIn("'X-QABoard-Object-URL': url", api)
+    self.assertIn("'X-QABoard-Object-URL': target, 'X-QABoard-Object-Host': host", api)
     self.assertIn("resolver $resolvers", (SNIPPETS.parent / "configure.sh").read_text())
 
 
@@ -343,6 +374,69 @@ class TestNginxErrors(unittest.TestCase):
 def directives(text: str) -> list:
   """An nginx file's directives, without comments and blank lines"""
   return [line.strip() for line in re.sub(r'#[^\n]*', '', text).splitlines() if line.strip()]
+
+
+class TestFilesHostScript(unittest.TestCase):
+  """QABOARD_FILES_URL (services/nginx/files-host.sh, run by configure.sh): users' files on hosts of their own, a base"""
+  root = SNIPPETS.parent.parent.parent
+
+  def render(self, **env):
+    """What files-host.sh writes with these variables, or the CompletedProcess when it fails"""
+    with tempfile.TemporaryDirectory() as folder:
+      os.makedirs(os.path.join(folder, "conf.d"))
+      result = subprocess.run(["sh", str(SNIPPETS.parent / "files-host.sh"), folder], capture_output=True, text=True,
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **env})
+      if result.returncode != 0:
+        return result
+      return (Path(folder) / "conf.d" / "qaboard-files-host-names.conf").read_text()
+
+  @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+  def test_unset_nothing_changes(self):
+    """Unset: no host is the files host, and the repository's file says the same"""
+    rendered = self.render(QABOARD_URL="https://qaboard.example.com")
+    self.assertEqual(directives(rendered), directives((SNIPPETS.parent / "conf.d" / "qaboard-files-host-names.conf").read_text()))
+    self.assertIn('map $host $qaboard_files_url { default ""; }', rendered)
+
+  @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+  def test_the_host_and_the_apps_url(self):
+    rendered = self.render(QABOARD_FILES_URL="https://Files.Example.NET/", QABOARD_URL="https://qaboard.example.com/")
+    self.assertIn("files.example.net 1;", directives(rendered))
+    # every name under the base is a files host; projects' are a label (backend/files_host.py label_of)
+    self.assertIn('"~\\.files\\.example\\.net$" 1;', rendered)
+    self.assertIn('"~^(?<qaboard_files_host_label>[a-z2-7]{16})\\.files\\.example\\.net$" $qaboard_files_host_label;', rendered)
+    self.assertIn('map $host $qaboard_files_url { default "https://Files.Example.NET"; }', rendered)
+    self.assertIn('map $host $qaboard_app_url { default "https://qaboard.example.com"; }', rendered)
+    # an apex domain as the base
+    apex = self.render(QABOARD_FILES_URL="https://qaboard-files.example", QABOARD_URL="https://qaboard.example.com")
+    self.assertIn('"~^(?<qaboard_files_host_label>[a-z2-7]{16})\\.qaboard-files\\.example$" $qaboard_files_host_label;', apex)
+    # what would make nginx serve another host, or redirect nowhere: the proxy doesn't start
+    for env in ({"QABOARD_FILES_URL": "https://files.example.net/files", "QABOARD_URL": "https://qaboard.example.com"},
+                {"QABOARD_FILES_URL": "files.example.net", "QABOARD_URL": "https://qaboard.example.com"},
+                {"QABOARD_FILES_URL": "https://files.example.net"},
+                {"QABOARD_FILES_URL": "https://files.example.net", "QABOARD_URL": 'https://qaboard.example.com/"; }'},
+                {"QABOARD_FILES_URL": "https://qaboard.example.com", "QABOARD_URL": "https://qaboard.example.com"},
+                {"QABOARD_FILES_URL": "https://example.com", "QABOARD_URL": "https://qaboard.example.com"}):
+      result = self.render(**env)
+      self.assertIsInstance(result, subprocess.CompletedProcess, env)
+      self.assertIn("ERROR", result.stderr, env)
+
+  def test_the_proxy_and_the_backend_get_the_variables(self):
+    """Compose and the chart give the proxy and the backend the files host (the backend makes its links)"""
+    configure = (SNIPPETS.parent / "configure.sh").read_text()
+    self.assertIn("sh /etc/nginx.new/files-host.sh /etc/nginx.new", configure)
+    compose = (self.root / "docker-compose.yml").read_text()
+    proxy = compose[compose.index("\n  proxy:\n"):compose.index("\n  cantaloupe:\n")]
+    for name in ("QABOARD_FILES_URL", "QABOARD_URL"):
+      self.assertIn(f"- {name}=${{{name}:-}}", proxy, name)
+    chart = (self.root / "charts" / "qaboard" / "templates" / "proxy.yaml").read_text()
+    self.assertIn("name: QABOARD_FILES_URL", chart)
+    self.assertIn("name: QABOARD_URL", chart)
+    # the server snippet brings the files hosts' locations, and its checks say which host asks
+    server = (SNIPPETS / "qaboard-files-server.conf").read_text()
+    self.assertIn("include snippets/qaboard-files-host.conf;", server)
+    for location in ("location = /__qaboard/files-auth {", "location @qaboard_object {"):
+      block = server[server.index(location):]
+      self.assertIn("include snippets/qaboard-files-host-params.conf;", block[:block.index("\n}")], location)
 
 
 class TestNginxLimits(unittest.TestCase):
@@ -502,6 +596,100 @@ class TestNginxLimits(unittest.TestCase):
     self.assertIn("error_page 429 /__qaboard/errors/rate-limited.$qaboard_error_type;", errors)
     self.assertIn("add_header Retry-After $qaboard_error_retry_after always;", errors)
     self.assertTrue((SNIPPETS.parent / "errors" / "rate-limited.html").is_file())
+
+
+class TestNginxBucketsTLS(unittest.TestCase):
+  """nginx verifies projects' buckets (services/nginx/bucket-cas.sh, run by configure.sh); with nginx: test_nginx_bucket_tls.py"""
+  root = SNIPPETS.parent.parent.parent
+  CERT = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+
+  def render(self, system: str = None, extra: str = None):
+    """(exit code, stderr, the snippet's directives, the bundle) of bucket-cas.sh with this system bundle and QABOARD_BUCKET_CA_FILE"""
+    with tempfile.TemporaryDirectory() as folder:
+      os.makedirs(os.path.join(folder, "snippets"))
+      env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+      if extra is not None:
+        env["QABOARD_BUCKET_CA_FILE"] = os.path.join(folder, "extra.pem")
+        Path(env["QABOARD_BUCKET_CA_FILE"]).write_text(extra)
+      Path(folder, "system.pem").write_text(system or "")
+      result = subprocess.run(["sh", str(SNIPPETS.parent / "bucket-cas.sh"), folder, os.path.join(folder, "system.pem")],
+                              capture_output=True, text=True, env=env)
+      snippet, bundle = Path(folder, "snippets", "qaboard-bucket-tls.conf"), Path(folder, "qaboard-bucket-cas.pem")
+      return (result.returncode, result.stderr, directives(snippet.read_text()) if snippet.exists() else None,
+              bundle.read_text() if bundle.exists() else None)
+
+  def test_the_bucket_location_verifies_its_certificate(self):
+    server = (SNIPPETS / "qaboard-files-server.conf").read_text()
+    proxy = server[server.index("location = /__qaboard/object {"):server.index("location @qaboard_object_missing {")]
+    # for the host the URL was signed for (an address the backend checked can be in the URL)
+    self.assertIn("proxy_ssl_server_name on;", proxy)
+    self.assertIn("proxy_ssl_name $qaboard_object_host;", proxy)
+    self.assertIn("include snippets/qaboard-bucket-tls.conf;", proxy)
+    # its failures are our 502 (@qaboard_object_unavailable), as when the snippet refuses
+    self.assertRegex(proxy, r'error_page 500 501 502 503 504 = @qaboard_object_unavailable;')
+    # the repository's snippet, for servers that don't run configure.sh: no bucket is read rather than read unverified
+    self.assertEqual(directives((SNIPPETS / "qaboard-bucket-tls.conf").read_text()), ["return 502;"])
+
+  @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+  def test_the_system_cas_and_qaboard_bucket_ca_file(self):
+    verify = ["proxy_ssl_verify on;", "proxy_ssl_verify_depth 4;", "proxy_ssl_trusted_certificate qaboard-bucket-cas.pem;"]
+    code, _, snippet, bundle = self.render(system=self.CERT + "\n")
+    self.assertEqual((code, snippet, bundle), (0, verify, self.CERT + "\n"))
+    # more CAs, after the system's: on their own line, even after a bundle without a final newline
+    private = self.CERT.replace("MIIB", "PRIV")
+    code, _, snippet, bundle = self.render(system=self.CERT, extra=private + "\n")
+    self.assertEqual((code, snippet), (0, verify))
+    self.assertEqual(bundle, f"{self.CERT}\n{private}\n")
+    # the private CA alone, without the system's
+    self.assertEqual(self.render(extra=private)[:3:2], (0, verify))
+    # no CA at all: no bucket is read, with a warning
+    code, stderr, snippet, _ = self.render()
+    self.assertEqual((code, snippet), (0, ["return 502;"]))
+    self.assertIn("WARNING", stderr)
+
+  @unittest.skipUnless(shutil.which("sh"), "needs a POSIX shell")
+  def test_a_qaboard_bucket_ca_file_that_isnt_one_stops_the_proxy(self):
+    for extra in ("", "not a certificate"):
+      code, stderr, _, _ = self.render(system=self.CERT, extra=extra)
+      self.assertEqual(code, 1, extra)
+      self.assertIn("QABOARD_BUCKET_CA_FILE", stderr)
+    with tempfile.TemporaryDirectory() as folder:
+      os.makedirs(os.path.join(folder, "snippets"))
+      result = subprocess.run(["sh", str(SNIPPETS.parent / "bucket-cas.sh"), folder], capture_output=True, text=True,
+                              env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "QABOARD_BUCKET_CA_FILE": "/nonexistent/ca.pem"})
+      self.assertEqual(result.returncode, 1)
+
+  def test_the_proxy_and_the_backend_trust_the_same_cas(self):
+    """configure.sh runs it; the image has the system's CAs (and CA_CERT_URL's, like the backend's); compose and the
+    chart pass QABOARD_BUCKET_CA_FILE to the proxy, the backend reads it too (backend/buckets.py ca_bundle)"""
+    configure = (SNIPPETS.parent / "configure.sh").read_text()
+    self.assertLess(configure.index("/tmp/deployment/nginx/conf.d/"), configure.index("sh /etc/nginx.new/bucket-cas.sh /etc/nginx.new"))
+    dockerfile = (SNIPPETS.parent / "Dockerfile").read_text()
+    self.assertIn("ca-certificates", dockerfile)
+    self.assertIn('ARG CA_CERT_URL=""', dockerfile)
+    self.assertIn("update-ca-certificates", dockerfile)
+    # the backend's image verifies with the same system bundle
+    system = re.search(r'system="\$\{2:-([^}]+)\}"', (SNIPPETS.parent / "bucket-cas.sh").read_text()).group(1)
+    self.assertIn(f"REQUESTS_CA_BUNDLE={system}", (self.root / "backend" / "Dockerfile").read_text())
+    compose = (self.root / "docker-compose.yml").read_text()
+    proxy = compose[compose.index("\n  proxy:\n"):compose.index("\n  cantaloupe:\n")]
+    self.assertIn("- QABOARD_BUCKET_CA_FILE=${QABOARD_BUCKET_CA_FILE:-}", proxy)
+    self.assertIn('"QABOARD_BUCKET_CA_FILE"', (self.root / "charts" / "qaboard" / "templates" / "proxy.yaml").read_text())
+    self.assertIn("environ.get('QABOARD_BUCKET_CA_FILE')", (self.root / "backend" / "backend" / "buckets.py").read_text())
+
+  def test_no_https_upstream_goes_unverified(self):
+    """Every proxy_pass of the repository's configurations, the chart's and the sites': plain HTTP to services next to
+    nginx, or the buckets' location, which verifies them"""
+    confs = [*(SNIPPETS.parent).rglob("*.conf"), *(self.root / "charts" / "qaboard" / "files").glob("*.conf"),
+             *(self.root / "deployments").rglob("*.conf")]
+    for conf in confs:
+      text = re.sub(r'#[^\n]*', '', conf.read_text())
+      self.assertNotRegex(text, r'proxy_ssl_verify\s+off', conf)
+      for upstream in re.findall(r'proxy_pass\s+([^;\s]+);', text):
+        if upstream == "$qaboard_object_url":
+          self.assertEqual(conf, SNIPPETS / "qaboard-files-server.conf")
+          continue
+        self.assertTrue(upstream.startswith("http://"), f"{conf}: proxy_pass {upstream}: verify its certificate")
 
 if __name__ == '__main__':
   unittest.main()

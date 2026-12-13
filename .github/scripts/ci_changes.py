@@ -45,7 +45,8 @@ DEMO_DATA = [
 
 JOBS: Dict[str, List[str]] = {
   # The tests read the whole repository (the docs pages qa links to, the nginx config, the chart's values, the
-  # examples' qaboard.yaml...): anything but what other jobs or workflows own
+  # examples' qaboard.yaml...): anything but what other jobs or workflows own. Also SIRC's site package's tests
+  # (deployments/sirc/cli/tests: its windows runner)
   "python": [
     "**",
     "!webapp/**",

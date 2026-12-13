@@ -138,23 +138,30 @@ const Intro = ({ maintainers }) => {
 
 
 // Users' files are served from this server's address (backend/security_review.py `files_host`): what QA-Board does
-// meanwhile, and what admins can do. Only where it's to review: servers where people you don't know upload files
+// meanwhile, and what admins can do. Only where it's to review: servers where people you don't know upload files, or
+// whose host for users' files (QABOARD_FILES_URL) shares QA-Board's domain
 const UsersFiles = ({ check }) => {
   const { docs_root = '/', report_url } = useSiteConfig();
   if (check?.ok !== false) return null;
+  if (check.set) return <Callout intent={Intent.WARNING} icon="globe-network" style={{ maxWidth: 900, marginBottom: 20 }} title="People's files need hosts on another domain">
+    <p>{check.note}</p>
+    <p style={{ margin: 0 }}>
+      <a href={docsUrl(docs_root, check.docs)} target="_blank" rel="noopener noreferrer">How to set it up</a>
+    </p>
+  </Callout>;
   return <Callout intent={Intent.WARNING} icon="globe-network" style={{ maxWidth: 900, marginBottom: 20 }} title="People's files are served from this server's address">
     <p>
       Whoever can send results can upload an HTML page, e.g. a fake sign-in form, and share a link to it with your
       domain. QA-Board sandboxes its scripts and, opened in a tab, shows it in a frame that says who uploaded it
-      {report_url ? ', with a link to report it' : ''}. A host of its own for users' files, on another domain, isn't
-      available yet.
+      {report_url ? ', with a link to report it' : ''}. Better: give them hosts of their own, on another domain
+      (QABOARD_FILES_URL).
     </p>
     {!report_url && <p>
       Set the <Link to={settingsUrl({ setting: 'web.support_url' })}>Support link</Link> to a page or an email of your
       admins: people then report such files from their frame.
     </p>}
     <p style={{ margin: 0 }}>
-      <a href={docsUrl(docs_root, check.docs)} target="_blank" rel="noopener noreferrer">What to do meanwhile</a>
+      <a href={docsUrl(docs_root, check.docs)} target="_blank" rel="noopener noreferrer">How to set it up</a>
     </p>
   </Callout>;
 };

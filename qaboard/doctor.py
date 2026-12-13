@@ -874,9 +874,12 @@ def check_database(database: Path, input_type: str = 'default', configured: bool
 # Runners
 ###############################################################################
 
-def runner_settings_key(runner: str) -> str:
-  """The runner `windows` has its settings under runners.jenkins."""
-  return 'jenkins' if runner == 'windows' else runner
+def runner_settings_key(runner: str, registry: dict[str, Any] | None = None) -> str:
+  """Where a runner's settings are under `runners:` in qaboard.yaml: its name, unless the runner says (settings_key)"""
+  if registry is None:
+    from .runners import runners as registry
+  assert registry is not None
+  return getattr(registry.get(runner), 'settings_key', None) or runner
 
 
 def runner_job_options(runner: str, config: dict[str, Any], project: Path | None, user: str, batch_dir: Path, cwd: Path,
@@ -919,12 +922,14 @@ def runner_job_options(runner: str, config: dict[str, Any], project: Path | None
   return options
 
 
-def unknown_runner_fix(runner: str, known: Iterable[str]) -> str:
-  if runner == 'jenkins':
-    return ("The Jenkins runner is named `windows`, while its settings are under runners.jenkins. In qaboard.yaml:\n"
-            f"runners:\n  default: local   # or windows\n  jenkins:\n    build_url: ...\nDocs: {docs('jenkins-integration')}")
+def unknown_runner_fix(runner: str, known: dict[str, Any]) -> str:
+  # e.g. a runner named `windows` with its settings under runners.jenkins
+  named = next((name for name, Runner in known.items() if getattr(Runner, 'settings_key', None) == runner), None)
+  if named:
+    return (f"The runner is named `{named}`, while its settings are under runners.{runner}. In qaboard.yaml:\n"
+            f"runners:\n  default: local   # or {named}\n  {runner}:\n    ...")
   return (f"Use one of them, e.g. qa doctor --runner local, or in qaboard.yaml:\nrunners:\n  default: local\n"
-          f"Docs: {docs('using-the-qa-cli#batch-runners')}")
+          f"Site packages can add runners. Docs: {docs('using-the-qa-cli#batch-runners')}")
 
 
 def check_runner(runner: str, job_options: dict[str, Any], test_job: bool = False, registry: dict[str, Any] | None = None) -> Iterator[Check]:

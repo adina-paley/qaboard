@@ -139,7 +139,7 @@ forking a training tracker doesn't.
 - Confident and concrete, with no hype words.
 - Every claim can be seen in a screenshot or verified in the code. Roadmap items live on the vision page, labeled.
 - No internal hostnames, colleague names or ticket ids.
-- Rules live in `website/STYLE.md`, including the terminology from `SIDEBAR.md`.
+- Rules live in `website/STYLE.md`, including the UI terminology.
 
 ---
 

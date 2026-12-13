@@ -88,7 +88,7 @@ def _runner_names() -> list[str]:
     from .runners import runners
     return list(runners)
   except ImportError: # e.g. on the server, without a runner's dependencies
-    return ['local', 'lsf', 'celery', 'dask', 'windows', 'kubernetes']
+    return ['local', 'lsf', 'celery', 'dask', 'kubernetes']
 
 
 def parse_collections(batch: str | None, value) -> list[tuple['CollectionEntry', dict | None]]:

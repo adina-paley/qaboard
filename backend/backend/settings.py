@@ -342,6 +342,12 @@ def _check_read_only_message(value):
 PROJECT_ID = re.compile(r'[^\s/][^\s]*')
 
 
+def _check_export_destinations(values):
+  from .export_destinations import CHOICES
+  if unknown := [v for v in values if v not in CHOICES]:
+    raise ValueError(f"lists destinations among {', '.join(CHOICES)}, not {', '.join(unknown)}")
+
+
 def _check_project_ids(values):
   if len(values) > 24:
     raise ValueError("must list at most 24 projects")
@@ -437,12 +443,12 @@ DEFINITIONS = {
     label="Captcha secret key", group='sign_in',
   ),
   'auth.signups_per_day': Definition(
-    "The most new accounts per day (UTC) that get in without an admin, from local sign-up and first sign-ins with any sign-in method. Beyond, new accounts wait for an admin's approval, as with auth.access_policy \"approval\". Accounts admins create aren't counted. 0: no limit.",
+    "The most new accounts per day (UTC) that get in without an admin, from local sign-up and first sign-ins with any sign-in method. Beyond, new accounts wait for an admin's approval, as with auth.access_policy \"approval\", and the admins get one notification a day about them. Past twice this many new accounts, local sign-up and public sign-in methods (GitHub, Google...) create none until the next day. Accounts admins create aren't counted. 0: no limit.",
     0, int, env='QABOARD_SIGNUPS_PER_DAY', minimum=0, label="New accounts per day", group='sign_in', unit='accounts',
     docs="/docs/backend-admin/sign-in#limit-sign-ups",
   ),
   'auth.signups_per_address_per_day': Definition(
-    "The most local sign-ups per client address and day (UTC). More are refused until the next day. Behind a proxy that adds X-Forwarded-For, set QABOARD_TRUSTED_PROXY_HOPS, or every sign-up shares the proxy's address. 0: no limit.",
+    "The most local sign-ups, and first sign-ins with public sign-in methods (GitHub, Google...), per client address and day (UTC). More are refused until the next day. Behind a proxy that adds X-Forwarded-For, set QABOARD_TRUSTED_PROXY_HOPS, or every sign-up shares the proxy's address. 0: no limit.",
     0, int, env='QABOARD_SIGNUPS_PER_ADDRESS_PER_DAY', minimum=0, label="Sign-ups per address and day", group='sign_in', unit='accounts',
     docs="/docs/backend-admin/sign-in#limit-sign-ups",
   ),
@@ -498,18 +504,25 @@ DEFINITIONS = {
     'anyone', str, env='QABOARD_NAMESPACES_CREATE', choices=('anyone', 'admins'),
     label="Who claims new namespaces", group='access', docs="/docs/backend-admin/project-access#who-creates-projects",
   ),
+  'namespaces.reserved': Definition(
+    "Names only admins give to namespaces, and nobody gets as a user name by signing up or with a public sign-in method (GitHub, Google...), any case: e.g. your organizations' names, before you open sign-in. Names like admin, root, support or security are always reserved. Existing namespaces and accounts aren't affected.",
+    [], list, env='QABOARD_RESERVED_NAMES', parse_env=env_list,
+    label="Reserved names", group='access', placeholder="acme", docs="/docs/backend-admin/project-access#reserved-names",
+  ),
   'projects.hide_from_outsiders': Definition(
     "People who can't see a project don't learn whether it exists, nor who owns it: refusals are the same for projects that exist and those that don't, and don't name their owners (access requests still reach them); creating a project in a namespace one isn't a member of doesn't say whether it exists. Turn it on when users from different organizations share the server. Off: refusals name the owners to ask.",
     False, bool, env='QABOARD_HIDE_FROM_OUTSIDERS', parse_env=env_flag,
     label="Hide projects from outsiders", group='access', docs="/docs/backend-admin/project-access#servers-shared-by-several-organizations",
+    default_text="Off, but the setup of new servers turns it on",
   ),
   'users.directory': Definition(
     "Whom signed-in users find in the member pickers (users and groups): \"everyone\", or \"shared\": the people and groups who share a project, namespace or group with them, and anyone else only by their exact user name, email or group name. Admins find everyone.",
     'everyone', str, env='QABOARD_USERS_DIRECTORY', choices=('everyone', 'shared'),
     label="Who users find in the directory", group='access', docs="/docs/backend-admin/project-access#servers-shared-by-several-organizations",
+    default_text="\"everyone\", but the setup of new servers chooses \"shared\"",
   ),
   'api.hide_integer_ids': Definition(
-    "Answers, links, emails and exports name runs, batches, users, milestones... by their public id only, never by the integer id that tells how many the server has and how fast they grow. Requests still take both. Older qa can't read such answers: they're refused and told to upgrade. Rows from before public ids need the public_ids job first (Admin → Jobs). Turn it on when users from different organizations share the server.",
+    "Answers, links, emails and exports name runs, batches, users, milestones... by their public id only, never by the integer id that tells how many the server has and how fast they grow. Requests still take both. Older qa can't read such answers: qa 1.2.0 and older fail on them: upgrade it everywhere first. Rows from before public ids need the public_ids job first (Admin → Jobs). Turn it on when users from different organizations share the server.",
     False, bool, env='QABOARD_HIDE_INTEGER_IDS', parse_env=env_flag,
     label="Hide integer ids", group='access', docs="/docs/backend-admin/project-access#servers-shared-by-several-organizations",
     check=lambda value: _check_integer_ids(value),
@@ -882,6 +895,22 @@ DEFINITIONS = {
     None, str, env='QABOARD_EXPORTS_ROOT', nullable=True,
     label="Exports folder", group='storage', placeholder="/algo/qaboard/exports", check=_check_exports_root,
     default_text="A share/ folder next to each commit's runs.",
+  ),
+  'storage.export_destinations': Definition(
+    "Where people can export runs' files from the commit page. Empty: what suits the server, automatically. Where people open the server's storage from their computers (Runs save files in a storage shared with the server): folders on it, \"A new folder\" or \"A folder I choose\", Windows paths included. Elsewhere: zips, downloaded at once or prepared and sent as a link (Prepare zips bigger than). Or list them: folder, zip, bucket (the project's bucket for exports, Admin → Storage) and agent (team machines, `qa agent run --export-to`). Folders are only offered where people open the server's storage.",
+    [], list, env='QABOARD_EXPORT_DESTINATIONS', parse_env=env_list, check=_check_export_destinations,
+    label="Export destinations", group='storage', placeholder="zip", docs="/docs/backend-admin/storage#export-destinations",
+    default_text="Folders where people open the server's storage, else zips.",
+  ),
+  'storage.export_link_from_mb': Definition(
+    "Zips bigger than this aren't downloaded at once: QA-Board prepares the zip in the background, emails a download link to who asked (when emails are set up), and lists it in Storage usage → Exports. A download at once must end within the request's few minutes: keep it to what an ordinary connection downloads in 3 minutes. 0: always prepared. Prepared zips are kept in the exports folder (else the uploads' folder), in .archives/: without either, every zip is downloaded at once and this does nothing.",
+    200, int, env='QABOARD_EXPORT_LINK_FROM_MB', minimum=0,
+    label="Prepare zips bigger than", group='storage', unit='MB', docs="/docs/backend-admin/storage#export-links",
+  ),
+  'storage.export_link_days': Definition(
+    "How long the zips QA-Board prepares are kept once ready, and failed exports listed: then they're deleted, as if their owners deleted them in Storage usage → Exports.",
+    7, int, env='QABOARD_EXPORT_LINK_DAYS', minimum=1,
+    label="Keep prepared zips", group='storage', unit='days', docs="/docs/backend-admin/storage#export-links",
   ),
   'storage.quota_mode': Definition(
     "What happens when a run's files would go over a storage quota: \"report\" only shows who is over, to try limits before they bite; \"enforce\" refuses the files (the run continues, without them). Quotas are set in Admin → Storage and in projects' Admin → Storage.",

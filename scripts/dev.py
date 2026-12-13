@@ -55,7 +55,7 @@ FILESERVER = REPO / 'docs-media' / 'demo' / 'local-stack' / 'fileserver.py'
 
 DB_USER, DB_PASSWORD, DB_NAME = 'qaboard', 'password', 'qaboard'
 ADMIN_USER, ADMIN_PASSWORD = 'admin', 'qaboard-dev'
-DOCKER_IMAGE = 'postgres:12-alpine'   # like docker-compose.yml
+DOCKER_IMAGE = 'postgres:19-alpine'   # docker-compose.yml's default
 MARKER_PREFIX = 'qaboard-dev '
 SERVICES = ('redis', 'backend', 'proxy', 'jobs-worker', 'webapp', 'mcp')
 # Variables that point `qa` or the backend somewhere else, or say they run in a CI: never inherited
@@ -441,6 +441,8 @@ def docker_postgres_up(state: dict):
   if inspect.returncode != 0:
     result = subprocess.run(['docker', 'run', '-d', '--name', name, '-e', f'POSTGRES_USER={DB_USER}',
                              '-e', f'POSTGRES_PASSWORD={DB_PASSWORD}', '-e', 'POSTGRES_DB=postgres',
+                             # where the volume is: images 18+ keep their data elsewhere by default
+                             '-e', 'PGDATA=/var/lib/postgresql/data',
                              '-p', f"127.0.0.1:{pg['port']}:5432", '-v', f'{name}:/var/lib/postgresql/data', DOCKER_IMAGE],
                             capture_output=True, text=True)
     if result.returncode != 0:

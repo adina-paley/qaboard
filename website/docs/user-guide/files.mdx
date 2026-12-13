@@ -39,6 +39,11 @@ file a run uploaded, to which project, and who sent it, with links to the run's 
 sandboxed: they can't act as you in QA-Board. The link in your browser's address bar stays the file's, to share as
 before. Scripts and `qa` still get the file itself; add `?download` to a link to save the file instead.
 
+Some servers serve runs' files from hosts of their own, one per project on another domain (your admins set it up):
+files you open in a tab, HTML reports included, open there as they are, without QA-Board's header. The first time you
+open a private file of a project there, your browser goes through QA-Board to check who you are, then comes back. The
+links in your address bar, on QA-Board's address or on the files host, work for anyone who can read the file.
+
 ## Redo or delete a run from its folder {/* #runs */}
 In a run's output folder, or in a folder inside it, a bar shows the run: its status, the input it ran on, its batch and who started it. From there you can:
 - open its **Results** (metrics, logs...) in QA-Board,
@@ -81,7 +86,7 @@ Press <kbd>?</kbd> to see them all.
 />
 
 ## Restricted folders {/* #restricted-folders */}
-Your admins can restrict who can see the files of some projects or folders. If you see **Sign in to see these files**, sign in with its **Sign in** button. If you see **You don't have access**, ask them for access.
+Your admins can restrict who can see the files of some projects or folders. If you see **Sign in to see these files**, sign in with its **Sign in** button. If you see **You don't have access**, ask them for access. On servers shared by several organizations, the files of private projects you can't see show as **Not found**: if you aren't signed in, sign in first.
 
 ## The plain index {/* #the-plain-index */}
 Scripts and tools like `curl` and `wget` still get the plain index of the folders. To see it in your browser, click **Plain index** at the bottom of the page, or add `?view=nginx` to the link.

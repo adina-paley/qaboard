@@ -29,7 +29,7 @@ from .auth import is_authorized_user, get_current_user, forbidden_project
 from ..mine import identity_of, identity_named, commit_is_mine, batch_is_mine, batch_is_not_mine, batch_origin_in, parse_origins, SCOPES, BATCH_SCOPES
 from ..notifications.mail import email_enabled
 from ..settings import app_name, setting, sandbox_html, source as settings_source
-from .. import uploads, server_actions, server_runner, maintenance, storage
+from .. import uploads, server_actions, server_runner, maintenance, storage, export_destinations
 from ..maintenance import UNAVAILABLE_RETRY_AFTER
 from ..config import upload_max_file_size
 from ..annotations import describe_sources
@@ -47,7 +47,8 @@ def _parse_json_env(key, default):
     except (json.JSONDecodeError, ValueError):
         return json.loads(default)
 
-_image_servers = _parse_json_env('QABOARD_IMAGE_SERVERS', '{"default": "/iiif/2/"}')
+DEFAULT_IMAGE_SERVERS = '{"default": "/iiif/2/"}'
+_image_servers = _parse_json_env('QABOARD_IMAGE_SERVERS', DEFAULT_IMAGE_SERVERS)
 
 
 def cli_requirements() -> list:
@@ -82,6 +83,14 @@ SIGNED_IN_ONLY = {
   "cli_requirements": ['qaboard'],
   "avatar_url_template": None,
   "webcde_installer": None,
+  # what the server does for projects (server_actions.py): only signed-in users can ask for it. Unknown: the web app
+  # offers it, and the server refuses what's off
+  "server_actions": {},
+}
+
+# What they don't get either where sign-in is required: they read no project, hence no image
+SIGNED_IN_ONLY_WHEN_REQUIRED = {
+  "image_servers": json.loads(DEFAULT_IMAGE_SERVERS),
 }
 
 
@@ -95,10 +104,14 @@ def get_site_config():
     """
     Return runtime site configuration for the frontend, and `qa` (doctor, uploads). Open without sign-in (actor.py
     PUBLIC_ENDPOINTS): callers who aren't signed in get it without SIGNED_IN_ONLY. It depends on who asks: not cached.
+    What they get is what the sign-in page, public projects and `qa doctor` without a token need (ingest_auth, uploads,
+    local_changes...). The Sentry DSN and PostHog's key are meant for browsers: the web app reports from the sign-in page.
     """
     config = _site_config()
     if not _signed_in():
         config.update(SIGNED_IN_ONLY)
+        if config['require_sign_in']:
+            config.update(SIGNED_IN_ONLY_WHEN_REQUIRED)
     response = jsonify(config)
     response.headers['Cache-Control'] = 'private, no-cache'
     response.vary.update(('Cookie', 'Authorization'))
@@ -144,6 +157,9 @@ def _site_config() -> dict:
         # storage the server reads (else they send their files); `shared_paths`, people open the server's folders from
         # their machines (else the web app offers no paths to copy and no exports to a folder)
         "storage": {"shared_folders": storage.shared_folders(), "shared_paths": storage.shared_paths()},
+        # where people can export runs' files (backend/export_destinations): ["folder"] where they open the server's storage,
+        # else ["zip"], or what admins chose (storage.export_destinations) among folder, zip, bucket, agent
+        "exports": {"destinations": export_destinations.offered()},
         # The docs served by this server at /docs/ match its version. Can be e.g. https://samsung.github.io/qaboard/
         "docs_root": setting('web.docs_root') or '/',
         # What scripts install to use qa and the SDK here: pip requirements, e.g. a site package next to qaboard

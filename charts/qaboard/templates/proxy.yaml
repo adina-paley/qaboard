@@ -78,9 +78,17 @@ spec:
             - {name: QABOARD_SANDBOX_HTML, value: {{ .Values.config.QABOARD_SANDBOX_HTML | default "" | quote }}}
             # users' HTML opened in a tab shows framed in QA-Board's file page (website/docs/backend-admin/security.mdx)
             - {name: QABOARD_FRAME_HTML, value: {{ .Values.config.QABOARD_FRAME_HTML | default "" | quote }}}
+            {{- with include "qaboard.filesUrl" . }}
+            # users' files on hosts of their own (ingress.filesHost, services/nginx/files-host.sh): files that need
+            # signing in go to QA-Board's URL
+            - {name: QABOARD_FILES_URL, value: {{ . | quote }}}
+            - {name: QABOARD_URL, value: {{ include "qaboard.publicUrl" $ | quote }}}
+            {{- end }}
             # like the backend (Admin → Security reads them), from config: the limits per client on files, off unless
             # set, and who the client is behind the ingress (services/nginx/limits.sh)
-            {{- range $name := list "QABOARD_TRUSTED_PROXY_HOPS" "QABOARD_FILES_REQUESTS_PER_SECOND" "QABOARD_FILES_REQUESTS_BURST" "QABOARD_FILES_CONNECTIONS" "QABOARD_FILES_BYTES_PER_SECOND" "QABOARD_FILES_THROTTLE_AFTER" }}
+            # and the CAs to trust for projects' buckets besides the system's (QABOARD_BUCKET_CA_FILE: mount the file in
+            # both with backend/proxy.extraVolumes, services/nginx/bucket-cas.sh)
+            {{- range $name := list "QABOARD_TRUSTED_PROXY_HOPS" "QABOARD_FILES_REQUESTS_PER_SECOND" "QABOARD_FILES_REQUESTS_BURST" "QABOARD_FILES_CONNECTIONS" "QABOARD_FILES_BYTES_PER_SECOND" "QABOARD_FILES_THROTTLE_AFTER" "QABOARD_BUCKET_CA_FILE" }}
             - {name: {{ $name }}, value: {{ get $.Values.config $name | default "" | toString | quote }}}
             {{- end }}
           ports:
@@ -190,21 +198,31 @@ spec:
   {{- with .Values.ingress.className }}
   ingressClassName: {{ . }}
   {{- end }}
-  {{- with .Values.ingress.tls }}
+  {{- if or .Values.ingress.tls (and .Values.ingress.filesHost .Values.ingress.filesTls) }}
   tls:
-    {{- range . }}
+    {{- range .Values.ingress.tls }}
     - hosts: [{{ $.Values.ingress.host | quote }}]
       secretName: {{ .secretName }}
     {{- end }}
+    {{- if .Values.ingress.filesHost }}
+    {{- range .Values.ingress.filesTls }}
+    # a wildcard certificate: each project's files are at <label>.<filesHost>
+    - hosts: [{{ printf "*.%s" $.Values.ingress.filesHost | quote }}]
+      secretName: {{ .secretName }}
+    {{- end }}
+    {{- end }}
   {{- end }}
   rules:
-    - host: {{ .Values.ingress.host | quote }}
+    {{- range $host := compact (list .Values.ingress.host (ternary (printf "*.%s" .Values.ingress.filesHost) "" (not (empty .Values.ingress.filesHost)))) }}
+    # the proxy tells them apart: users' files on their projects' hosts (services/nginx/snippets/qaboard-files-host.conf)
+    - host: {{ $host | quote }}
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ include "qaboard.fullname" . }}-proxy
+                name: {{ include "qaboard.fullname" $ }}-proxy
                 port: {name: http}
+    {{- end }}
 {{- end }}

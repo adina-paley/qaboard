@@ -116,7 +116,7 @@ The quickstarts start QA-Board with the demo projects: Docker Compose
 uv run docs-media/snapshot.py image --tag ghcr.io/samsung/qaboard:demo-data   # this checkout's snapshot; --key, --latest, --file
 ```
 
-- The image is `postgres:16-alpine` (the quickstarts' database, so its layers are already there) with the snapshot's
+- The image is `postgres:16-alpine` (the demo stack's, which dumps `db.sql`: the oldest database it's restored into, the Helm chart's) with the snapshot's
   `db.sql`, its results as `results.tar`, and [`demo-data/restore.sh`](demo-data/restore.sh) as entrypoint.
 - `results.tar` stores files with the same content and mode once: the others are hard links, and stay hard links
   when restored. Most outputs don't change from one commit to the next: the 2.2 GB of results of the image-quality

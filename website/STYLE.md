@@ -109,7 +109,7 @@ Name things the way the web app does, and the same way every time.
 | self-hosted | on-prem | |
 
 **UI labels** are written exactly as the app shows them, in bold. The source of truth is the code
-(`webapp/src/AppSider.jsx` for the sidebar); `SIDEBAR.md` documents how the sidebar is organized.
+(`webapp/src/AppSider.jsx` for the sidebar).
 
 - Commit page sections and views: **Metrics** (**Summary**, **Metrics table**, **Metrics diff**), **Outputs**
   (**Visualizations**, **Output Files**, **Logs**), **Source** (**Artifacts & Configs**, **Code**), **Tuning**
@@ -117,7 +117,6 @@ Name things the way the web app does, and the same way every time.
 - Elsewhere: **Trends** (formerly "History"), **Milestones**, **Integrations** (formerly "Actions & Links"), the
   **View options** panel (formerly "Controls") with **Compare images** (formerly "Image Diff") and **Files to show**
   (formerly "Dynamic Options"), **What's new**, the file browser.
-- `SIDEBAR.md` writes "Run Tests/Tuning"; the app writes **Run Tests / Tuning**: follow the app.
 
 ## Claims
 **Every claim about the product can be seen in a screenshot or verified in the code on `master`.**

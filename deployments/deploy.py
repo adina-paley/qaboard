@@ -70,9 +70,11 @@ MAINTENANCE_DIR = "/etc/qaboard/maintenance"
 # given --env-file: we pass them on, unless the shell or ENV_FILE sets them.
 DOTENV_SECRETS = ["QABOARD_DB_PASSWORD", "QABOARD_RABBITMQ_USER", "QABOARD_RABBITMQ_PASSWORD", "FLOWER_BASIC_AUTH",
                   "PGADMIN_DEFAULT_EMAIL", "PGADMIN_DEFAULT_PASSWORD", "QABOARD_IMAGE_SERVER_SECRET"]
-# Not secrets, but often in .env with the backend's other settings: the proxy reads them too (services/nginx/limits.sh)
+# Not secrets, but often in .env with the backend's other settings: the proxy reads them too (services/nginx/limits.sh,
+# files-host.sh)
 DOTENV_PROXY = ["QABOARD_TRUSTED_PROXY_HOPS", "QABOARD_FILES_REQUESTS_PER_SECOND", "QABOARD_FILES_REQUESTS_BURST",
-                "QABOARD_FILES_CONNECTIONS", "QABOARD_FILES_BYTES_PER_SECOND", "QABOARD_FILES_THROTTLE_AFTER"]
+                "QABOARD_FILES_CONNECTIONS", "QABOARD_FILES_BYTES_PER_SECOND", "QABOARD_FILES_THROTTLE_AFTER",
+                "QABOARD_FILES_URL", "QABOARD_URL"]
 
 
 def log(msg: str) -> None:

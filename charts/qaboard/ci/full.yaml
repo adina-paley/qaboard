@@ -24,6 +24,8 @@ proxy:
 ingress:
   className: nginx
   tls: [{secretName: qaboard-tls}]
+  filesHost: files.example.net
+  filesTls: [{secretName: qaboard-files-tls}]
 cantaloupe:
   enabled: true
 celery:

@@ -109,7 +109,8 @@ demoData:
 # QABOARD_DB_PASSWORD (unless database.cnpg.enabled), GITLAB_ACCESS_TOKEN, GITHUB_ACCESS_TOKEN, QABOARD_LDAP_PASSWORD,
 # QABOARD_OIDC_CLIENT_SECRET, QABOARD_ENCRYPTION_KEY (encrypts the secrets saved in Admin → Settings and Sign-in),
 # QABOARD_ADMIN_PASSWORD (the local admin "admin", created when the server starts without admins; else the web app
-# asks for the setup token the backend logs)...
+# asks for the setup token the backend logs)... Who uses a new server (QABOARD_SETUP_PROFILE: one-organization or
+# several-organizations, not a secret) goes in backend.env.
 secret:
   # Recommended: create the secret yourself (e.g. with sealed-secrets/external-secrets) and reference it
   existingSecret: ""
@@ -253,6 +254,14 @@ ingress:
     nginx.ingress.kubernetes.io/proxy-send-timeout: "300"
   # - secretName: qaboard-tls
   tls: []
+  # Users' files on hosts of their own, one per project, under a domain other than host's, e.g. files.example.net: each
+  # project's files are at <label>.files.example.net, served by the same proxy (config.QABOARD_FILES_URL defaults to
+  # https://files.example.net). Needs a wildcard DNS record and a wildcard certificate for *.files.example.net (e.g.
+  # Let's Encrypt with a DNS-01 challenge). An apex domain of its own works too (qaboard-files.example: with Cloudflare,
+  # its free certificate covers the projects' hosts). See https://samsung.github.io/qaboard/docs/backend-admin/deployment#files-host
+  filesHost: ""
+  # - secretName: qaboard-files-tls  # for *.<filesHost>
+  filesTls: []
 
 # Cache only, no persistence needed
 redis:
