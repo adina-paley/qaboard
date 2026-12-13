@@ -3248,7 +3248,8 @@ components:
         collection:
           type: object
           description: >-
-            Folders only: save the exported files as a collection of the project. Each file becomes an input (its
+            Folders only (`POST /exports`; zips, buckets and team machines refuse it: `400`, `collection_needs_folder`):
+            save the exported files as a collection of the project. Each file becomes an input (its
             database is the export's folder) with a lineage edge to the run it comes from and the run's input
             (`made_from` in `GET /inputs/{input_id}`). Copies only, into files that aren't in the folder yet, and
             `collections.write` on the project. The registration runs after the files are written: when it fails, the

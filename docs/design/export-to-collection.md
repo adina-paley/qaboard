@@ -29,6 +29,10 @@ records where they are and where they came from.
   (`collection_check`), so the dialog says "name taken" or "too many files" before anything is written. The
   dialog's preview sends `collection: {}`, without the name, description or notes, so that typing them doesn't plan
   the export again: the name is checked apart (`GET /collections/name-check`, a single query).
+- **Folders of the server only.** Zips, the project's bucket and team machines (`export_destinations`) write files
+  the server doesn't keep a path to: their endpoints refuse `collection` (400, `collection_needs_folder`, in
+  `read_request`, before anything is planned), and the dialog shows the collection step only for folders. Where the
+  server offers no folders, `POST /exports` itself is refused (`refused_offer`).
 - **Copies only.** Links (hard or symbolic) are the runs' own files: they break, or change, when runs are cleaned up,
   redone or moved to a bucket. With a collection, `type` must be `copy` (400 otherwise); the dialog switches to
   copies and says why (and remembers the user's own choice for the next export). Crops are new files anyway; files of

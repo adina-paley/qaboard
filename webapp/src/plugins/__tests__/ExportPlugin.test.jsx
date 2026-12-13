@@ -643,6 +643,27 @@ describe('ExportPlugin', () => {
     expect(screen.getByRole('button', { name: /as a zip/ })).toBeInTheDocument();
   });
 
+  it("saves collections from folders only: not from zips", async () => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/collections/name-check')) return json({ name: 'night', available: true, error: null });
+      if (url.startsWith('/api/v1/collections')) return json({ collections: [], can_create: true, can_share: true });
+      if (url.startsWith('/api/v1/exports/zip/preview')) return json(zip_plan());
+      if (url.startsWith('/api/v1/exports/preview')) return json(plan({ type: 'copy' }));
+      return json({});
+    });
+    const submitted = forms();
+    open(undefined, { siteConfig: { exports: { destinations: ['folder', 'zip'] } } });
+    const step = await screen.findByRole('region', { name: 'Save as a collection' });
+    fireEvent.click(within(step).getByRole('switch', { name: 'Save the exported files as a collection' }));
+    await waitFor(() => expect(previews(fetch).at(-1)).toMatchObject({ collection: {} }));
+    // a zip isn't in the server's folders: no collection, nothing about one in its request
+    fireEvent.click(within(screen.getByRole('radiogroup', { name: 'Where' })).getByRole('radio', { name: 'A zip to download' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Save as a collection' })).not.toBeInTheDocument());
+    fireEvent.click(await screen.findByRole('button', { name: 'Download 4 files as a zip' }));
+    expect(zip_previews(fetch).every(body => !('collection' in body))).toBe(true);
+    expect(submitted[0].request).not.toHaveProperty('collection');
+  });
+
   // big zips: the server writes them, the dialog follows them, then offers them to download
   it('prepares big zips on the server, and emails a link', async () => {
     const asked = { id: 9, public_id: 'abcdefghijklmnop', destination: 'archive', state: 'queued', filename: 'p-abc-night.zip', progress: { files: 4, done: 0, failed: 0 } };

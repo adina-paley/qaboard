@@ -273,3 +273,16 @@ def test_bad_collections(setup):
   assert answer("night") == (400, "invalid_collection")
   assert answer({"name": "a:b"}) == (400, "invalid_name")
   assert answer({"name": "ok", "shared": "yes"}) == (400, "invalid_collection")
+
+
+def test_only_folders_save_collections(setup, monkeypatch):
+  """Zips, buckets and team machines have no files in the server's folders to register: they refuse a collection"""
+  monkeypatch.setenv('QABOARD_EXPORT_DESTINATIONS', 'folder,zip,bucket,agent')
+  alice, runs = setup
+  for url in ('/api/v1/exports/zip/preview', '/api/v1/exports/zip', '/api/v1/exports/archive/preview', '/api/v1/exports/bucket/preview', '/api/v1/exports/agent'):
+    response = alice.post(f'{url}?project=proj', json=body(runs))
+    assert (response.status_code, response.get_json().get("reason")) == (400, "collection_needs_folder"), url
+  # and offered nowhere when the server doesn't export to folders
+  monkeypatch.setenv('QABOARD_EXPORT_DESTINATIONS', 'zip')
+  response = alice.post('/api/v1/exports/preview?project=proj', json=body(runs))
+  assert (response.status_code, response.get_json().get("reason")) == (400, "export_destination_off")

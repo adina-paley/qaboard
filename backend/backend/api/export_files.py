@@ -1688,6 +1688,9 @@ def read_request(body, destination='folder'):
   project_id = body.get('project') or request.args.get('project')
   if not project_id:
     return None, (jsonify({"error": "Which project? `project`"}), 400)
+  # collections are of files in the server's folders (backend/export_collections.py): not zips, buckets or team machines
+  if destination != 'folder' and body.get('collection') is not None:
+    return None, (jsonify({"error": "Only exports into the server's folders can be saved as a collection.", "reason": "collection_needs_folder"}), 400)
   runs = body.get('runs')
   if not isinstance(runs, list) or not runs or not all(isinstance(r, dict) and parse_ref(r.get('id')) is not None for r in runs):
     return None, (jsonify({"error": "Which runs? `runs`: [{id, side, fields, regions}]"}), 400)
