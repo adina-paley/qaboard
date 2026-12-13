@@ -12,29 +12,36 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
 
 ## Security
 
-- **Users' files are served in QA-Board's origin**. `QABOARD_SANDBOX_HTML` (on by default since November 2026)
-  sandboxes their HTML, SVG and XML (`services/nginx/conf.d/qaboard-files.conf`, the HTML and plotly viewers):
-  in the web app's frames their scripts run in an origin of their own, opened in a tab they show without scripts, so
-  their images still load with the session where files are restricted. Sites that turn it off get stored XSS. Since
-  December 2026, `QABOARD_FRAME_HTML` (on with the sandbox) answers top-level navigations to them with the file page,
-  which frames them under a "who uploaded it" header (`Sec-Fetch-Dest: document`; older browsers still get the file).
-  Left: they are still served from our host name, so a user's fake sign-in page has our domain; PDFs and images
-  still show on their own; reports that redirect to the app (exports' `0.qa.html`) show a link in the frame. Next,
-  serve the storage from another registrable domain, with a sign-in handoff: [docs/design/user-content-host.md](design/user-content-host.md).
-  [L, behaviour]
+- **Users' files are served in QA-Board's origin unless admins set `QABOARD_FILES_URL`**. `QABOARD_SANDBOX_HTML` (on
+  by default since November 2026) sandboxes their HTML, SVG and XML (`services/nginx/conf.d/qaboard-files.conf`, the
+  HTML and plotly viewers); `QABOARD_FRAME_HTML` (December 2026, on with the sandbox) answers top-level navigations to
+  them with the file page, under a "who uploaded it" header. Since December 2026, `QABOARD_FILES_URL` serves what
+  browsers open in a tab from a host per project on another domain, signed in with a cookie of that host
+  (`backend/files_host.py`, `snippets/qaboard-files-host.conf`, [docs/design/user-content-host.md](design/user-content-host.md)). Left:
+  - it is off by default: servers that don't set it still serve a user's fake sign-in page on their domain, PDFs and
+    images on their own. Phase 3 of the design: the security review fails on open servers without it.
+  - what stays on the app's host: the web app's frames of `/s/` (sandboxed: a files host's `SameSite=Lax` cookie isn't
+    sent in a cross-site frame), HTML outputs in run cards rendered with `srcdoc` (`HtmlFrame.jsx`), what the viewers
+    fetch. `frame-ancestors` on `/s/` and an admin action that blocks a path at once (design §5.5) are to do.
+  - projects' hosts are siblings of one site: a page of one project can send requests with another host's cookie
+    (`SameSite` doesn't separate subdomains). It can't read the answers (`Cross-Origin-Resource-Policy: same-origin`,
+    CORS without credentials), but nothing but those headers stands there; the PSL entry of the design (§5.1) would.
+  - files of no project share one host (and so do the folders of each `QABOARD_LOGIN_RESTRICTED_YAML` rule, and a
+    Unix permissions root): a page uploaded there reads, as whoever opens it, what that host serves them.
+  [M, behaviour]
 - **What outsiders can still tell with `projects.hide_from_outsiders`** (`integration_tests/test_access_matrix.py` lists them):
-  paths under a private project's storage (`/s/...`, `/api/v1/files/authorize`, `/api/v1/files/run`) are refused
-  while other paths are open, so a path that names a project tells that it exists (and is private); and where
-  `projects.create` lets outsiders create the name, results sent to it can't be refused like a missing project. [S]
-- **Viewers write caches and records**: `POST /output/<id>/manifest` (lists the run's files again, saved as its
-  manifest, also with a token that only reads) and `POST /inputs/check-files` (marks inputs whose file is missing,
-  like thumbnails do) need `project.read` only. They save what is on the disk, not users' data, but a viewer can make
-  the server list folders and hide inputs of the project and the namespaces that share them. [S]
-- **Any signed-in user starts SSH session tasks**: `POST /api/v1/task/celery/<id>` (`api/tasks.py`, for WebCDE) needs a
-  login, not a project role, and `actions.ssh_sessions` is on by default. Admins who don't use WebCDE turn the action
-  off (Admin → Settings → Server actions); next, require a role or an admin. [S, behaviour]
-- **Existence of exports and storage jobs by id**: `POST /storage/exports/delete` answers differently for exports that
-  exist (not yours) and those that don't, and ids are sequential. [S]
+  where `projects.create` lets outsiders create the name, results sent to it can't be refused like a missing
+  project; the image server's URLs (`/iiif/`) of a private project's images are refused (403, nginx's
+  `/__qaboard/iiif-auth`) while missing images get the image server's 404 (files under `/s/` answer like missing
+  ones since December 2026: `X-QABoard-Hidden`, `@qaboard_files_refused`). [S]
+- **Thumbnails record what they find for anyone who reads the project**: `GET /inputs/<id>/thumbnail`
+  (`remember_file_state` in `api/inputs.py`) marks an input missing, or its folder unreachable, which hides it here
+  and in the projects that share it. It is what is on the disk, one input per request, but a viewer of a public
+  project can make the server look at its inputs' folders. ("Check files", the same for every input at once, needs
+  the developer role since December 2026.) [S]
+- **SSH session tasks on servers set up before December 2026**: `POST /api/v1/task/celery/<id>` (`api/tasks.py`, for
+  WebCDE) starts a task that holds a Celery worker for any signed-in user: the task has no project to check a role
+  against. New servers save `actions.ssh_sessions` off; older ones keep it on until admins turn it off. [S]
 - **Anonymous results**: where `ingest.auth` is `off` or `warn` (the default is `token` since November 2026), anyone can send results to any project, and through
   the `qaboard_config` they send, add hosts to the integrations' allow-list or Jenkins jobs that anonymous `qa` may start.
   They can also replace existing runs, sent with a token or not: runs are found by what anyone can read about them
@@ -49,8 +56,11 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
   (`ingest.auth`) have nobody to tell apart; a CI that sends with a developer's personal token silently stops
   updating the project's configuration (the server logs it, `qa` isn't told); when the CI replaces a developer's
   artifacts, their objects in a bucket stay (unlisted). [M]
-- **Batch tokens read their whole project** (`actor.py`: any GET), not only their commit: who reads the environment
-  of a batch's runs reads what the requester reads in the project and its sub-projects, while the token lives. [S]
+- **Batch tokens read the project's results, not only their commit's** (`actor.BATCH_TOKEN_READS`: commits, runs,
+  files, inputs, collections): who reads the environment of a batch's runs reads what the requester reads there in the
+  project and its sub-projects, while the token lives. Runs compare with other commits (bit accuracy, `qaboard.runs()`)
+  and a monorepo's batch runs its sub-projects'; whoever wrote the commit's code usually reads them too (grants on a
+  project cover its sub-projects), except a sub-project made private under an internal project. [S]
 - The image and webhook proxies only check certificates with `web.proxy_verify_tls`, saved on when a new server's first
   admin is created (first_admin.py `NEW_SERVER_SETTINGS`). Older servers keep it off until admins turn it on. [S, behaviour]
 - **Data folders widen what an admin session can read** (`backend/data_folders.py`) on servers set up before
@@ -59,8 +69,10 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
   account can read there. Admin → Settings warns. Newer servers require the roots (`storage.data_roots_required`, saved
   at setup). Files in a data folder follow `QABOARD_LOGIN_RESTRICTED_YAML` paths and Unix permissions, not a project's
   visibility. [S, behaviour]
-- The GitLab "play job" endpoint doesn't check that the job is listed in qaboard.yaml (GitHub workflows do): left out so
-  that integrations defined only on branches keep working. [S, behaviour]
+- The GitLab "play job" endpoint plays the jobs listed in the qaboard.yaml of the project, of the commit, or of its
+  batches (`gitlab_job_declared`, like the web app shows them): batches' configurations come with results, so where
+  `ingest.auth` lets anonymous results in, anyone can add a job name that a developer then plays by clicking it. The
+  webhook proxy trusts the same configurations. [S, behaviour]
 - `deployments/sirc/metabase.yml` has default passwords (`metabase`, its database and backups) and publishes Metabase's
   database on 5434 of docker-prod-srv-1. Read the password from `.env` (`MB_DB_PASS`, `POSTGRES_PASSWORD`) after an
   `ALTER USER metabase PASSWORD ...`, and drop the port (or bind it to 127.0.0.1) once nobody connects from elsewhere. [S, behaviour]
@@ -78,42 +90,49 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
   rolling deploy or after a rollback. It doesn't shadow the built-in (other argument type), but on PostgreSQL < 15
   every role can create functions in `public`: databases shared with other roles (e.g. a BI tool's) should
   `REVOKE CREATE ON SCHEMA public FROM PUBLIC`. Drop the shim in a later migration once no older version runs. [S]
-- **Connected apps (OAuth, `backend/oauth.py`)**: the `resource` apps ask for is recorded, not enforced: an app's
-  token works on the whole API (with the `read` scope), not only on the MCP server. Two refreshes with the same
-  refresh token at once (an app without a lock) revoke the grant: RFC 9700 asks for it, a short grace period would be
-  kinder. No dynamic client registration (RFC 7591) yet: MCP clients that require it can't connect. [M, API]
+- **Connected apps (OAuth, `backend/oauth.py`)**: no dynamic client registration (RFC 7591) yet: MCP clients that
+  require it can't connect. The audience of a token is decided by its resource's path (`/mcp` or not), not its host:
+  an app that asks for another server's URL gets a token for our API, which it could ask for anyway (no other server
+  trusts QA-Board's tokens). The MCP server accepts the apps' tokens for the API too (they read more than it does).
+  Two refreshes with the same refresh token at once (an app without a lock) revoke the grant, as RFC 9700 asks: a
+  grace period would be kinder; left out on purpose, as it weakens reuse detection. [M, API]
 
 - **Servers with `storage.shared_folders` on (the default) trust whoever sends results with the storage**: a run
   says which folder of the storage roots is its own, a commit where its artifacts are (`output_directory`,
   `artifacts_commit` in api/outputs.py, only checked by `check_storage_path` and `uploads.overlaps_uploads`), and a
   project's *qaboard.yaml* which folders are its own. Its sender then reads that folder through the run's endpoints
   (manifest, thumbnails, exports), and deleting the run deletes its files, whoever's they are. The admin docs say to
-  turn it off when users don't trust each other (uploads.mdx "Keep it safe"). Next: check those folders against the
-  project's own storage settings, or default it to off on new servers (first_admin.py `NEW_SERVER_SETTINGS`). [M, behaviour]
-- **Any signed-in user lists the server's users** (`GET /api/v1/directory?q=`, the member pickers): user names, full
-  names, pictures, matched on emails too (`q=@example.com` finds an organization's people), unless admins set
-  `users.directory: shared` (December 2026, `backend/directory.py`): then only people who share a project prefix,
-  namespace or group, and others by exact user name or email. Still off by default; a new server's setup could save it
-  for servers that open sign-in to the internet. [S, behaviour]
+  turn it off when users don't trust each other (uploads.mdx "Keep it safe"), and new servers set up for several
+  organizations save it off (first_admin.py `PROFILES`). Servers of one organization keep it on: the documented install
+  shares a storage with its runners, and `qa init`'s qaboard.yaml sets `storage: /mnt/qaboard`, which a server
+  without shared folders refuses (`qa` then says to set `storage: upload`; it doesn't fall back to uploads). Next:
+  check those folders against the project's own storage settings. [M, behaviour]
+- **Servers set up before December 2026 let any signed-in user list their users** (`users.directory: everyone`,
+  `GET /api/v1/directory?q=`: names, pictures, matched on emails too) and **tell outsiders which projects exist**
+  (`projects.hide_from_outsiders` off: 403 vs 404, refusals list owners). New servers save both (first_admin.py
+  `NEW_SERVER_SETTINGS`); Admin → Security flags them on the others. [S, behaviour]
 - **What outsiders learn on servers whose users don't trust each other** (December 2026 audit; fixed then: the same
   404 for runs, batches, milestones and collections that exist and can't be seen as for missing ones, public ids of
   runs, `projects.hide_from_outsiders`, `users.directory`, avatars only with their hash, `/health` without the
   database's error). What is left:
-  - **`GET /api/v1/config` still tells anonymous callers some of the setup** (since the audit, it leaves out path
-    mappings, git hosts, annotation sources, pip requirements, the avatar and WebCDE URLs: `SIGNED_IN_ONLY` in
-    `api/api.py`): the image servers' paths, the Sentry DSN and PostHog host (the web app reports from the sign-in
-    page), the server actions admins turned off, `ingest.auth` and whether uploads are on (`qa doctor` reads them
-    without a token). Anonymous visitors of public projects get git links from the projects' data only, so a project
-    without push webhooks nor `project.url` links to gitlab.com for them (webapp `git.js` `default_git_hostname`). [S, behaviour]
-  - **`projects.hide_from_outsiders` is off by default**: without it, 403 vs 404 on project endpoints says which
-    projects exist, and refusals list owners. Where outsiders may create projects in a namespace
-    (`projects.create: anywhere`), the New project dialog and ingest must say that a name is taken: an inherent
-    oracle. Namespaces are visible, with their owners when people ask to create there. Save the setting on new servers
-    (`first_admin.NEW_SERVER_SETTINGS`) once the web app's refusal pages read well without owners. [S, behaviour]
+  - **`GET /api/v1/config` still tells anonymous callers a little of the setup** (`SIGNED_IN_ONLY` in `api/api.py`
+    leaves out path mappings, git hosts, annotation sources, pip requirements, the avatar and WebCDE URLs, the server
+    actions, and the image servers where sign-in is required): the Sentry DSN and PostHog key (meant for browsers: the
+    web app reports from the sign-in page), `ingest.auth`, `runs.local_changes` and whether uploads are on (`qa doctor`
+    reads them without a token, and ingest's refusals say as much). Anonymous visitors of public projects get git links
+    from the projects' data only, so a project without push webhooks nor `project.url` links to gitlab.com for them
+    (webapp `git.js` `default_git_hostname`). [S, behaviour]
+  - **Names that are taken**: where outsiders may create projects in a namespace (`projects.create: anywhere`), the
+    New project dialog and ingest must say that a name is taken, even with `projects.hide_from_outsiders`: an inherent
+    oracle. Namespaces are visible, with their owners when people ask to create there. [S, no change]
   - **Integer ids are still in answers** unless `api.hide_integer_ids` is on (`docs/design/public-ids.md`), next to
     the public ids of runs, batches, users, milestones and the other objects: who can read an object learns its
-    sequential id. The setting refuses older `qa`, so it is off by default. Bodies sent by older clients (a
-    collection's `inputs`, exports' `ids`) carry integers too. [M, API]
+    sequential id. Off on new servers too: released `qa` (1.2.0, November 2026, and older) send no `qaboard/`
+    User-Agent, so the server can't tell them from scripts and doesn't refuse them (`integer_ids.outdated_client`):
+    they get public ids where they expect integers, and fail. Only `qa` from master sends it, with `X-QABoard-Ids`.
+    Save the setting on new servers once a `qa` that sends them is released and older ones are rare (or refuse
+    requests without the header on the endpoints only `qa` calls). Bodies sent by older clients (a collection's
+    `inputs`, exports' `ids`) carry integers too. [M, API]
   - **Rows from before public ids** keep their integer id in links and answers until an admin runs the `public_ids`
     job; rows created by older servers while it runs need it again (it says how many are left, per table, and
     Admin → Overview warns with `api.hide_integer_ids` on). [S]
@@ -121,27 +140,31 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
     (Admin → Jobs) and the admins' own tables (storage scans and locations, OAuth apps, job schedules, group rules).
     Only admins see them, and they see counts anyway. [S, API]
   - **Totals where no project is private**: storage and activity totals cover the projects a user can see, which is
-    every project of a server without private ones: any signed-in user then reads the server's size and growth. Fine
-    while projects are public by default; servers shared by several organizations should make projects private
-    (`projects.hide_from_outsiders`). [S, behaviour]
-  - **Files under `/s/`** are checked by nginx's `auth_request` per project folder: the answer for a folder of a
-    private project and of no project may differ (401/403 vs 404), and run folders name the project and commit. [S]
+    every project of a server without private ones: any signed-in user then reads the server's size and growth.
+    `projects.hide_from_outsiders` doesn't change it: only private projects do. New servers set up for several
+    organizations save `projects.default_visibility: private` (first_admin.py `PROFILES`); those of one organization
+    `internal` (or keep `public`), and older servers shared by several organizations should choose `private`
+    (Admin → Security says so). [S, behaviour]
+  - **Images under `/iiif/`** of a private project are refused (403) while missing ones get the image server's
+    404 (files under `/s/` answer alike with `projects.hide_from_outsiders`). Run folders' paths name the project and
+    commit, to whoever has the URL. [S]
   - **Response times** differ between existing projects (access checks, queries) and missing ones. [S, no change]
   - **Paths in answers**: runs' `output_dir_url` and the upload folder (`QABOARD_UPLOAD_ROOT`) are shown to whoever
     reads the run, which also tells the server's storage layout. [S, no change]
-- **Agents' tokens get the batches of every project their service account covers, whatever its role there**
-  (agents.py `_covers`: the token's projects and the account's own project, not `authorize`). An owner who makes a
-  *viewer* service account and gives it an agent token still lets it receive batch tokens that send results as the
-  people who start batches. Owners already decide, and instance accounts are admins': check `runs.ingest` there too. [S, behaviour]
-- **Personal namespaces are named after user names**, which public sign-in providers (GitHub, Google...) let people
-  choose: the first to sign in as `acme` owns the namespace `acme` if no admin created it first. Servers with
-  `namespaces.create: admins` should create their organizations' namespaces before opening sign-in. [S, behaviour]
-- **Sign-ups over `auth.signups_per_day` still create accounts** (`backend/sign_in/signup_limits.py`): they wait for
-  an admin, each with an access request that notifies the admins. A flood from many addresses (which
-  `auth.signups_per_address_per_day` and the captcha don't stop) fills Admin → Users and the admins' inboxes. Next: a
-  hard cap past the limit (e.g. twice it), one digest of held sign-ups instead of a notification each, and a way to
-  delete pending accounts in bulk. The limit by address applies to local sign-up only, not to first sign-ins with
-  GitHub or Google. [S, behaviour]
+- **Agents that aren't developers just stop** (agents.py `AGENT_PERMISSION`, `runs.ingest`): migration 9d1e4c7a2b35
+  made developers the agents set up as viewers, from their own grants only. One that was a viewer through a group, the
+  project's visibility, or a token pattern like `acme/cam*` gets no batches and leaves the project's agents: the agent
+  isn't told why, and people see "no agent". [S, behaviour]
+- **Personal namespaces are named after user names**, first come, first served (like GitHub): reserved names
+  (`projects.RESERVED_NAMES`, `namespaces.reserved`) and names that differ only in case from an existing namespace
+  are admins' only, but any other name goes to the first to sign in with it. User names aren't de-duplicated across
+  sign-in methods: whoever takes `acme` first (local sign-up, GitHub) stops another provider's `acme` from signing in
+  (`account_exists`) until an admin links or renames. A scheme apart for personal namespaces (e.g. `~alice`) would end
+  the collisions, at the cost of existing ids and links. [S, behaviour]
+- **Sign-up floods**, past `auth.signups_per_day` (`backend/sign_in/signup_limits.py`): the cap (twice the limit) counts
+  in Redis, per process without it; the admins' "digest" is the day's first held request, not a list sent later; and
+  accounts that wait because of the access policy (`approval`, `domains`) are neither capped nor quiet: one
+  notification each. [S, behaviour]
 
 ## Backend
 - Limits (`backend/limits.py`): new runs per project and day are counted when a run is created, before its commit:
@@ -238,7 +261,7 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
     second `qa batch` would stop seeing them pending, and start them again, unless the pointer says so, or matching
     is by run id.
   - The job's `qa run` must get the attempt `qa batch` picked: the command line is the only channel every runner has
-    (local, lsf, celery, dask, kubernetes, windows), but a new `qa run` option breaks workers and Windows nodes with an
+    (local, lsf, celery, dask, kubernetes, a site's windows), but a new `qa run` option breaks workers and Windows nodes with an
     older `qa`, and `VAR=x qa run` isn't valid in cmd.exe. Then `qa run` writes the pointer when it starts.
   - `_next_attempt` skips the directories that exist (runners' logs create them before the job starts): it would
     have to skip only those where a run started, and two attempts queued at once must not move the pointer back.
@@ -252,9 +275,6 @@ release notes and SECURITY.md); what's below is left, or was found while fixing 
 - `qa batch 2> file`: the runs' lines (`{'rmse': ...}`, "Sent 8 files to QA-Board") are still colored, while `qa`'s
   own lines aren't: the runs' `qa run` subprocesses decide colors for themselves, not from the parent's stderr
   (`terminal.py`). [S, behaviour]
-- Internal names left in `qaboard/`: compat.py's `\\netapp\vol23_algo` -> `vol24_algo` rewrite of inputs' paths
-  (`linux_to_windows`) is one site's: it belongs in its site package (like `QABOARD_PATH_MAPPINGS`), which needs a new
-  site setting and a release of the site package before `qa` drops it. [S, behaviour]
 - Logs (qaboard/log_setup.py): config resolution happens on import of qaboard/config.py, before `-v` is parsed and
   logs are set up: `qa -v` logs a summary of what it resolved, not each step, and the commit git can't read there is
   still a `print` under `QA_VERBOSE` (a log record would have no handler yet). [S]
@@ -351,8 +371,10 @@ Design: `docs/design/inputs-and-collections.md`.
   server unless `inputs.shared_by: namespace`, `backend/input_scopes.py`): `POST /inputs` (`qa inputs add`,
   `qaboard.inputs.add(metadata=)`) merges what it's sent, so a developer of one project can change the metadata other
   projects see for an input they share, until their next run sends its own (runs replace it, `api/outputs.py`). It is
-  audited (`input.add`, `with_metadata`). Per-project metadata, or only adding keys, when metadata becomes filters.
-  [M, behaviour]
+  audited (`input.add`, `with_metadata`). New servers set up for several organizations save `namespace`
+  (first_admin.py `PROFILES`); those of one organization share them by server: `namespace` can't be undone once a
+  server has inputs, and makes results need a token even where admins chose `ingest.auth: warn`. Per-project
+  metadata, or only adding keys, when metadata becomes filters. [M, behaviour]
 - Inputs' metadata has two filter forms, both SQL in one query (`input_catalog.InputFilters`): `only`/`exclude`,
   batch files' filters (`input_collections.match_sql`, checked against `iterators.match` by
   `backend/integration_tests/test_input_filters.py`), that scripts send; and the web app's `meta` (exact values to
@@ -602,11 +624,9 @@ object storage mount.
     environment is scrubbed) [M, behaviour];
   - no limit on the number of files or a project's bytes (inodes, quotas), and the free-space check isn't atomic
     with concurrent uploads [M];
-  - a redo's token can write any running run of the batch it redoes (same commit and label, e.g. CI's runs in it),
-    not only the redone ones, and point its runs' `output_directory` anywhere under the storage roots (shared
-    storage); reads of batch tokens stay project-wide; with a batch token, `POST /api/v1/commit/` answers OK and saves
-    nothing, and the windows runner's status checks (`/jenkins/build/`) don't name the project, so they're not limited
-    to its jobs (only the status comes back) [S, API];
+  - the tokens of batches started before their limits (`tokens.run_allowed`, `output_dir_allowed`, December 2026)
+    still change any run of their batch, saved anywhere under the storage roots, until they expire (a day unused, 30
+    days at most) [S];
   - in the chart, the backend's NetworkPolicy (`backend.networkPolicy`) keeps other pods from its uwsgi port only
     where the network plugin enforces NetworkPolicies (CI renders it; nothing checks it is enforced); ingress
     controllers other than ingress-nginx (whose request buffering the chart turns off) may buffer bodies before nginx
@@ -615,9 +635,6 @@ object storage mount.
     upper-case or short id from a project token creates another commit (batch tokens need the exact full id, and
     never create commits or projects). Lowercasing for everyone would move shared-storage folders, which both the
     server and `qa` derive from the id as given, and orphan existing upper-case rows [S, behaviour];
-  - the files pre-check (`snippets/qaboard-files-server.conf`, `/__qaboard/files-auth`) still passes the raw
-    `$request_uri`, unlike the uploads one (`$uri`): switching needs `path_from_url` to stop decoding a second time,
-    else `%252e` becomes `..` [S];
   - a SIGKILL (or uWSGI's harakiri) during a write leaves a `.qaboard-upload-*` file next to it: not served, and
     removed by the jobs worker after a day (only when it runs). [S]
   - files show as they arrive, and a run started again while its previous attempt still sends gets the old
@@ -690,9 +707,9 @@ Design and the list of what is left: `docs/design/bring-your-own-bucket.md` §5.
   delegate. Tiles are then cached 5 days by path, like local ones: a run that starts again shows its previous
   tiles until they expire (as for the server's files; nothing purges Cantaloupe's cache).
 - **Cantaloupe follows any redirect the bucket's endpoint sends** after the backend's 302 (5.0.8 builds HttpSource's
-  OkHttp client with `followRedirects(true)`, with no setting to turn it off): a blind GET from the image server's
-  network to wherever an endpoint redirects. Mitigation: buckets are only on Amazon S3 or endpoints admins listed in
-  `QABOARD_BUCKET_ENDPOINTS` (with `*`, public hosts only); keep the image server's own network closed.
+  OkHttp client with `followRedirects(true)`, with no setting to turn it off), and resolves hosts itself. It is only
+  sent to Amazon S3 and endpoints admins listed in `QABOARD_BUCKET_ENDPOINTS`, which they trust; buckets on endpoints
+  `*` allows are read by the backend for it (`api/files.py` `relay_object`), so their tiles' bytes cross the backend.
 - **Missing bucket files** under a run's folder: the backend redirects anyway (it doesn't ask the bucket first),
   the bucket answers 404 (or 403 for credentials without `s3:ListBucket`), and Cantaloupe says the same.
 - **The server still stores** the logs and series of runs in progress, every run's manifests, `metrics.json` and
@@ -719,13 +736,62 @@ Design and the list of what is left: `docs/design/bring-your-own-bucket.md` §5.
   A background export would lift it (`bring-your-own-bucket.md` §5 item 6). Runs with over 100,000 objects under the
   pattern's prefix: the rest isn't considered (a note says so). moto doesn't check signatures: the tests don't show
   that the URL given to the user's process reads only its file.
+- **Zip exports are sent in the web request too** (`send_zip` in `api/export_zip.py`): files left after 210 s
+  (`ZIP_DEADLINE`, checked before each file and each 256 KB) are `TooSlow` in `0.export-errors.txt`; an entry that
+  fails midway (a bucket that stops answering, the deadline) is dropped from the zip's directory, its bytes stay in
+  the file. Each zip holds a uWSGI thread for up to ~4-5 minutes (a slow client too): the chart's default, 1 process
+  × 4 threads, serves everyone else with what's left; a few people downloading big zips at once slow the whole
+  server. Zips aren't Export records: Storage usage and the folder ids don't list them. Zips over
+  `storage.export_link_from_mb` (200 MB) are prepared by the `export` job instead (`backend/export_jobs.py`), which
+  has no deadline: below it, the request's limits stay.
+- **Zips prepared by the `export` job are downloaded through Flask** (`send_file` in `api/exports.py`): uWSGI's
+  offload threads (`offload-threads` in `backend/uwsgi.ini`) send them, so harakiri (300 s) doesn't cut slow
+  downloads (checked with uWSGI alone: a 20 MB file at 2 MB/s with harakiri at 3 s). Not checked behind nginx with a
+  slow client and a zip over nginx's 1 GB of temporary file, where nginx stops reading from uWSGI for a while. Range
+  requests (resuming a download) aren't offloaded. nginx's `X-Accel-Redirect` to an internal location on the
+  archives folder would take uWSGI out of it; not done, since that folder can be anywhere in the storage. Archives
+  aren't counted in storage quotas (like folder exports, `storage-quotas.md` §6), and the storage scan sees
+  `.archives/` as files QA-Board doesn't track, owned by the server. A job interrupted by a deploy starts its zip
+  again from the beginning. There's no notification in the app: the email, the dialog and Storage usage say it.
+- **Exports to a project's bucket** (`api/export_bucket.py`): archives (zips by link) stay on the server even when the
+  project has a bucket for exports; writing them there with a signed download URL isn't done. Files of other buckets
+  stream through the server (download, then upload in parts, 2 parts of 64 MiB in memory at a time) when the
+  credentials for exports aren't the runs' (`same_storage` compares the endpoint and the access key or role, then
+  tries CopyObject and falls back); no size cap, no deadline. Progress is saved per file, not within a big file.
+  Deleting an export while its job writes it can leave the files written after the deletion (the job stops at its next
+  tick). Not counted in storage quotas, nor in the bucket's usage QA-Board shows. A refused upload of the report
+  fails the export when its files were written (`0.export.csv` is missing).
+- **Exports agents write** (`backend/export_agents.py`, `qaboard/export_agent.py`, December 2026): one file at a time,
+  each through the server (bucket files straight from the bucket; crops are made on the server, which downloads
+  bucket images for them). Not resumed: an agent killed mid-export leaves its partial folder (Ctrl+C removes it) and
+  the export fails 5 minutes later. Deleting one only forgets it: its files stay on the agent's machine, and nothing
+  cleans them up. The file endpoint serves any file of the export's runs, as who asked, not only planned ones (it
+  plans nothing, to stay cheap per file); the report's files are planned again, and say when the names changed
+  meanwhile. Windows' path length is checked against the folder's name only: the agent's FOLDER isn't known to the
+  server. Files are written as the agent's account, with its umask: people read them if its folder lets them.
+  Agents only offer the folders they advertise in the projects their token covers; a folder name (`NAME`) is shown
+  to people as it is.
 - **The storage scan reads `Output.output_dir`**: it doesn't see bucket files. Storage usage counts `data.storage`
   (the client's measure of all files) and doesn't split what the server holds from what the bucket holds.
 - **The server's readers download whole files** from the bucket into a cache (`bucket_files.local_copy`) for pixel
   values and differences: slow the first time for huge images. Files above `QABOARD_BUCKET_CACHE_MAX_FILE_MB` (1 GB)
   are refused (413); one download per file at a time.
-- **`*` in `QABOARD_BUCKET_ENDPOINTS`** checks that a host resolves to public addresses when the bucket is saved or
-  previewed, not at each request: DNS that changes later isn't caught.
+- **`*` in `QABOARD_BUCKET_ENDPOINTS`**: the server checks the address of each connection (`buckets.address_checks`),
+  and gives nginx the address it checked. Left: through an HTTP proxy (`HTTPS_PROXY`), the proxy resolves the host,
+  and only the connection to the proxy is checked (the proxy's own rules apply, as for webhooks); nginx gets the
+  host's first address only, with no fallback when it doesn't answer; each file read through nginx costs the backend
+  a DNS lookup. Batches the server starts (`QABOARD_TUNING_RUNNER`) fetch commits' artifacts with signed URLs and no
+  check, like any code of the project they run.
+- **Buckets' certificates** (December 2026): nginx verifies them (`snippets/qaboard-bucket-tls.conf`, written by
+  `services/nginx/bucket-cas.sh` from the image's CAs and `QABOARD_BUCKET_CA_FILE`), and the backend with the same
+  (`buckets.ca_bundle`). Left: a server that runs nginx without `configure.sh` keeps the checked-in snippet, which
+  reads no bucket (502); Cantaloupe trusts only the CAs of its build (`cert/`, `CA_CERT_URL`), not
+  `QABOARD_BUCKET_CA_FILE`; batches the server starts download commits' artifacts with `qa`'s own CAs; the backend's
+  bundle is written once per process to a temporary file, so a changed `QABOARD_BUCKET_CA_FILE` needs a restart (as
+  nginx does). Not run in docker compose or the chart: tested with nginx and a TLS server in `tests/`.
+- **nginx's error log has signed URLs**: when a bucket fails (a refused certificate, a timeout, a reset), nginx logs
+  `upstream: "https://...?X-Amz-Signature=..."` at level `error`. The URL reads one file for 15 minutes; whoever reads
+  the proxy's logs reads it. Not fixed: hiding it would hide why buckets fail (`error_log ... crit` in the location).
 - **Every 404 under `/s/` now asks the backend** (it answers without a query when no bucket exists), and bucket
   files ask it for every read: nothing is cached in nginx. nginx no longer logs missing files (`log_not_found off`).
 - **A run that starts again while its previous attempt still sends** can leave that attempt's objects in the
@@ -828,7 +894,7 @@ Design and what isn't there: `docs/design/storage-quotas.md` §6. Known when it 
   working copy keeps its runs' files until it is evicted (`--keep-builds`); claims scan every service token (`agent_tokens`); an automated tuning's search (its journal) is sent to the server
   with the agent's reports (`batch_requests.journal`, at most 2 MB: a bigger one stays on its agent, and is lost to
   the others) and its copies in `<workdir>/optimize/` are never removed; two requests of the same tuning at once
-  write the same journal; `qa optimize` passes `forwarded_args` to a shell unquoted (the agent gives it none); stopping a batch ends its request, and the agent interrupts `qa batch` at its next report
+  write the same journal; stopping a batch ends its request, and the agent interrupts `qa batch` at its next report
   (10 s): runs that a scheduler already started only stop if `qa batch` stops them on Ctrl+C; the driver's log is the
   end of its output (64 KB, `batch_requests.log`, sent with each report), not the whole file; the tuning form doesn't list a batch's inputs. The Access page lists a project's agents (`webapp/src/access/Agents.jsx`), not a folder's or the server's. Agents are found by scanning service accounts'
   tokens (fine for tens). Folders' agents are created with the API. Windows wasn't tried. On servers that run batches too, a batch sent to an agent (`run_on`) can't use the CI workflow by name, and "Start from a previous batch" doesn't remember who ran it. `--run-as-command` was tried with a stand-in command only, never with sudo or a scheduler's bridge: the working copy's permissions for other users, `agent.setup` running as the agent, and stopping a batch that runs as someone else (signals) are untested. [M]
@@ -933,10 +999,23 @@ Pod Security, admission policies, Kueue/ResourceQuota) rather than re-implementi
   runners get the batch's token (`tokens.mint_for_batch`): passing it through the bridge would lift this. [S, API]
 
 ### LSF
-- The bridge template wraps `{bsub_command}` in single quotes: a job script containing a single quote breaks on the
-  bridge host. Send the script through ssh's stdin instead. [S, behaviour]
+- A bridge template that leaves `{bsub_command}` unquoted after `ssh` (`ssh host {bsub_command}`) has its bsub
+  options parsed twice, here and on the bridge host: a path with a space in `-o`/`-cwd` breaks (the job's script, a
+  here-document, reaches ssh's stdin unchanged). Templates that put it in quotes get it escaped (`fill_bridge` in
+  `qaboard/runners/lsf.py`). [S, docs]
 - SIRC's `bsub_su` wrapper isn't in the repo (`deployments/sirc/runbooks/lsf-bridge.md`). The bridge path's
   environment isn't scrubbed like local dispatches. [S, no change]
+
+### Site runners (`qaboard.runners` entry points; SIRC's `windows`, December 2026)
+- `qaboard/runners/jenkins_windows.py` is a shim for the code that still imports the windows runner from `qaboard`:
+  it is the site package's module (`qaboard_site_sirc.jenkins_windows`), or an ImportError that says where it went.
+  Remove it once SIRC's scripts import the site package. [S, API]
+- The windows runner's PowerShell (`powershell_line`) was run with PowerShell 7 on Linux only, in its "legacy" way of
+  passing programs' arguments, which the script sets to match Windows PowerShell 5.1: never on a Windows host, through
+  Jenkins, nor with 5.1 itself. It refuses commands with `||`, pipes, redirections or `$`: runs' commands have none,
+  callers with their own PowerShell set `powershell` on the run context. [S, no change]
+- The server stops and starts runs only with QA-Board's runners: a site runner's batches can't be stopped or redone
+  from the web app (`runner_jobs.STOPPABLE_RUNNERS`, `redo._is_runner`), and say so as a warning. [M, no change]
 
 ### System metrics (`qaboard/system_metrics.py`, November 2026)
 - Not tried on real clusters: LSF and Slurm cgroups, Kubernetes pods, NVML and nvidia-smi only through fakes in
@@ -955,6 +1034,9 @@ Pod Security, admission policies, Kueue/ResourceQuota) rather than re-implementi
 
 ## Webapp
 
+- A commit page with a view id it doesn't know (e.g. `?selected_views=metrics`, which isn't one: `summary`,
+  `metrics-table`, `metrics-diff`) shows an empty page under the header, without saying why. `normalize_view` in
+  `webapp/src/views.js` could map unknown ids to the default views, or the page could say the view doesn't exist.
 - Tests' order and load (November 2026, with shuffled runs: `npm test -- --run --sequence.shuffle --sequence.seed=N`,
   and busy processes alongside). Fixed: `findBy*`/`waitFor` wait 5 s for the whole suite and tests 20 s
   (`src/setupTests.js`, `vite.config.js`) instead of per-call timeouts; module-level state, behind every order bug
@@ -1006,9 +1088,10 @@ Pod Security, admission policies, Kueue/ResourceQuota) rather than re-implementi
   the browser's cache by `Cache-Control` and the files they come from are immutable only by convention; palette PNGs
   are compared by index; the mask of where values differ is drawn again and sent to the GPU at each frame of a move,
   like the two images (fine at screen sizes). [M, perf]
-- Run Tests / Tuning runs the JavaScript people write for the values to try in a worker, stopped after 2 s
-  (`components/tuning/code_runner.js`). The previous form (`LegacyTuningForm.jsx`) still runs it in the page, at each
-  change: code that never ends freezes the tab there. It goes away with that form. [S, behaviour]
+- Run Tests / Tuning runs the JavaScript of the values to try as soon as it's in the form, also someone else's ("Start
+  from a previous batch", Everyone's), in a worker with an opaque origin (`components/tuning/code_runner.js`). Safari
+  still sends the session's cookies from there with `credentials: 'include'`: the API's answers can't be read
+  (`Access-Control-Allow-Origin: *`) and writes are refused (`Origin: null`), but a GET is made as the person. [S, no change]
 
 - Tuning: what describes the input, not a parameter (`input_like` in `webapp/src/components/tuning/analysis.js`,
   December 2026) is guessed: names like `roi`/`crop`/`bbox`/`region`, or values other than numbers each used by a
@@ -1031,16 +1114,19 @@ Pod Security, admission policies, Kueue/ResourceQuota) rather than re-implementi
 - **The image viewer streams only where the frame reaches QA-Board**: not from servers on plain HTTP under an HTTPS
   host, nor in hosts that ignore the domains the app declares (`_meta.ui.csp`). There: the images sent to the chat,
   at most 2048 px. The values written on pixels are the display's, 8-bit, never the image's own. [M, MCP]
-- **A token for images per image opened** (`tokens.mint_for_images`): a row each in `tokens`, like every temporary
-  token, never deleted once expired. It is in a tool's answer, that hosts may keep with the conversation: two images
-  for an hour. Not tried on a real image server from a chat client, only on the tests' fake one. [S, Backend]
+- **A token for images per image opened** (`tokens.mint_for_images`): a row each in `tokens`, deleted by the jobs
+  worker a day after it expires (`tokens.clean_up`; batch tokens stay, CI jobs' go after 90 days). It is in a tool's
+  answer, that hosts may keep with the conversation: two images for an hour. Not tried on a real image server from a
+  chat client, only on the tests' fake one. [S, Backend]
 
 ## Deployments, services, charts
 
 - **The docs site's build hangs silently** (`yarn build`, idle after the media plugin's "remote mode" line, no child
   process, no socket) with a `.docusaurus` cache from an earlier build of other docs; `rm -rf website/.docusaurus`
   fixed it (December 2026). Not reproduced on purpose; CI builds from a clean checkout. [S, behaviour]
-- **PostgreSQL 12 is EOL** (compose, production.yml): upgrade with dump/restore (known-issues.md). [M, behaviour]
+- **PostgreSQL 12 is EOL**: compose defaults to 19, but SIRC and DSK pin 12 until they upgrade with dump/restore
+  (known-issues.md); CI's docker job tests on 12 too until then. The chart still defaults to 16 (CloudNativePG, the
+  embedded pod, backups): moving it changes existing releases' databases. [M, behaviour]
 - **RabbitMQ 3 is EOL**: move to 4.x after `rabbitmqctl enable_feature_flag all` (known-issues.md). [S, behaviour]
 - **Cantaloupe**: drop `services/cantaloupe/logback.xml` with 5.0.9. 5.0.6 fixed TurboJpegProcessor's 415 on
   non-JPEG output: check whether `ManualSelectionStrategy` in `cantaloupe.properties` is still needed (keep Java2d

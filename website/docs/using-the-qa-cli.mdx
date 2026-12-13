@@ -105,7 +105,8 @@ anything, e.g. print the command it would run.
 
 ## Choose where batches run: runners {/* #batch-runners */}
 `qa run` runs on your machine. `qa batch` hands its runs to a *runner*: `local` (this machine, the default), `lsf`,
-`dask` (workers on Slurm, PBS, SGE, LSF, Kubernetes...), `kubernetes`, `celery` or `windows`. To pick one, and know
+`dask` (workers on Slurm, PBS, SGE, LSF, Kubernetes...), `kubernetes`, `celery`, or one that your organization's
+[site package](/docs/installation#site-runners) adds. To pick one, and know
 what it needs, see [Choose where runs execute](/docs/runners).
 
 Choose the runner with `--runner`, e.g. `qa batch --runner local ci`, and set a default with `runners.default` in

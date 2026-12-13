@@ -114,14 +114,53 @@ encryption key. The page shows them read-only, in their group, with why: see the
 
 ## New servers {/* #new-servers */}
 When a server's first admin is created, by the setup page or `QABOARD_ADMIN_PASSWORD`, it saves safer settings that
-older servers keep off so that upgrades change nothing:
+older servers keep off so that upgrades change nothing. Whatever access defaults the setup page chose:
 
-- `web.proxy_verify_tls: true`: the image proxy and the webhooks check certificates. Change it in **Admin → Settings**.
+- `web.proxy_verify_tls: true`: the image proxy and the webhooks check certificates.
 - `storage.data_roots_required: true`: [data folders](/docs/backend-admin/storage#data-folders) must be inside
   `QABOARD_DATA_ROOTS`. Only the environment changes it (`QABOARD_DATA_ROOTS_REQUIRED=false`), not an admin's session.
+- `actions.webhooks_private_networks: false`: projects' webhooks only reach the internet and the hosts you configured
+  ([private networks](/docs/backend-admin/server-actions#private-networks)).
+- `projects.hide_from_outsiders: true`: people who can't see a project don't learn whether it exists, nor who owns
+  it. They can still ask for access: the request reaches its owners if it exists.
+- `users.directory: shared`: the member pickers find the people and groups who share a project, namespace or group
+  with you, and others by their exact user name or email. A team whose members should find each other by name
+  chooses `everyone`.
+- `actions.ssh_sessions: false`: signed-in users don't start SSH sessions on the Celery workers. Sites that use WebCDE
+  turn it on in **Admin → Settings → Server actions**.
 
-Older servers can turn them on: `web.proxy_verify_tls` in **Admin → Settings**, `QABOARD_DATA_ROOTS_REQUIRED=true` in
-the backend's environment.
+The setup page also asks **who uses this server** (`QABOARD_SETUP_PROFILE` answers it for automated installs, and
+chooses the answer the page shows first):
+
+- **One organization** (`one-organization`, the default): nothing more.
+- **Several organizations, or anyone on the internet** (`several-organizations`): nothing is shared unless someone
+  grants it.
+  - `storage.shared_folders: false`: runs send their files ([no shared storage](/docs/backend-admin/uploads#no-shared-storage)).
+  - `inputs.shared_by: namespace`: each namespace's inputs are its own, and results need a token
+    ([who shares inputs](/docs/backend-admin/project-access#who-shares-inputs)). It can't change once the server has inputs.
+  - `projects.default_visibility: private`: only the people owners give a role see a project.
+
+A value of `QABOARD_SETUP_PROFILE` that isn't one of these stops `QABOARD_ADMIN_PASSWORD` from creating the admin,
+and says why in the logs. The answer is saved once: changing your mind later is changing these settings.
+
+Change them in **Admin → Settings**, except `storage.data_roots_required`. **Admin → Security** compares a server's
+settings with what we recommend for one open to sign-up or the internet ([security review](/docs/backend-admin/security)).
+
+<details>
+<summary>An older server: get the same settings</summary>
+
+Servers set up before these settings existed keep what they did. To get what a new server has:
+
+1. In **Admin → Settings**, turn on *Check the certificates of proxied hosts* (`web.proxy_verify_tls`) once the
+   backend trusts your internal CA, turn off *Webhooks reach private networks* (`actions.webhooks_private_networks`)
+   unless projects' webhooks call hosts on your network that you didn't configure, turn on *Hide projects from
+   outsiders* (`projects.hide_from_outsiders`), set *Who users find in the directory* to `shared`
+   (`users.directory`), and turn off SSH sessions (`actions.ssh_sessions`, in **Server actions**) unless you use WebCDE.
+2. In the backend's environment, set `QABOARD_DATA_ROOTS` to your data's folders and
+   `QABOARD_DATA_ROOTS_REQUIRED=true`.
+3. Open **Admin → Security** for the rest: it lists every setting that differs from what we recommend for a server
+   open to sign-up or the internet, and why each matters.
+</details>
 
 ## Local changes {/* #local-changes */}
 Runs from people's computers record how their code differs from its commit: the changed files, and the patch, saved
@@ -154,8 +193,8 @@ write to. Runs that send their files to the server can't get around it.
 | `auth.captcha` | `QABOARD_CAPTCHA` | `off` | A captcha on the sign-up form: "off", "turnstile" (Cloudflare), "hcaptcha" or "recaptcha" (Google's v2 checkbox). Needs the site's keys below. |
 | `auth.captcha_site_key` | `QABOARD_CAPTCHA_SITE_KEY` | none | The captcha's site key (public: the sign-up page shows it). |
 | `auth.captcha_secret_key` | `QABOARD_CAPTCHA_SECRET_KEY` | none | The captcha's secret key, that QA-Board checks the answers with. Secret. |
-| `auth.signups_per_day` | `QABOARD_SIGNUPS_PER_DAY` | `0` accounts | The most new accounts per day (UTC) that get in without an admin, from local sign-up and first sign-ins with any sign-in method. Beyond, new accounts wait for an admin's approval. 0: no limit (see [limit sign-ups](/docs/backend-admin/sign-in#limit-sign-ups)). |
-| `auth.signups_per_address_per_day` | `QABOARD_SIGNUPS_PER_ADDRESS_PER_DAY` | `0` accounts | The most local sign-ups per client address and day (UTC). More are refused until the next day. 0: no limit. |
+| `auth.signups_per_day` | `QABOARD_SIGNUPS_PER_DAY` | `0` accounts | The most new accounts per day (UTC) that get in without an admin, from local sign-up and first sign-ins with any sign-in method. Beyond, new accounts wait for an admin's approval; past twice this, local sign-up and public sign-in methods create none until the next day. 0: no limit (see [limit sign-ups](/docs/backend-admin/sign-in#limit-sign-ups)). |
+| `auth.signups_per_address_per_day` | `QABOARD_SIGNUPS_PER_ADDRESS_PER_DAY` | `0` accounts | The most local sign-ups, and first sign-ins with public sign-in methods (GitHub, Google...), per client address and day (UTC). More are refused until the next day. 0: no limit. |
 | `auth.blocked_email_domains` | `QABOARD_BLOCKED_EMAIL_DOMAINS` | none | Emails at these domains, or their subdomains, can't sign up nor get an account from a sign-in method. Existing accounts aren't affected. |
 | `auth.provider_order` | `QABOARD_SIGN_IN_ORDER` | none | The order of the sign-in methods on the sign-in page, by id (e.g. sso, keycloak, ldap, local). Admin → Sign-in sets it with its arrows. Methods not listed come after, in their default order. |
 | `auth.sso_auto_redirect` | `QABOARD_SSO_AUTO_REDIRECT` | `false` | When signing in is required and there is a single single sign-on method, the sign-in page goes straight to it. `/login?local=1` still shows the password form. |
@@ -171,9 +210,10 @@ write to. Runs that send their files to the server can't get around it.
 | `projects.signed_in_role` | `QABOARD_SIGNED_IN_ROLE` | `developer` | The role of signed-in users on public and internal projects: "developer" (they can send results and act on runs, as before project roles) or "viewer". Members of a project, and private projects, follow their grants. |
 | `projects.create` | `QABOARD_PROJECTS_CREATE` | `anywhere` | Who creates new projects, explicitly or with their first results: "anywhere" (anyone who can send results, in any namespace: as before namespaces), "namespace-members" (developers and owners of the namespace, or its owner for a personal namespace), "admins". Existing projects aren't affected. New servers' setup page chooses "namespace-members". |
 | `namespaces.create` | `QABOARD_NAMESPACES_CREATE` | `anyone` | Who claims new top-level names (namespaces, the first part of project ids): "anyone" signed in (they become its owner), or "admins". Signed-in users always have their own namespace, named like their user name. |
-| `projects.hide_from_outsiders` | `QABOARD_HIDE_FROM_OUTSIDERS` | `false` | People who can't see a project don't learn whether it exists, nor who owns it: refusals are the same for projects that exist and those that don't, and don't name their owners (access requests still reach them). Turn it on when users from different organizations share the server: [more](/docs/backend-admin/project-access#servers-shared-by-several-organizations). |
-| `api.hide_integer_ids` | `QABOARD_HIDE_INTEGER_IDS` | `false` | Answers, exports, emails and links name objects by their public id only, never by their integer id; requests still take both. It needs every object to have a public id (the `public_ids` job), and a `qa` released with it or later: older versions are told to upgrade. New servers keep it off, for older `qa`: [more](/docs/backend-admin/project-access#servers-shared-by-several-organizations). |
-| `users.directory` | `QABOARD_USERS_DIRECTORY` | `everyone` | Whom signed-in users find in the member pickers: "everyone", or "shared": the people and groups who share a project, namespace or group with them, and anyone else only by their exact user name, email or group name. Admins find everyone. |
+| `namespaces.reserved` | `QABOARD_RESERVED_NAMES` | none | Names only admins give to namespaces, and nobody gets as a user name by signing up or with a public sign-in method (GitHub, Google...), any case: e.g. your organizations' names, before you open sign-in. Names like admin, root, support or security are always reserved: [more](/docs/backend-admin/project-access#reserved-names). |
+| `projects.hide_from_outsiders` | `QABOARD_HIDE_FROM_OUTSIDERS` | `false`, `true` on [new servers](#new-servers) | People who can't see a project don't learn whether it exists, nor who owns it: refusals are the same for projects that exist and those that don't, and don't name their owners (access requests still reach them). Turn it on when users from different organizations share the server: [more](/docs/backend-admin/project-access#servers-shared-by-several-organizations). |
+| `api.hide_integer_ids` | `QABOARD_HIDE_INTEGER_IDS` | `false` | Answers, exports, emails and links name objects by their public id only, never by their integer id; requests still take both. It needs every object to have a public id (the `public_ids` job), and `qa` 2.0.0 or later: `qa` 1.2.0 and older fail on its answers. New servers keep it off, for older `qa`: [more](/docs/backend-admin/project-access#servers-shared-by-several-organizations). |
+| `users.directory` | `QABOARD_USERS_DIRECTORY` | `everyone`, `shared` on [new servers](#new-servers) | Whom signed-in users find in the member pickers: "everyone", or "shared": the people and groups who share a project, namespace or group with them, and anyone else only by their exact user name, email or group name. Admins find everyone. |
 | `storage.others_visible_to` | `QABOARD_STORAGE_OTHERS_VISIBLE_TO` | `members` | Who sees other people's storage usage (Storage usage > Everyone's, Users): "members" (the project's developers and owners, from a grant, a group or qaboard.yaml: not every signed-in user) or "signed_in" (everyone who can see the project). Admins see everything. |
 
 **API tokens and results**
@@ -218,7 +258,7 @@ write to. Runs that send their files to the server can't get around it.
 | `actions.ci_jobs` | `QABOARD_ACTIONS_CI_JOBS` | `true` | The server starts CI jobs for users with its own credentials: GitLab jobs, GitHub workflows and Jenkins builds, from the projects' integrations, recreate_artifacts and qa's Jenkins runner. Off: it still shows their statuses. |
 | `actions.webhooks` | `QABOARD_ACTIONS_WEBHOOKS` | `true` | The server sends the HTTP requests of the projects' qaboard.yaml: webhook integrations, their link checks, and recreate_artifacts with a webhook. They only go to the hosts of the project's integrations, git hosts and web.proxy_hosts. |
 | `actions.webhooks_private_networks` | `QABOARD_WEBHOOKS_PRIVATE_NETWORKS` | `true` (new servers: `false`) | Projects' webhooks reach private networks: hosts on the server's own network, private addresses and loopback. Off: only addresses on the internet, except the hosts admins configured (web.proxy_hosts, git hosts, Jenkins servers, QA-Board's URL). Link-local addresses, e.g. cloud metadata services, are never reached. |
-| `actions.ssh_sessions` | `QABOARD_ACTIONS_SSH_SESSIONS` | `true` | Signed-in users start tasks on the Celery workers that wait for an SSH connection (WebCDE sessions). |
+| `actions.ssh_sessions` | `QABOARD_ACTIONS_SSH_SESSIONS` | `true` (new servers: `false`) | Signed-in users start tasks on the Celery workers that wait for an SSH connection (WebCDE sessions). |
 
 See [server actions](/docs/backend-admin/server-actions).
 
@@ -285,7 +325,10 @@ See [server actions](/docs/backend-admin/server-actions).
 | Setting | Environment variable | Default | What it does |
 |---|---|---|---|
 | `storage.exports_root` | `QABOARD_EXPORTS_ROOT` | A share/ folder next to each commit's runs | Where "Export to a shared folder" puts exports: `<this folder>/<user>/<project>/<date>-<id>`, all in one place where users find and delete them (Storage usage > Exports). Empty: in a share/ folder next to the commit's runs, as before. It must be in the storage (QABOARD_STORAGE_ROOTS). |
-| `storage.shared_folders` | `QABOARD_STORAGE_SHARED_FOLDERS` | `true` | Runs that save their files in a storage shared with the server tell it where they are, and each project's qaboard.yaml says which folders are its own. Off, for servers without such a storage: runs send their files (uploads, buckets), folders that clients name are ignored, and the server only serves the files it stored and its data folders. |
+| `storage.export_destinations` | `QABOARD_EXPORT_DESTINATIONS` | Empty: automatic | Where people can [export](/docs/backend-admin/storage#export-destinations) runs' files from the commit page. Empty: folders on the shared storage where people open it from their computers (`storage.shared_folders`), else zips. Or a list among `folder`, `zip`, `bucket` (the project's bucket for exports) and `agent` (team machines, `qa agent run --export-to`): the last two only when listed. Folders are never offered without a shared storage. |
+| `storage.export_link_from_mb` | `QABOARD_EXPORT_LINK_FROM_MB` | `200` | Zips over this size (MB) aren't downloaded at once: QA-Board prepares them in the background, emails a link to who asked, and lists them in Storage usage → Exports ([more](/docs/backend-admin/storage#export-links)). `0`: every zip. They're kept in `.archives/` in the exports folder, else in the uploads' folder: without either, every zip is downloaded at once. |
+| `storage.export_link_days` | `QABOARD_EXPORT_LINK_DAYS` | `7` | How many days QA-Board keeps the zips it prepares, and lists failed exports: then the jobs worker deletes them. |
+| `storage.shared_folders` | `QABOARD_STORAGE_SHARED_FOLDERS` | `true` | Runs that save their files in a storage shared with the server tell it where they are, and each project's qaboard.yaml says which folders are its own. Off, for servers without such a storage: runs send their files (uploads, buckets), folders that clients name are ignored, the server only serves the files it stored and its data folders, and the web app offers no server paths to copy. [Exports](/docs/user-guide/sharing#export-zip) are downloaded as zips (`storage.export_destinations`). |
 | `storage.bucket_redirect_min_mb` | `QABOARD_BUCKET_REDIRECT_MIN_MB` | `100` MB | Files of projects' buckets from this size that people download, or open in a tab, come [straight from the bucket](/docs/backend-admin/uploads#downloads-straight-from-the-bucket) instead of through the server, for the buckets whose owners turned it on. Never HTML, SVG or XML, nor what the web app's viewers read. `0`: every file goes through the server. |
 | `storage.quota_mode` | `QABOARD_STORAGE_QUOTA_MODE` | `report` | What happens when a run's files would go over a [storage quota](/docs/backend-admin/storage-quotas): `report` only shows who is over, `enforce` refuses them. |
 | `storage.quota_emails` | `QABOARD_STORAGE_QUOTA_EMAILS` | `true` | Email those who can act when a storage quota is nearly full (storage.quota_warn_at), and when it is full: a project's owners for its quota, each person for their own, the owners of a group of projects for its quota, else the admins. Once per level, after each computation of the storage usage. Needs emails (Admin → Settings → Email). |

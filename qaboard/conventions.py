@@ -93,6 +93,23 @@ def is_id(value) -> bool:
   return isinstance(value, int) or (isinstance(value, str) and PUBLIC_ID.match(value) is not None)
 
 
+# --- exports that agents write (qaboard/export_agent.py; the server: backend/backend/export_agents.py, api/export_agents.py) ---
+# the name of a folder agents export to (`qa agent run --export-to NAME=FOLDER`): what people choose in the export dialog
+EXPORT_ROOT_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+
+
+class ExportFailure:
+  """
+  What an agent says of a file of an export it didn't write: {to, file, step, code, error}. `step` is one of
+  backend/backend/export_problems.py STEPS ('download': getting it, 'copy': writing it, 'crop'); `code` an errno name
+  (its disk), a storage's code (the bucket it downloaded from), or one of these
+  """
+  REFUSED_FILE = 'refused_file'                                # the server doesn't send the file (403)
+  GONE = 'gone'                                                # the file isn't there anymore (404)
+  UNSAFE_PATH = 'UnsafePathError'                              # a name the agent doesn't write: outside its folder
+  STEPS = ('download', 'copy', 'crop', 'folder')
+
+
 class Reason:
   """
   Why the server refuses what clients send: the `reason` of its JSON errors, {"error": <for people>, "reason": <for
@@ -114,6 +131,19 @@ class Reason:
   NO_SHARED_STORAGE = 'no_shared_storage'                      # the server reads no folder runs name: set `storage: upload`
   UPLOADS_FOLDER = 'uploads_folder'                            # results saved directly in the folder of uploaded files
   INVALID_RUN = 'invalid_run'                                  # the run's names can't be folders' names
+  # --- exports (backend/api/export_files.py) ---
+  NO_SHARED_PATHS = 'no_shared_paths'                          # people don't open the server's folders (storage.shared_paths): exports are zips, not folders
+  NO_ARCHIVES = 'no_archives'                                  # the server keeps no zips to prepare: no exports folder, nor uploads' folder
+  EXPORT_DESTINATION_OFF = 'export_destination_off'            # the server doesn't offer this destination (storage.export_destinations): /api/v1/config's `exports.destinations` says which it does
+  UNKNOWN_WINDOWS_SHARE = 'unknown_windows_share'              # a Windows path on no share the server maps (QABOARD_PATH_MAPPINGS): `shares` lists those it knows
+  # an export made later (backend/backend/api/exports.py), and its zip's download
+  EXPORT_NOT_READY = 'export_not_ready'                        # 409: the export is still being made: nothing to download yet
+  EXPORT_FAILED = 'export_failed'                              # 409: the export failed (`error` says why): nothing to download
+  EXPORT_GONE = 'export_gone'                                  # 410: the export was deleted, or expired (`deleted_at`, `expired`), or its zip is gone
+  NOT_A_ZIP = 'not_a_zip'                                      # 409: the export isn't a zip to download (it went to a bucket, a team machine...)
+  EXPORT_TOKEN = 'export_token'                                # 403: only the token an agent got with the export it claimed, for that export while it writes it
+  NO_EXPORTS_BUCKET = 'no_exports_bucket'                      # the project connected no bucket for exports (Admin → Storage)
+  NO_EXPORT_AGENT = 'no_export_agent'                          # the export's agent doesn't exist, has no such folder (--export-to), or isn't running
   # --- the run's public id, that qa chooses (qaboard/public_ids.py) ---
   # not 16 characters of a-z and 2-7, only digits, or another run's: one answer for all, it says nothing of other runs. qa sends the run again without it
   INVALID_PUBLIC_ID = 'invalid_public_id'
@@ -145,7 +175,7 @@ class Reason:
   # --- batch tokens (tokens.mint_for_batch in backend/backend/tokens.py) ---
   BATCH_TOKEN_REQUIRED = 'batch_token_required'                # only the batch's own token sends its log
   INVALID_LOG_DIR = 'invalid_log_dir'
-  BATCH_TOKEN_LIMITED = 'batch_token_limited'                  # a batch's token only changes its batch (commit + label) of its project
+  BATCH_TOKEN_LIMITED = 'batch_token_limited'                  # a batch's token only changes its batch (commit + label; a redo's runs) of its project, reads what runs need
   # --- api.hide_integer_ids (backend/backend/integer_ids.py) ---
   CLIENT_OUTDATED = 'client_outdated'                          # 409: this qa reads ids as integers, the server sends public ids: upgrade
   # --- maintenance (backend/backend/maintenance.py; nginx answers the last two too, services/nginx/) ---
@@ -162,14 +192,42 @@ SERVER_HINTED_REFUSALS = (Reason.PROJECT_CREATE_DENIED, Reason.PROJECT_ARCHIVED)
 SERVER_LIMITS = (Reason.RATE_LIMITED,)
 # The server is under maintenance or down for a while: the same request works later (qaboard/http_client.py)
 MAINTENANCE_REASONS = (Reason.READ_ONLY, Reason.UNAVAILABLE, Reason.MAINTENANCE)
-# Why the server refuses runs that send their files, and what to do about it (qa run, start_run(), qa upload)
+# Why the server refuses runs that send their files (fix: UPLOAD_FIX)...
 UPLOAD_REFUSALS = (Reason.UPLOADS_DISABLED, Reason.UPLOADS_UNSUPPORTED_PROJECT, Reason.INVALID_RUN)
+# ...or runs that say where they saved them, to a server without a storage shared with runs (storage.shared_folders).
+# qa run, qa batch, start_run() and qa upload say it with what to do (storage_fix); in CI, `qa` fails
+STORAGE_REFUSALS = (*UPLOAD_REFUSALS, Reason.NO_SHARED_STORAGE)
 # Why the server takes no more file of a run: the uploader stops asking (qaboard/upload.py)
 RUN_FILES_REFUSALS = (Reason.UPLOADS_DISABLED, Reason.NOT_UPLOADED, Reason.NOT_RUNNING, Reason.PROXY_MISCONFIGURED, Reason.QUOTA_EXCEEDED)
 # Why the server has no artifacts of a commit to give (qaboard/commit_artifacts.py): none to fetch, not an error
 NO_ARTIFACTS = (Reason.NOT_UPLOADED, Reason.DELETED, Reason.UNKNOWN_COMMIT)
 UPLOAD_FIX = ("Set `storage` in qaboard.yaml (or QA_STORAGE) to a folder the server reads too, or ask its administrators to accept files (QABOARD_UPLOAD_ROOT). "
               "If your organization has a site package (qaboard-site-...), install it: it says where results are saved.")
+
+
+# What qa says of a no_shared_storage refusal: the server's error ends with a fix too (backend/storage.py
+# NO_SHARED_FOLDERS), that storage_fix says more precisely. Not two fixes one after the other
+NO_SHARED_STORAGE_WHY = "This QA-Board server has no storage shared with runs: they send it their files."
+
+
+def storage_refusal(reason: str | None, error: str | None) -> str | None:
+  """The server's `error` of a refusal in STORAGE_REFUSALS, without a fix: storage_fix says it after"""
+  return NO_SHARED_STORAGE_WHY if reason == Reason.NO_SHARED_STORAGE else error
+
+
+def storage_fix(reason: str | None, environ=None) -> str | None:
+  """What to do about a refusal in STORAGE_REFUSALS: where the project saves its runs (qaboard.yaml or QA_STORAGE)"""
+  if reason in UPLOAD_REFUSALS:
+    return UPLOAD_FIX
+  if reason != Reason.NO_SHARED_STORAGE:
+    return None
+  environ = os.environ if environ is None else environ
+  qa_storage = environ.get('QA_STORAGE')
+  if qa_storage and not is_upload_storage(qa_storage):
+    # it wins over qaboard.yaml
+    return "Unset QA_STORAGE, or set QA_STORAGE=upload: runs then send their files to the server."
+  # `storage: upload` wins over a storage the site's settings name, where removing `storage` doesn't
+  return "Set `storage: upload` in qaboard.yaml (or QA_STORAGE=upload): runs then send their files to the server."
 
 
 def namespace_for(project_config: dict, environ=None) -> str | None:

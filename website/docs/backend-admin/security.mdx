@@ -56,7 +56,7 @@ without a sign-in method anyone can join (GitHub, Google...); the limit per addr
 | `namespaces.create` | `admins` | `anyone` lets the first to ask claim a top-level name, e.g. your organization's. Create your organizations' namespaces before you open sign-up: personal namespaces still go to whoever signs in with that user name ([who creates projects](/docs/backend-admin/project-access#who-creates-projects)). |
 | `projects.hide_from_outsiders` | on | Off, refusals tell outsiders which projects exist, and name their owners. |
 | `users.directory` | `shared` | `everyone` lets any signed-in user list the server's users, and find an organization's people by their email domain ([servers shared by several organizations](/docs/backend-admin/project-access#servers-shared-by-several-organizations)). |
-| `api.hide_integer_ids` | on | Integer ids tell how many runs, users and projects the server has, and how fast they grow. Older `qa` are refused once it's on: upgrade them first. |
+| `api.hide_integer_ids` | on | Integer ids tell how many runs, users and projects the server has, and how fast they grow. Older `qa` can't read the answers once it's on (1.2.0 and older fail): upgrade them to 2.0.0 or later first. |
 | `inputs.shared_by` | `namespace` | `server` shares an input's metadata and runs with every project that names the same path. It can't change once the server has inputs: choose it when you set up the server ([who shares inputs](/docs/backend-admin/project-access#who-shares-inputs)). |
 | `storage.others_visible_to` | `members` (the default) | `signed_in` shows who stores what in a project to everyone who can see it. |
 
@@ -97,7 +97,7 @@ These only come from the backend's environment: change them where you deploy it.
 |---|---|---|
 | `QABOARD_TUNING_RUNNER` | unset, `kubernetes` or `lsf` | With `local` or `celery`, batches started from the web app run the projects' code in the server's container: anyone who can send a project's artifacts or start its batches runs code with what the server reads ([runners](/docs/backend-admin/runners#security)). |
 | `QABOARD_SANDBOX_HTML` | on (unset) | Off, a run's HTML or SVG report runs its scripts as whoever opens it, admins included ([HTML reports](/docs/viewers#html-reports)). |
-| A host for users' files | a host of its own, on another domain (not available yet) | Users' files are served from your server's address: whoever can send results uploads an HTML page, e.g. a fake sign-in form, and links to it with your domain ([users' files](#users-files)). Not needed when every new account waits for an admin. |
+| `QABOARD_FILES_URL` | hosts of their own for users' files, on another domain | Users' files are served from your server's address: whoever can send results uploads an HTML page, e.g. a fake sign-in form, and links to it with your domain ([users' files](#users-files)). Not needed when every new account waits for an admin. |
 | `QABOARD_URL` | `https://...` | Over plain HTTP, passwords, sessions and tokens cross the network readable, and session cookies aren't marked Secure. |
 | `QABOARD_FILES_*` | requests per second, downloads at once and bytes per second of each download, e.g. `20`, `8` and `2m` | Off, one client downloads runs' files and images as fast and as often as the server sends them: a loop runs up the bandwidth bill and slows the server down for everyone. The proxy reads them: set them for the proxy and the backend, and `QABOARD_TRUSTED_PROXY_HOPS` behind a load balancer ([limits per client](/docs/backend-admin/deployment#limits-per-client)). |
 | `QABOARD_METRICS` | off, or with `QABOARD_METRICS_TOKEN` | `/metrics`, on the backend's own port, tells request rates, projects' names and jobs to whoever reaches it ([who can read them](/docs/backend-admin/monitoring#who-can-read-them)). |
@@ -122,6 +122,7 @@ What QA-Board does today:
   link is QA-Board's own issue tracker.
 
 What we recommend on servers open beyond a trusted team:
+- Give users' files [hosts of their own](#files-host), on another domain.
 - Set the **Support link**, and take reported files down by deleting their run.
 - Keep `QABOARD_SANDBOX_HTML` and `QABOARD_FRAME_HTML` on.
 - Let new accounts wait for an admin (`auth.access_policy` `approval`), or limit sign-ups
@@ -129,10 +130,46 @@ What we recommend on servers open beyond a trusted team:
 - Watch your domain in [Google Search Console](https://search.google.com/search-console) to hear about phishing
   reports early.
 
-**Next: a host of its own for users' files.** Like GitHub serves users' content from other domains than github.com,
-QA-Board will serve the storage from a host you choose, on another registrable domain, so that what users upload never
-has your server's domain. It isn't available yet: the plan is in
-[*docs/design/user-content-host.md*](https://github.com/Samsung/qaboard/blob/master/docs/design/user-content-host.md).
+### Hosts of their own for users' files {/* #files-host */}
+Like GitHub serves what users upload from other domains than github.com, QA-Board can serve users' files from a domain
+you choose, with a host per project: for a server at `https://qaboard.example.com` and `https://files.example.net`,
+a project's files are at `https://<label>.files.example.net/s/...`. What users upload never opens on your server's
+address, a blocklist that flags one of their files flags that other domain only, and a page of one project can't
+read another project's files with the browser of whoever opens it. [Set it up](/docs/backend-admin/deployment#files-host)
+with a wildcard DNS record, a wildcard TLS certificate and `QABOARD_FILES_URL`.
+
+Pick **another registrable domain**, not a subdomain of your server's: `files.qaboard.example.com` shares the
+reputation of `example.com` on blocklists, and its pages could set cookies for your server. **Admin → Security** warns
+about it. On an intranet, a name in another internal zone is enough.
+
+What changes for people:
+- **Files opened in a tab open on their project's host**: reports, PDFs, images, logs. Their pages run as they are,
+  scripts included, in an origin of that project only. The web app's frames, what its viewers fetch, `qa`, scripts
+  with a token and `?download` links read from your server's address as before.
+- **Links don't expire, and QA-Board's stay the ones to share**: links to the server's own URLs (`/s/...`) redirect to
+  the file's host. The first time someone opens a private file of a project there, their browser goes through
+  QA-Board, which asks them to sign in if needed and checks they can read the file; the project's host then keeps
+  them signed in with a cookie of its own, for a week at most, renewed while they use it. Links copied from a
+  project's host work too: whoever opens them goes through QA-Board the same way.
+- **Signing out of QA-Board signs out of the files hosts**: their cookie belongs to the person's QA-Board session.
+  Signing out, a session an admin ended, or one that expired ends it at the next request.
+- **Who loses access can't read anymore**: each request checks that the person signed in on the host can still read
+  the file. The hosts never see QA-Board's session or tokens, and serve nothing else: no web app, no API.
+- **Caches**: files read with someone's credentials (a session, a token, a files host's cookie) are sent with
+  `Cache-Control: private, no-cache`, only for their browser; public files with `no-cache`.
+
+#### Scripts and API clients {/* #files-host-api */}
+Nothing changes for them:
+- `output_dir_url` and the other `*_url` fields stay paths on your server's address (`/s/...`).
+- Requests with `Authorization: Bearer ...` or `?token=` are answered on your server's address, never redirected.
+  So are requests without `Sec-Fetch-*` headers (curl, scripts, `qa`), except for pages and PDFs without a token.
+- Files in projects' buckets are relayed by the server, never a bucket's URL, except large `?download` links from
+  buckets whose owners turned on direct downloads.
+- Only requests without a token for a public page or PDF (`.html`, `.svg`, `.xml`, `.pdf`...) get a 302 to the
+  project's host: with curl, add `-L`.
+
+With `QABOARD_FILES_URL` unset, the default, nothing changes. On an intranet, the files hosts need an internal
+wildcard DNS record and a wildcard certificate from your internal CA, like the server's.
 
 ## Internet-facing servers {/* #internet-facing-servers */}
 Beyond the settings, what to do around the server:

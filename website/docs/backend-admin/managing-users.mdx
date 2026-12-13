@@ -16,7 +16,9 @@ Admins see **Admin** in the user menu, at `/admin`:
   [Usage analytics](/docs/backend-admin/usage-analytics)).
 - **Users**: search them, see when they last signed in and their tokens, disable accounts, make admins, approve
   the users who [wait for an admin](/docs/backend-admin/sign-in#decide-who-gets-an-account).
-  A disabled user's sessions and tokens stop working at their next request.
+  A disabled user's sessions and tokens stop working at their next request. Filtered on **Pending** or **Email not
+  confirmed**, **Delete these** deletes the accounts listed (with the search), e.g. after a
+  [flood of sign-ups](/docs/backend-admin/sign-in#limit-sign-ups): accounts that never got in, never admins.
 - **Groups**: groups of users, filled by hand or from your directory, and their roles on projects (see
   [Project access and roles](/docs/backend-admin/project-access#groups)).
 - **Access requests**: users who asked for access to a project.
@@ -49,8 +51,10 @@ Until the setup is done, nobody can sign up for a local account: the first accou
 the admin adds people in **Admin → Users** (see [Local accounts](#local-accounts)), connects
 [single sign-on or LDAP](/docs/backend-admin/sign-in), and the **Overview** says what to look at next. The setup page
 closes as soon as the server has an account: from then on, admins come from the ways below. Creating the first admin
-also saves [safer settings for new servers](/docs/backend-admin/settings#new-servers): the image proxy checks
-certificates, and data folders need `QABOARD_DATA_ROOTS`.
+also saves [safer settings for new servers](/docs/backend-admin/settings#new-servers): among them, people who can't
+see a project don't learn whether it exists, and the member pickers don't list everyone. The page asks who uses the
+server: answer **several organizations, or anyone on the internet** and projects are private, each namespace's inputs
+its own, and runs send their files ([what each answer saves](/docs/backend-admin/settings#new-servers)).
 
 <details>
 <summary>Automated installs: create the first admin from the environment</summary>
@@ -61,6 +65,7 @@ certificates, and data folders need `QABOARD_DATA_ROOTS`.
 | `QABOARD_ADMIN_PASSWORD_FILE` | The same, read from a file, e.g. a Docker or Kubernetes secret. |
 | `QABOARD_ADMIN_USER` | The admin's user name, by default `admin`. If a user with this name exists and isn't an admin, nothing happens: it never takes over an account. |
 | `QABOARD_SETUP_TOKEN` | Your own setup token. By default, it's derived from `SECRET_KEY`: all the replicas agree on it. |
+| `QABOARD_SETUP_PROFILE` | Who uses the server: `one-organization` (default) or `several-organizations` ([what each saves](/docs/backend-admin/settings#new-servers)). The setup page's answer by default, and `QABOARD_ADMIN_PASSWORD`'s. Any other value: `QABOARD_ADMIN_PASSWORD` creates no admin and says why in the logs. |
 | `QABOARD_SETUP` | `off` turns the setup page off: admins then come from `QABOARD_ADMINS` or `qaboard-admin create-admin`. |
 
 </details>
@@ -271,7 +276,7 @@ environment, so QA-Board refuses to start them. Start those batches from CI or a
 
 ## Jenkins jobs started without a token
 The server starts Jenkins builds with its own Jenkins credentials (`JENKINS_AUTH`). Callers without a token, like
-`qa`'s Windows runner or scripts that call `/api/v1/jenkins/build/trigger`, can only start the jobs listed in a
+the `windows` runner of a site package or scripts that call `/api/v1/jenkins/build/trigger`, can only start the jobs listed in a
 project's *qaboard.yaml* (`runners.jenkins.build_url`, or a Jenkins integration). Other jobs need a token with the
 `act` scope (or `ingest`, with the project), see [Starting other runs](/docs/http-api#act).
 
@@ -424,7 +429,7 @@ nginx serves the output and artifacts files under `/s/`, and by default anyone w
 
 In both cases, nginx must ask the backend before sending files. The default configuration does (and the helm chart, `proxy.restrictFiles: true`); in your own, add `include snippets/qaboard-files-auth.conf;` to **all** the `/s/` locations, `include snippets/qaboard-iiif-auth.conf;` to the image server's (`/iiif/`), and `include snippets/qaboard-files-server.conf;` to its `server` block. Without the latter, nginx refuses to serve those files rather than serve them unchecked. Files can be reached from several locations through symlinks: the backend checks where links lead, but only for the locations that ask it.
 
-In the [file browser](../user-guide/files.mdx), users who are not signed in see **Sign in to see these files**, others **You don't have access**. Scripts can authenticate with an API token: `curl -H "Authorization: Bearer <token>" https://qaboard/s/...`
+In the [file browser](../user-guide/files.mdx), users who are not signed in see **Sign in to see these files**, others **You don't have access**. With `projects.hide_from_outsiders`, the files of projects they can't see answer like files that don't exist ([servers shared by several organizations](/docs/backend-admin/project-access#servers-shared-by-several-organizations)). Scripts can authenticate with an API token: `curl -H "Authorization: Bearer <token>" https://qaboard/s/...`
 
 ### Restricted projects
 The `projects` restricted in `users_restrict.yml` also restrict their files: the outputs and artifacts folders from the projects' `storage` in *qaboard.yaml*. If needed, you can also restrict other folders under `paths`, with the same rules as projects:

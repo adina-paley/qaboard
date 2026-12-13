@@ -42,6 +42,12 @@ details: a new action needs no frontend change. Docs: `website/docs/backend-admi
   `Output.output_dir` or `locations.local_path`.
 - **Uploads**: runs without a shared storage send their files to the one folder the server keeps for that,
   `QABOARD_UPLOAD_ROOT` (`backend/uploads.py`). Client side: `qaboard/CLAUDE.md`.
+- **Shared storage or not**: `storage.shared_paths()` (`backend/storage.py`) is sent in /api/v1/config's `storage`:
+  anything that gives people a server path, or writes a folder for them, checks it (root `CLAUDE.md`, "Change together").
+  Where people export follows from it (`export_destinations.offered()`, /api/v1/config's `exports`): folders where
+  shared, zips elsewhere, buckets and team machines only when admins list them (`storage.export_destinations`). An
+  endpoint that makes exports refuses the others (`refused_offer`). People's Windows paths go through
+  `api/export_files.py` `chosen_folder` (quotes, shares in any case, a clear refusal for shares the server doesn't map).
 - **Buckets**: a project's owners connect an S3 bucket (Admin → Storage); the server keeps each run's index, the
   big files go to the bucket with URLs the server signs, and are read back through nginx (`backend/buckets.py`,
   `bucket_files.py`, `outputs.storage_url`). Code that reads a run's files by path must go through `readable_file`
@@ -70,6 +76,8 @@ details: a new action needs no frontend change. Docs: `website/docs/backend-admi
   (`mark_runs_from_code`, called when such runs arrive).
 - **Local changes**: the server caps `runs.local_changes` and keeps only known fields (`backend/local_changes.py`).
 - **Reference branch**: `backend/reference_branch.py`, kept in sync with the web app and `qa` (root `CLAUDE.md`).
+- **Exports agents write**: `api/export_agents.py` and `export_agents.py` answer `qaboard/export_agent.py` (root `CLAUDE.md`).
+  A new export destination is a module of `export_destinations/`: nothing else branches on its name.
 - Refusal codes are `qaboard/conventions.py` `Reason`, shared with `qa`. `tests/test_active_run.py` (repo root) fakes
   these endpoints: change it with them.
 - Design and decisions: `docs/design/ingest-upload-sdk.md`; limits: `docs/warts.md` (Backend, Uploads).
@@ -81,11 +89,12 @@ details: a new action needs no frontend change. Docs: `website/docs/backend-admi
 - Commit artifacts sent with `qa save-artifacts`: `backend/api/commit_artifacts.py`. They belong to who sent them
   (`claim_artifacts`): owners and service accounts replace anyone's, a developer only their own (`sender_trust.py`,
   which also says who changes the project's configuration from its reference branch: `models/CiCommit.py`). Batches started from them get a
-  token of the user that only changes that batch: `tokens.mint_for_batch`, `batch_allows` in `backend/tokens.py`,
-  `actor.BATCH_TOKEN_ENDPOINTS`.
+  token of the user that only changes that batch (a redo's: its runs) and reads what its runs need:
+  `tokens.mint_for_batch`, `batch_allows`, `run_allowed` in `backend/tokens.py`, `actor.BATCH_TOKEN_ENDPOINTS` and
+  `BATCH_TOKEN_READS` (an endpoint `qa` or the SDK reads from a batch's runs goes there).
 - **Agents** (`backend/agents.py`, `api/agents.py`, `models/BatchRequest.py`): a team's `qa agent run` claims the
   batches people start in its projects and runs them on its machine: all of them on servers without
-  `QABOARD_TUNING_RUNNER`, those that ask on the others (`run_on: agent` or `agent:<name>`, `agents.wanted`). Redo goes to them too (`redo.redo_with_agent`); requests carry the batches files kept in QA-Board (`batches_files_of`), and agents fetch a commit's artifacts with `GET .../artifacts?shared=1` (also from a shared storage); an agent that isn't the one to run a request gives it back (`agents.decline`). An agent's token is a service account's with the `agent` scope alone, refused everywhere but
+  `QABOARD_TUNING_RUNNER`, those that ask on the others (`run_on: agent` or `agent:<name>`, `agents.wanted`). Redo goes to them too (`redo.redo_with_agent`); requests carry the batches files kept in QA-Board (`batches_files_of`), and agents fetch a commit's artifacts with `GET .../artifacts?shared=1` (also from a shared storage); an agent that isn't the one to run a request gives it back (`agents.decline`). An agent's token is a service account's (a developer where it runs batches: `agents.AGENT_PERMISSION`) with the `agent` scope alone, refused everywhere but
   `actor.AGENT_ENDPOINTS`. We send agents data only (commit, batch names, label, tuning values): they trust their
   own checkout. When none is online, a CI workflow the project's owners set is started to be the agent
   (`agent_dispatch.py`: GitHub `workflow_dispatch`, no inputs, the project's token encrypted or the server's with

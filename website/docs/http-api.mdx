@@ -197,6 +197,9 @@ curl -H "Authorization: Bearer $QABOARD_TOKEN" -O \
   "$QABOARD_URL/s/mnt/qaboard/kitefin/detector/outputs/7622c337/default/slices-indoor/detections.json"
 ```
 
+On servers that serve users' files from hosts of their own (`QABOARD_FILES_URL`), these URLs and requests with a
+token stay on your server's address: nothing changes for scripts ([details](/docs/backend-admin/security#files-host-api)).
+
 On the machines that mount the storage, the same file is at the path after `/s`:
 `/mnt/qaboard/kitefin/detector/...`. Read it there instead of downloading large files.
 

@@ -50,7 +50,8 @@ Harmless for other sites (it only triggers on SIRC project names, paths or files
 - The baseline migration is empty: a new database can't be built by `alembic upgrade head`. The app creates the
   tables when it's imported (`Base.metadata.create_all`), and `migrate.sh` stamps a new database (no data, no version)
   at the head. A database with data but no version makes `migrate.sh` fail: stamp it by hand at the migration it has.
-- PostgreSQL 12 is EOL (Nov 2024). Upgrade with dump/restore, e.g. when moving to kubernetes (CloudNativePG uses 16).
+- PostgreSQL 12 is EOL (Nov 2024). docker-compose.yml defaults to 19 since December 2026; SIRC's production and staging,
+  and DSK, pin 12 (`QABOARD_POSTGRES_VERSION`) until their dump/restore upgrade (deployments/sirc/runbooks/database.md).
 - Deploys need docker compose ≥ 2.24 on the hosts and on the GitLab runner (`${VAR:+...}` interpolation,
   `pull --policy`). SIRC's hosts run Docker Engine 24 (API 1.43): fine, but not healthcheck `start_interval`.
 - With docker compose, nginx is restarted (~1s of refused connections) when the *proxy image* changes.

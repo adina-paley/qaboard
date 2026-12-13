@@ -163,25 +163,35 @@ it('links the overview item to the page', async () => {
 
 it("highlights that users' files are served from the server's address, where people you don't know upload them", async () => {
   const files_host = check({ id: 'files_host', kind: 'environment', key: 'QABOARD_FILES_URL', label: "A host for users' files",
-    current: "The web app's host", recommended_text: 'A host of its own, on another domain (not available yet)',
-    docs: '/docs/backend-admin/security#users-files', note: 'Not available yet.' });
+    current: "The web app's host", recommended_text: 'Hosts of their own, on another domain',
+    docs: '/docs/backend-admin/security#users-files', note: 'Meanwhile, they are sandboxed.' });
   checks = [...initial(), files_host];
   mockApi();
   const { unmount } = renderPage();
   const callout = (await screen.findByText("People's files are served from this server's address")).closest('.bp6-callout');
-  expect(within(callout).getByText(/isn't\s+available yet/)).toBeInTheDocument();
+  expect(within(callout).getByText(/hosts of their own, on another domain/)).toBeInTheDocument();
   // where people report them, until admins set it
   expect(within(callout).getByRole('link', { name: 'Support link' })).toHaveAttribute('href', expect.stringContaining('web.support_url'));
-  expect(within(callout).getByRole('link', { name: 'What to do meanwhile' })).toHaveAttribute('href', '/docs/backend-admin/security#users-files');
+  expect(within(callout).getByRole('link', { name: 'How to set it up' })).toHaveAttribute('href', '/docs/backend-admin/security#users-files');
   unmount();
   const second = renderPage({ report_url: 'mailto:admins@example.com' });
   const set = (await screen.findByText("People's files are served from this server's address")).closest('.bp6-callout');
   expect(within(set).queryByRole('link', { name: 'Support link' })).toBeNull();
   expect(within(set).getByText(/with a link to report it/)).toBeInTheDocument();
   second.unmount();
-  // not where only people you let in upload files
-  checks = [...initial(), { ...files_host, ok: true, not_needed: 'New accounts wait for an admin.' }];
-  renderPage();
-  await screen.findByText(/defaults suit trusted teams/);
-  expect(screen.queryByText("People's files are served from this server's address")).toBeNull();
+  // a host on QA-Board's own domain: what the check says
+  checks = [...initial(), { ...files_host, set: true, current: 'https://files.qaboard.example.com', note: 'On the same domain as QA-Board (example.com).' }];
+  const third = renderPage();
+  const same = (await screen.findByText("People's files need hosts on another domain")).closest('.bp6-callout');
+  expect(within(same).getByText('On the same domain as QA-Board (example.com).')).toBeInTheDocument();
+  third.unmount();
+  // not where only people you let in upload files, nor with hosts of their own
+  for (const fine of [{ ok: true, not_needed: 'New accounts wait for an admin.' }, { ok: true, set: true, current: 'https://qaboard-files.example.net' }]) {
+    checks = [...initial(), { ...files_host, ...fine }];
+    const page = renderPage();
+    await screen.findByText(/defaults suit trusted teams/);
+    expect(screen.queryByText("People's files are served from this server's address")).toBeNull();
+    expect(screen.queryByText("People's files need hosts on another domain")).toBeNull();
+    page.unmount();
+  }
 });

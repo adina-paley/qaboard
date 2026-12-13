@@ -98,9 +98,9 @@ What the server does with the bridge:
 - **Stop**: `bkill` on the batch's jobs, including the workers of Dask batches.
 
 :::caution[Test the template by hand]
-The commands QA-Board puts in `{bsub_command}` have quotes and here-documents: check that they reach the bridge
-host unchanged, e.g. by running the template with `bjobs -w` in place of `{bsub_command}` from the backend's
-container.
+The commands QA-Board puts in `{bsub_command}` have quotes and here-documents: keep `{bsub_command}` in quotes in the
+template, as above, so that they reach the bridge host unchanged (`qa` escapes them for those quotes), and check it by
+running the template with `bjobs -w` in place of `{bsub_command}` from the backend's container.
 :::
 
 ## On Kubernetes {/* #kubernetes */}
@@ -278,7 +278,7 @@ pending runs as failed:
 | `celery` | Revokes the batch's tasks: workers drop those that wait, and stop those that run with what they started | The broker in `CELERY_BROKER_URL`, and workers with Celery 5.3 or later. Batches sent to another broker, e.g. a team's virtual host, go on |
 | `local`, `qa batch` started by the server | Stops `qa batch` and the runs it started on the server | Several replicas of the backend: the replica that started it. The others say where it runs |
 | `local`, from a terminal or the CI | Nothing: the runs go on where they run | |
-| `windows` | Nothing | |
+| A site package's runner, e.g. `windows` | Nothing: the server only stops the runs of QA-Board's runners | |
 
 With `QABOARD_TUNING_RUNNER=celery`, the server stops both: its `qa batch`, and the tasks it sent.
 

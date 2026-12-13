@@ -476,6 +476,18 @@ def test_sign_in_upgrades_old_password_hashes(auth, dummy_app, monkeypatch):
     assert user.password == new_hash
 
 
+def test_sign_in_of_users_without_password_fails(auth, dummy_app, monkeypatch):
+  """Accounts made by LDAP, SSO or invitations have no password hash: signing in with a password fails, without an error"""
+  monkeypatch.setattr(auth, "is_login_restricted", False)
+  user = SimpleNamespace(user_name="arthurf", kind="human", password=None, id=1, full_name=None, email=None, data={})
+  monkeypatch.setattr(auth, "User", MagicMock())
+  auth.User.query.filter_by.return_value.one_or_none.return_value = user
+  with dummy_app.test_request_context("/api/v1/user/auth/", method="POST"):
+    info = auth.auth_local("arthurf", "password")
+  assert not info["login_success"]
+  assert info["error"] == "invalid-password"
+
+
 # ==========================================
 # Endpoints that change things need a logged-in user
 # ==========================================
@@ -515,11 +527,14 @@ UNAUTHENTICATED_ENDPOINTS = {
   # agents ask for the batches to run and report on them: only with an agent's token (api/agents.py agent_token),
   # which does nothing else (actor.AGENT_ENDPOINTS)
   ("agents.py", "agent_claim"), ("agents.py", "agent_report"),
+  # and on the exports they claimed (api/export_agents.py): the report with the agent's token; the plan and its report's
+  # files only with the claim's token (actor.EXPORT_TOKEN_ENDPOINTS), for its export while the agent writes it (claimed)
+  ("export_agents.py", "agent_export_report"), ("export_agents.py", "agent_export_plan"), ("export_agents.py", "agent_export_report_files"),
   # and their files sent in parts: more URLs, completing, dropping them. The same token and checks, and the upload
   # must be one the plan made for that run, file and size (buckets.parts_token)
   ("outputs.py", "plan_upload_parts"), ("outputs.py", "complete_upload_parts"), ("outputs.py", "abort_upload_parts"),
-  # run.log_artifact() lists a run's files again (derived data): any signed-in user who can read the project, checked
-  # in the endpoint, with a token of any scope; batch tokens only for their batch's runs (output_batch_token_limits)
+  # run.log_artifact() lists a run's files again and saves them: who sends results to the project (runs.ingest),
+  # checked in the endpoint; batch tokens only for their batch's runs (output_batch_token_limits)
   ("outputs.py", "refresh_output_manifest"),
   # `qa save-artifacts` without a shared storage sends a commit's artifacts (api/commit_artifacts.py): the same token,
   # always, into a folder the server chooses for a commit it already knows
@@ -1703,13 +1718,18 @@ def test_responses_say_browsers_must_not_guess_their_type(dummy_app):
 
 
 def test_batch_tokens_only_change_what_batches_send():
-  """The endpoints batch tokens can call to change something (actor.BATCH_TOKEN_ENDPOINTS) exist: a typo would refuse them"""
-  from backend.actor import BATCH_TOKEN_ENDPOINTS
+  """
+  The endpoints batch tokens can call to change something (actor.BATCH_TOKEN_ENDPOINTS), and to read
+  (BATCH_TOKEN_READS), exist: a typo would refuse them
+  """
+  from backend.actor import BATCH_TOKEN_ENDPOINTS, BATCH_TOKEN_READS
   api = Path(__file__).parent.parent / "backend" / "api"
   defined = {node.name for f in api.glob("*.py") for node in ast.parse(f.read_text()).body if isinstance(node, ast.FunctionDef)}
-  assert sorted(BATCH_TOKEN_ENDPOINTS - defined) == []
-  # what `qa save-artifacts` sends isn't for them, nor what users start or delete
-  assert not BATCH_TOKEN_ENDPOINTS & {"upload_commit_artifact", "plan_commit_artifacts", "start_tuning", "redo_batch", "stop_batch", "delete_batch", "request_project_access"}
+  assert sorted((BATCH_TOKEN_ENDPOINTS | BATCH_TOKEN_READS) - defined) == []
+  # what `qa save-artifacts` sends isn't for them (the commit, its artifacts), nor what users start or delete
+  assert not BATCH_TOKEN_ENDPOINTS & {"api_ci_commit", "upload_commit_artifact", "plan_commit_artifacts", "start_tuning", "redo_batch", "stop_batch", "delete_batch", "request_project_access"}
+  # nor what their user reads elsewhere, and the project's settings and members
+  assert not BATCH_TOKEN_READS & {"list_tokens", "my_sessions", "list_my_apps", "my_audit_events", "get_projects", "project_settings", "project_audit", "directory", "proxy_gitlab"}
 
 
 def test_auth_module_defines_each_name_once():
@@ -1732,6 +1752,10 @@ PROJECT_CHECKS = {
   "dispatch_owner",
   # who sends a commit's artifacts (api/commit_artifacts.py): is_authorized_user, then ingest_access with a token
   "check_sender",
+  # exports to a folder and as a zip (api/export_files.py, export_zip.py): require_project_access, then check_runs_access
+  "read_request",
+  # exports made later, and those agents write (api/export_agents.py): read_request again, as who asked (export_jobs.plan_again)
+  "plan_again",
   "get_milestone", "get_collection", "resolved", "managed_account", "check_read_access", "readable_file", "_video_path", "input_path", "github_workflow", "gitlab_project", "jenkins_trigger_access",
 }
 UNCHECKED_PROJECT_ROUTES = {
@@ -1769,6 +1793,8 @@ UNCHECKED_PROJECT_ROUTES = {
   ("ci_trust.py", "token_exchange"),
   # it reads no project: whether a token can send results at all, before nginx receives a file
   ("outputs.py", "authorize_upload"),
+  # it reads no project: whether the user name is reserved (projects.is_reserved)
+  ("auth.py", "signup"),
   # login_required checks ?project=, the only project it reads
   ("tuning.py", "check_tuning"), ("integrations.py", "proxy_webook"),
 }
@@ -1786,3 +1812,16 @@ def test_routes_that_touch_projects_check_access():
     if not calls & PROJECT_CHECKS and (path.name, node.name) not in UNCHECKED_PROJECT_ROUTES:
       missing.append(f"{path.name}:{node.name}")
   assert not missing, f"These routes touch projects without checking access (backend/access/): {missing}"
+
+
+@pytest.mark.parametrize("headers, same_origin", [
+  ({"Sec-Fetch-Site": "same-origin"}, True),
+  ({"Sec-Fetch-Site": "cross-site"}, False),
+  ({}, False),
+  # Safari, from an opaque origin: the worker that runs the tuning form's code, sandboxed frames
+  ({"Sec-Fetch-Site": "same-origin", "Origin": "null"}, False),
+])
+def test_same_origin_is_not_an_opaque_origin(dummy_app, headers, same_origin):
+  from backend.actor import is_same_origin
+  with dummy_app.test_request_context("/api/v1/export", headers=headers):
+    assert is_same_origin() is same_origin

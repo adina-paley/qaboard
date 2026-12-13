@@ -227,13 +227,13 @@ def test_the_servers_environment(no_database, monkeypatch):
 
 
 def test_users_files_on_a_host_of_their_own(no_database, monkeypatch):
-  """Not available yet: recommended where people you don't know upload files, else not needed"""
+  """Recommended where people you don't know upload files, else not needed"""
   monkeypatch.delenv('QABOARD_FILES_URL', raising=False)
   # LOCAL sign-in, "open": anyone signs up and sends results
   check = by_id(security_review.review())["files_host"]
   assert check["kind"] == "environment" and check["severity"] == "medium" and check["ok"] is False
   assert check["not_needed"] is None and check["can_apply"] is False and check["source"] == "default"
-  assert "Not available yet" in check["note"] and "QABOARD_FRAME_HTML" in check["note"]
+  assert "QABOARD_FRAME_HTML" in check["note"]
   assert check["docs"] == "/docs/backend-admin/security#users-files"
   # every new account waits for an admin
   no_database['auth.access_policy'] = 'approval'
@@ -242,6 +242,29 @@ def test_users_files_on_a_host_of_their_own(no_database, monkeypatch):
   # unless anyone sends results without an account
   no_database['ingest.auth'] = 'warn'
   assert by_id(security_review.review())["files_host"]["ok"] is False
+
+
+def test_users_files_host_on_another_domain(no_database, monkeypatch):
+  """QABOARD_FILES_URL: as recommended on another domain than QA-Board's, not on a subdomain of it"""
+  monkeypatch.setenv('QABOARD_URL', 'https://qaboard.example.com')
+  monkeypatch.setenv('QABOARD_FILES_URL', 'https://qaboard-files.example.net/')
+  check = by_id(security_review.review())["files_host"]
+  assert check["ok"] is True and check["current"] == "https://qaboard-files.example.net" and check["source"] == "env"
+  monkeypatch.setenv('QABOARD_FILES_URL', 'https://files.qaboard.example.com')
+  check = by_id(security_review.review())["files_host"]
+  assert check["ok"] is False and "example.com" in check["note"] and "another domain" in check["note"]
+  # an apex domain of its own as the base (projects' hosts one level under it), but not QA-Board's own
+  monkeypatch.setenv('QABOARD_FILES_URL', 'https://qaboard-files.example')
+  assert by_id(security_review.review())["files_host"]["ok"] is True
+  monkeypatch.setenv('QABOARD_FILES_URL', 'https://example.com')
+  assert by_id(security_review.review())["files_host"]["ok"] is False
+  # under a public suffix of two labels
+  monkeypatch.setenv('QABOARD_URL', 'https://qaboard.example.co.uk')
+  monkeypatch.setenv('QABOARD_FILES_URL', 'https://files.other.co.uk')
+  assert by_id(security_review.review())["files_host"]["ok"] is True
+  monkeypatch.setenv('QABOARD_FILES_URL', 'qaboard-files.example.net')
+  check = by_id(security_review.review())["files_host"]
+  assert check["ok"] is False and "Not a URL" in check["note"]
 
 
 def test_the_proxys_limits_per_client(no_database, monkeypatch):

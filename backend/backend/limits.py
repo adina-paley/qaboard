@@ -99,7 +99,7 @@ def seconds_to_tomorrow(now=None) -> int:
 
 # What nginx asks before it serves a file, an image or takes an upload, and what clients poll to know the server:
 # a page of images is hundreds of them
-UNCOUNTED_PATHS = ('/api/v1/files/authorize', '/api/v1/files/object', '/api/v1/admin/authorize', '/api/v1/admin/pgadmin/authorize',
+UNCOUNTED_PATHS = ('/api/v1/files/authorize', '/api/v1/files/object', '/api/v1/files/open', '/api/v1/admin/authorize', '/api/v1/admin/pgadmin/authorize',
                    '/api/v1/uploads/authorize', '/api/v1/health', '/api/v1/config')
 
 
@@ -119,6 +119,10 @@ def person_limit(user, name: str) -> Optional[int]:
 def request_refusal(actor, path: str, address):
   """Counts an API request of who calls. None, or the 429 response when they are over limits.requests_per_minute."""
   if path.rstrip('/') in UNCOUNTED_PATHS:
+    return None
+  # an agent fetching the files of an export it claimed, file after file: the export was counted when it was asked
+  from .tokens import is_export_token
+  if is_export_token(getattr(actor, 'token', None)):
     return None
   user = getattr(actor, 'user', None)
   if user is not None and getattr(actor, 'is_admin', False):

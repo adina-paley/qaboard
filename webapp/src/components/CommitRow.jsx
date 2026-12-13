@@ -28,17 +28,20 @@ import { format, shortId, pretty_label, metric_info, is_placeholder_commit } fro
 import { commit_url as git_commit_url } from "../git"
 import { milestones_of, milestone_name } from '../milestones/api'
 import { useMilestones } from '../milestones/hooks'
-import { copyDirectory } from './logs/DirectoryActions'
+import { CopyFolderMenuItems } from './logs/DirectoryActions'
 import { copyWithToast } from '../utils/clipboard'
-import { hasPathMappings } from '../utils/paths'
 import { toaster } from "../toaster";
 import { headlineAggregate } from "../metricGroups";
 
+// The results go under the message when they don't fit next to it (phones)
 const CommitDetails = styled.div`
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
+  gap: 6px 0;
   flex-grow: 1;
+  min-width: 0;
   padding-left: 10px;
 `;
 
@@ -65,6 +68,8 @@ const MessageBody = styled.div`
 `;
 
 const CommitContent = styled.div`
+  flex: 1 1 260px;
+  min-width: 0;
   padding-right: 10px;
   max-width: 750px;
 `;
@@ -366,8 +371,7 @@ const CommitMenu = ({ commit, project, project_data = {}, style }) => {
     <LazyPopover
       placement="bottom"
       content={<Menu>
-        {hasPathMappings() && <MenuItem text="Copy directory" label={<Tag minimal>windows</Tag>} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(commit.artifacts_url, { windows: true })} />}
-        <MenuItem text="Copy directory" label={hasPathMappings() ? <Tag minimal>linux</Tag> : undefined} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(commit.artifacts_url)} />
+        <CopyFolderMenuItems url={commit.artifacts_url} what="the commit's artifacts" text="Copy directory" className={Classes.TEXT_MUTED} minimal/>
         <MenuItem text="View in browser" rel="noopener noreferrer" target="_blank" href={commit.artifacts_url} className={Classes.TEXT_MUTED} minimal icon="folder-shared-open"/>
         <MenuDivider title="Manage"/>
         {!is_logged && <LoginMenuItem text="Sign in to delete runs"/>}

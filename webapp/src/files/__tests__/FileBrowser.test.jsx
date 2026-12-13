@@ -203,6 +203,38 @@ describe('FileBrowser', () => {
     expect(screen.queryByRole('button', { name: /Copy the Windows path/ })).not.toBeInTheDocument()
   })
 
+  it("copies links, not paths, where people don't open the server's folders", async () => {
+    server.config.storage = { shared_folders: false, shared_paths: false }
+    server.config.path_mappings = [['\\\\netapp\\algo', '/algo']]
+    renderAt('/s/algo/project/')
+    await screen.findByText('frame2.png')
+    await screen.findByRole('button', { name: 'Copy link' })
+    expect(screen.queryByRole('button', { name: /Copy the (Windows )?path/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Copy path' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Windows' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy the link to frame2.png' }))
+    expect(copy).toHaveBeenLastCalledWith(`${window.location.origin}/s/algo/project/frame2.png`, expect.anything())
+    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
+    expect(copy).toHaveBeenLastCalledWith(`${window.location.origin}/s/algo/project/`, expect.anything())
+    // "c" copies the selected folder's link, "w" nothing
+    fireEvent.keyDown(document.body, { key: 'j' })
+    fireEvent.keyDown(document.body, { key: 'c' })
+    expect(copy).toHaveBeenLastCalledWith(`${window.location.origin}/s/algo/project/latest/`, expect.anything())
+    copy.mockClear()
+    fireEvent.keyDown(document.body, { key: 'w' })
+    expect(copy).not.toHaveBeenCalled()
+
+    // the path editor speaks of links, and goes to them
+    fireEvent.click(screen.getByRole('button', { name: 'Paste a link' }))
+    const input = screen.getByLabelText('Go to a path')
+    expect(input).toHaveValue(`${window.location.origin}/s/algo/project/`)
+    expect(input.getAttribute('placeholder')).not.toMatch(/mnt|\\/)
+    fireEvent.change(input, { target: { value: `${window.location.origin}/s/algo/` } })
+    fireEvent.submit(input.closest('form'))
+    await screen.findByText('other/')
+    expect(window.location.pathname).toBe('/s/algo/')
+  })
+
   it('goes to pasted paths', async () => {
     server.config.path_mappings = [['\\\\netapp\\algo', '/algo']]
     renderAt('/s/algo/project/outputs/')
@@ -219,9 +251,20 @@ describe('FileBrowser', () => {
   it('explains missing folders', async () => {
     renderAt('/s/algo/missing/')
     expect(await screen.findByText('Could not find this folder')).toBeInTheDocument()
+    // servers that hide private projects answer the same for their folders: signed out, it may be one
+    expect(screen.getByText("If it is a private project's, sign in to see it.")).toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Sign in' }).at(-1))
+    expect(navigateTo).toHaveBeenLastCalledWith('/login?next=%2Fs%2Falgo%2Fmissing%2F')
     // the toolbar has the same button
     fireEvent.click(screen.getAllByRole('button', { name: 'Parent folder' }).at(-1))
     await screen.findByText('other/')
+  })
+
+  it('explains missing folders to signed-in users', async () => {
+    server.user = { is_authenticated: true, user_name: 'alice' }
+    renderAt('/s/algo/missing/')
+    expect(await screen.findByText('Could not find this folder')).toBeInTheDocument()
+    expect(screen.queryByText("If it is a private project's, sign in to see it.")).not.toBeInTheDocument()
   })
 
   it('asks users to log in for restricted folders', async () => {
