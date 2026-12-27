@@ -2,12 +2,12 @@ import { useId, useRef, useState } from "react";
 
 import { http, errorMessage } from "../api/http";
 import { linux_to_windows, are_on_same_filesystem, extract_drive_and_folder } from '../utils'
+import { useSharedPaths } from '../hooks'
 
 import {
   Classes,
   Intent,
   Tag,
-  Callout,
   FormGroup,
   ControlGroup,
   InputGroup,
@@ -23,6 +23,7 @@ import { Link } from "../router"
 import { copyWithToast } from "../utils/clipboard"
 import { useSiteConfig } from "../hooks";
 import { reportUrl } from "../errors";
+import { Callout } from "../components/headings";
 
 
 // By default we export the files of the first visualization
@@ -40,7 +41,10 @@ export const legacy_export_help = "The previous export, unchanged: same names an
 // The previous export (POST /api/v1/export, deprecated), kept while people move to the new one (ExportPlugin.jsx):
 // scripts that read its names and folders keep working. Remove it with the older API.
 // A button opens the form: its state, and the last export's paths, stay while it's closed.
-const LegacyExportPlugin = props => {
+// Only where people open the server's folders (useSharedPaths): it writes in a folder there, the server refuses it elsewhere.
+const LegacyExportPlugin = props => useSharedPaths() ? <LegacyExport {...props}/> : null;
+
+const LegacyExport = props => {
   const { config, batch_dir_url } = props;
   const [edited_path, setEditedPath] = useState(null);
   const [export_dir, setExportDir] = useState("");
@@ -126,7 +130,7 @@ const LegacyExportPlugin = props => {
       labelInfo="(glob pattern)"
       helperText={<div>
         {path_has_invalid_globs && path.startsWith('/') && <><Tag minimal intent="warning">File patterns must be relative.</Tag><br/></>}
-        {path_has_invalid_globs && !path.startsWith('/') && <><Tag minimal intent="warning"><code>**</code> must be entire path components: <code>/**/</code>.</Tag><br/></>}
+        {path_has_invalid_globs && !path.startsWith('/') && <><Tag minimal intent="warning"><code>**</code> must be entire path components: <code>{'/**/'}</code>.</Tag><br/></>}
         Files will be exported as
           {edit_export_dir ? <SegmentedControl
             style={{

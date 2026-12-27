@@ -58,8 +58,8 @@ GitLab projects keep all the other fields of GitLab's push events (id, visibilit
 Projects created by the CLI, or before hosts were configurable, can lack some of those keys:
 use `git_hosts.for_repo(git)` to know their host.
 """
+import logging
 import os
-import sys
 import json
 import threading
 from pathlib import Path
@@ -73,6 +73,8 @@ from .github import GitHubHost
 from .gitea import GiteaHost
 from .bitbucket import BitbucketHost
 from . import committers
+
+logger = logging.getLogger(__name__)
 
 
 HOST_TYPES = {
@@ -92,9 +94,11 @@ class UntrustedHost(ValueError):
 class GitHosts:
   """The git hosts we know about."""
 
-  def __init__(self, hosts, default, webhook_secret='', errors=()):
+  def __init__(self, hosts, default, webhook_secret='', errors=(), implicit_default=False):
     self.hosts = list(hosts)
     self.default = default
+    # The default is gitlab.com because admins configured no host: a guess, not where they said repositories are
+    self.implicit_default = implicit_default
     self.webhook_secret = webhook_secret
     # Invalid settings. We ignored them, but we don't know which webhook secrets were meant: we refuse webhooks.
     self.errors = list(errors)
@@ -140,6 +144,14 @@ class GitHosts:
         return self.with_scheme_of(host, git.get('web_url'))
     if git.get('web_url') and hosting_type not in (None, 'gitlab'):
       raise UntrustedHost(f"Unknown {hosting_type} host: {git['web_url']}. Add it in Admin → Settings → Git hosts (or QABOARD_GIT_HOSTS).")
+    # The repository says it's on a host nobody configured (e.g. qaboard.yaml's project.url): with only the implicit
+    # gitlab.com, we would clone whatever has the same path there. Admins who set GITLAB_HOST keep the old fallback
+    # (their aliases, URLs of a renamed server...).
+    if self.implicit_default:
+      # URLs only (https://host/..., git@host:...), not e.g. "group/repo"
+      elsewhere = next((url for url in (git.get('web_url'), project_url) if isinstance(url, str) and ('://' in url or '@' in url) and hostname_of(url)), None)
+      if elsewhere:
+        raise UntrustedHost(f"Unknown git host: {elsewhere}. Add it in Admin → Settings → Git hosts (or QABOARD_GIT_HOSTS).")
     # Before hosts were configurable, all repositories were on GITLAB_HOST, except GitHub's.
     host = self.of_type(hosting_type) if hosting_type else self.default
     if not host:
@@ -204,7 +216,8 @@ def legacy_url(name, value):
   """
   value = str(value).strip().rstrip('/')
   if '://' not in value:
-    print(f"WARNING: {name}={value} has no scheme, we use https://{value}", file=sys.stderr)
+    # not the value: it can have credentials
+    logger.warning("%s has no scheme: we use https://", name)
     value = f"https://{value}"
   try:
     parsed = urlparse(value)
@@ -280,7 +293,7 @@ def load_git_hosts(get=None, get_secret=None, strict=False):
   def invalid(message):
     if strict:
       raise ValueError(message)
-    print(f"ERROR: {message}. Webhooks are refused until it's fixed.", file=sys.stderr)
+    logger.error("%s. Webhooks are refused until it's fixed.", message)
     errors.append(message)
 
   hosts_config = get('QABOARD_GIT_HOSTS')
@@ -301,7 +314,7 @@ def load_git_hosts(get=None, get_secret=None, strict=False):
     try:
       url, credentials = legacy_url(name, value)
       if credentials and token:
-        print(f"WARNING: we ignore the credentials in {name}, and use its token", file=sys.stderr)
+        logger.warning("We ignore the credentials in %s, and use its token", name)
       return cls(url, token=token or credentials or '')
     except ValueError as e:
       invalid(f"{name}: {e}")
@@ -364,7 +377,8 @@ def load_git_hosts(get=None, get_secret=None, strict=False):
     host.webhook_secret = host.webhook_secret or webhook_secret
     if avatar_url and host.type == 'gitlab' and not host.user_avatar_url:
       host.user_avatar_url = avatar_url.replace('{user_name}', '{username}')
-  return GitHosts(hosts, default, webhook_secret, errors)
+  implicit_default = not gitlab_host and not hosts_config and not gitlab_aliases
+  return GitHosts(hosts, default, webhook_secret, errors, implicit_default=implicit_default)
 
 
 class LiveGitHosts:

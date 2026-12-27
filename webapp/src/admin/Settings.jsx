@@ -1,22 +1,25 @@
 // Admin → Settings: every setting, grouped, with where its value comes from (backend/settings.py). The environment
 // wins over what's saved here, which wins over the default. Secrets are encrypted, and never shown again.
 // The URL keeps the search and the filter (?q=&filter=), and links to a setting (?setting=key) or a group (?group=id).
+// Without a search or a filter, one group shows at a time (the first one, the linked one, or the setting's), picked in
+// the list on the side: all of them is a page of tens of thousands of pixels. A search or a filter shows every match.
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useLocation } from "react-router";
-import { Button, Classes, HTMLSelect, Icon, InputGroup, Intent, KeyComboTag, Menu, MenuItem, NonIdealState, Tag } from "@blueprintjs/core";
+import { Button, Classes, HTMLSelect, Icon, InputGroup, Intent, KeyComboTag, Menu, MenuItem, Tag } from "@blueprintjs/core";
 import styled from "styled-components";
 
 import { history } from "../router";
 import { useSiteConfig } from "../hooks";
 import { WithCode } from "../settings/format";
-import { Loading } from "../settings/states";
+import { Loading, NonIdealState } from "../components/states";
 import { AdminError } from "./states";
 import { settingsDataQuery } from "./api";
 import { filters, organize, readSettingsUrl, settingsUrl } from "./settings/model";
 import { SettingRow, VariableRow, Rows, SettingsList, docsUrl } from "./settings/SettingRow";
 import { EncryptionPanel } from "./settings/EncryptionPanel";
 import { TestEmail } from "./settings/TestEmail";
+import { SmartSearchPanel } from "./settings/SmartSearchPanel";
 
 // Used by other admin pages
 export { SourceTag } from "./settings/Provenance";
@@ -54,11 +57,12 @@ const Section = styled.section`
   margin-bottom: 32px;
   scroll-margin-top: 16px;
   .heading { display: flex; align-items: center; gap: 8px; margin: 0 0 4px; }
-  .heading h3 { margin: 0; font-size: 17px; }
+  .heading h2.${Classes.HEADING} { margin: 0; font-size: 17px; }
   .group-description { margin: 0 0 12px; max-width: 80ch; }
   .variables-title { margin: 16px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; display: flex; align-items: center; gap: 6px; }
 `;
 
+// The active chip is blue: its count isn't a minimal tag, dark text on blue
 const Chip = ({ filter, count, active, onClick }) => <Button
   size="small"
   variant={active ? undefined : 'outlined'}
@@ -67,7 +71,7 @@ const Chip = ({ filter, count, active, onClick }) => <Button
   onClick={onClick}
   aria-pressed={active}
   title={filter.description}
-  text={<>{filter.label} <Tag minimal round style={{ marginLeft: 4 }}>{count}</Tag></>}
+  text={<>{filter.label} <Tag minimal={!active} round style={{ marginLeft: 4 }}>{count}</Tag></>}
 />;
 
 
@@ -111,7 +115,9 @@ export const Settings = ({ me }) => {
   useEffect(() => {
     if (!loaded) return;
     const id = url.setting ? `setting-${url.setting}` : url.group ? `group-${url.group}` : null;
-    if (id) requestAnimationFrame(() => scrollTo(id));
+    // a group shown alone is at the top: only scrolled back to when the page was scrolled past it
+    const above = id => (document.getElementById(id)?.getBoundingClientRect?.().top ?? 0) < 0;
+    if (id) requestAnimationFrame(() => { if (url.setting || above(id)) scrollTo(id); });
   }, [loaded, url.setting, url.group]);
   const highlighted = url.setting;
 
@@ -121,14 +127,24 @@ export const Settings = ({ me }) => {
 
   const { sections, counts } = organized;
   const filtered = !!url.query || url.filter !== 'all';
+  const of_setting = url.setting && sections.find(section => [...section.settings, ...section.variables].some(item => item.key === url.setting));
+  const current = filtered ? null : (of_setting ?? sections.find(section => section.id === url.group) ?? sections[0])?.id;
+  const shown = filtered ? sections : sections.filter(section => section.id === current);
+  // browsing, a group replaces the other; with a search, it's a place in the list
+  const goTo = id => {
+    if (filtered) {
+      history.replace(settingsUrl({ ...url, query, setting: null, group: id }));
+      scrollTo(`group-${id}`);
+    } else history.push(settingsUrl({ group: id }));
+  };
   const clear = () => { setQuery(''); history.replace(settingsUrl({})); };
   const email_enabled = !!data.settings.find(s => s.key === 'email.smtp_host')?.is_set;
 
   return <section aria-label="Settings">
     <p className={Classes.TEXT_MUTED} style={{ marginTop: 0, maxWidth: 820 }}>
-      Change how this server works without a deploy: changes apply to every replica within a few seconds, and are kept
-      in the database, with its backups. A variable set in the server's environment wins, and is read-only here.
-      Secrets are encrypted, and never shown again. Click a setting's badge to see where its value comes from.
+      Changes apply within a few seconds, without a deploy. A variable set in the server's environment wins, and is
+      read-only here. Secrets are encrypted, and never shown again. Click a setting's badge to see where its value
+      comes from.
     </p>
 
     <Toolbar>
@@ -171,7 +187,9 @@ export const Settings = ({ me }) => {
               icon={section.icon}
               text={section.title}
               label={String(section.settings.length || '')}
-              onClick={() => { history.replace(settingsUrl({ ...url, query, setting: null, group: section.id })); scrollTo(`group-${section.id}`); }}
+              active={section.id === current}
+              aria-current={section.id === current ? 'true' : undefined}
+              onClick={() => goTo(section.id)}
             />)}
           </Menu>
           {filtered && <Button size="small" variant="minimal" icon="filter-remove" text="Show all" onClick={clear} style={{ marginTop: 8 }}/>}
@@ -180,21 +198,22 @@ export const Settings = ({ me }) => {
           <div className="jump" style={{ marginBottom: 16 }}>
             <HTMLSelect
               aria-label="Go to a group of settings"
-              value=""
-              onChange={e => e.target.value && scrollTo(`group-${e.target.value}`)}
-              options={[{ value: '', label: 'Go to…' }, ...sections.map(section => ({ value: section.id, label: section.title }))]}
+              value={current ?? ''}
+              onChange={e => e.target.value && goTo(e.target.value)}
+              options={[...(current ? [] : [{ value: '', label: 'Go to…' }]), ...sections.map(section => ({ value: section.id, label: section.title }))]}
             />
           </div>
-          {sections.map(section => <Section key={section.id} id={`group-${section.id}`} aria-labelledby={`group-title-${section.id}`}>
+          {shown.map(section => <Section key={section.id} id={`group-${section.id}`} aria-labelledby={`group-title-${section.id}`}>
             <div className="heading">
               <Icon icon={section.icon} className={Classes.TEXT_MUTED}/>
-              <h3 id={`group-title-${section.id}`} className={Classes.HEADING}>{section.title}</h3>
+              <h2 id={`group-title-${section.id}`} className={`${Classes.HEADING} qa-h3`}>{section.title}</h2>
               {section.docs && <a href={docsUrl(docs_root, section.docs)} target="_blank" rel="noopener noreferrer" style={{ marginLeft: 'auto', fontSize: 13 }}>
                 Docs <Icon icon="share" size={11}/>
               </a>}
             </div>
             {section.description && <p className={`group-description ${Classes.TEXT_MUTED}`}><WithCode text={section.description}/></p>}
             {section.id === 'security' && !url.query && <EncryptionPanel status={data.encryption}/>}
+            {section.id === 'smart_search' && !url.query && <SmartSearchPanel/>}
             {section.settings.length > 0 && <Rows>
               {section.settings.map(setting => <SettingRow key={setting.key} setting={setting} highlighted={highlighted === setting.key}/>)}
               {section.id === 'email' && <TestEmail enabled={email_enabled} me={me}/>}

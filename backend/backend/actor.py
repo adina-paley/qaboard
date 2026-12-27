@@ -11,17 +11,22 @@ Token requests never open a session. With `auth.require_sign_in`, anonymous API 
 the endpoints in PUBLIC_ENDPOINTS. Writes authenticated by cookies must come from our own origin (CSRF).
 The endpoints then check what the actor may do (api/auth.py: login_required, admin_required...).
 """
+import logging
 import os
 import datetime
+from backend import clock
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlparse
 
-from flask import request, g, jsonify, session
+from flask import request, g, jsonify, session, current_app
 from flask.sessions import SecureCookieSessionInterface
 
 from .settings import setting
 from . import tokens as tokens_lib
+from .oauth import is_mcp_token
+
+logger = logging.getLogger(__name__)
 
 
 # How often we save when a token was last used
@@ -35,10 +40,21 @@ PUBLIC_ENDPOINTS = {
   # signing in
   'get_current_user', 'auth_post', 'signup', 'logout', 'saml_auth', 'device_code', 'device_token', 'token_exchange',
   'sign_in_providers', 'oidc_start', 'oidc_callback', 'my_access_request',
+  # first sign-ins with public providers choosing their user name (backend/sign_in/pending_signup.py)
+  'pending_signup_info', 'check_pending_signup_name', 'create_pending_signup',
+  # local sign-ups confirming their email (backend/sign_in/email_verification.py)
+  'verify_email', 'resend_verification_email', 'continue_signup',
+  # "Forgot your password?" (backend/sign_in/password_reset.py)
+  'request_password_reset', 'check_password_reset', 'reset_password',
+  # apps getting tokens for users (backend/oauth.py): the consent page needs a user, the apps authenticate themselves
+  'oauth_authorize', 'oauth_token', 'oauth_revoke',
   # a new server's first admin (backend/first_admin.py)
   'setup_status', 'setup_first_admin',
-  # nginx asks it whether users may read files, it answers 401 itself
-  'authorize_files',
+  # nginx asks it whether users may read files, it answers 401 itself; where to open them (QABOARD_FILES_URL), and
+  # the files hosts' sign-in, which only answers there (backend/files_host.py)
+  'authorize_files', 'open_file', 'files_host_sign_in',
+  # the image server, with its own secret (backend/image_server.py)
+  'image_server_object',
 }
 # The `qa` CLI sends results there: open unless ingest.auth is "token"
 INGEST_ENDPOINTS = {
@@ -47,14 +63,56 @@ INGEST_ENDPOINTS = {
   ('usage_events', 'POST'),
 }
 SAFE_METHODS = {'GET', 'HEAD', 'OPTIONS'}
+# The one endpoint tokens for images are for: where nginx asks who can read an image (api/files.py)
+IMAGES_TOKEN_ENDPOINT = 'authorize_files'
+# What an agent's token calls (api/agents.py)
+SCOPE_AGENT = 'agent'
+AGENT_ENDPOINTS = {'agent_claim', 'agent_report', 'agent_export_report'}
+# What the token an agent gets with an export it claims calls (api/export_agents.py): the export's plan, its files,
+# its report files. Each checks the export is the token's, and still the agent's to write
+EXPORT_TOKEN_ENDPOINTS = {'agent_export_plan', 'agent_export_file', 'agent_export_report_files'}
+# What a connected app's token for QA-Board's MCP server calls (oauth.is_mcp_token): what the MCP server (`qa mcp
+# --http`) calls with it for its tools (qaboard/evidence*.py: tests/test_oauth.py checks they're all here), and the
+# check nginx makes for the runs' files and images it reads
+MCP_TOKEN_ENDPOINTS = {
+  'get_current_user', 'get_site_config', 'get_projects', 'get_project', 'list_milestones',
+  'get_commits', 'api_ci_commit', 'compare_commit', 'get_batches', 'list_batches',
+  'get_output', 'get_output_manifest', 'get_rois', 'image_access',
+  'authorize_files', 'object_location',
+}
+
 # What the tokens of the batches QA-Board starts (tokens.mint_for_batch) can change: their batch's results, checked
-# by each endpoint (batch_token_limits). They read like other tokens.
+# by each endpoint (batch_token_limits). Not commits: only `qa save-artifacts` sends them, never a batch.
 BATCH_TOKEN_ENDPOINTS = {
   'new_output_webhook', 'report_output_progress', 'add_output_metrics', 'upload_output_file', 'authorize_upload',
-  'update_batch', 'api_ci_commit', 'append_submission_log',
+  # where the run's files go when its project has a bucket, and its files sent in parts
+  'plan_upload', 'plan_upload_parts', 'complete_upload_parts', 'abort_upload_parts',
+  # run.log_artifact() lists the run's files again
+  'refresh_output_manifest',
+  'update_batch', 'append_submission_log',
   # the windows runner starts runs with Jenkins builds
   'jenkins_build_trigger', 'jenkins_build',
   'usage_events', 'revoke_token', 'logout',
+}
+# ... and what they read: what `qa` and the SDK read from a batch's runs, in the token's project (and its
+# sub-projects: a monorepo's batch runs theirs). Not their user's own data (tokens, sessions, apps...), nor the
+# project's settings, members or audit log: the code of the commit a batch runs holds the token.
+BATCH_TOKEN_READS = {
+  'get_site_config', 'health', 'get_current_user',
+  # commits and runs: `qa batch` (the runs already there), `qa optimize`, `qa check-bit-accuracy`, `qa gate`, qaboard.runs()
+  'api_ci_commit', 'compare_commit', 'get_output', 'get_output_manifest',
+  # qaboard.runs(project=, experiment=): runs across commits (qaboard/results.py)
+  'get_runs', 'get_experiments',
+  # files under /s/, as nginx asks (runs' files and manifests, a commit's artifacts), and the list of a commit's artifacts
+  'authorize_files', 'object_location', 'get_commit_artifacts',
+  # qaboard.artifacts()
+  'get_project_artifacts',
+  # qaboard.inputs(), input collections
+  'list_inputs', 'get_input', 'list_collections', 'read_collection', 'collection_inputs', 'resolve_collection',
+  # inputs in the buckets the project connected for them: what is there, and URLs to download a run's input (qaboard/bucket_inputs.py)
+  'list_input_buckets', 'list_input_bucket_files', 'sign_input_bucket_files',
+  # qa doctor
+  'project_access', 'project_storage_destination',
 }
 
 
@@ -80,6 +138,14 @@ class Actor:
     from .admins import is_admin
     return self.user is not None and is_admin(self.user)
 
+  @property
+  def acts_as_admin(self) -> bool:
+    """
+    Whether to use admin powers beyond a project owner's (other users' things, the instance's settings): an admin's
+    session, or an admin's token with the "admin" scope. Their other tokens are their own, like anyone's.
+    """
+    return self.is_admin and self.has_scope('admin')
+
   def has_scope(self, scope: str) -> bool:
     """Sessions can do everything their user can, tokens only what their scopes say"""
     if self.user is None:
@@ -87,6 +153,11 @@ class Actor:
     if self.token is None:
       return True
     return scope in tokens_lib.scopes_of(self.token)
+
+  @property
+  def limited_to_projects(self) -> bool:
+    """Whether the request's token is restricted to some projects: it's not for what outlives it, or goes beyond them"""
+    return self.token is not None and bool(self.token.projects)
 
   def allows_project(self, project_id: Optional[str]) -> bool:
     """Tokens can be restricted to some projects. A project's service accounts never reach outside of it."""
@@ -138,12 +209,14 @@ def is_batch_request() -> bool:
 
 
 def output_batch_token_limits(output, what: str = "send results to this run"):
-  """batch_token_limits for an existing run: its commit and batch"""
+  """batch_token_limits for an existing run: its commit and batch, and for a redo's token one of the runs it does again"""
   actor = g.get('actor')
   if not tokens_lib.is_batch_token(actor.token if actor is not None else None):
     return None
   batch = output.batch
-  return batch_token_limits(batch.ci_commit.project_id, batch.ci_commit.hexsha, batch.label, what=what)
+  if refused := batch_token_limits(batch.ci_commit.project_id, batch.ci_commit.hexsha, batch.label, what=what):
+    return refused
+  return None if tokens_lib.run_allowed(actor.token, output) else batch_token_refused(what)
 
 
 # Sentences say what's wrong: the CLI and the web app add what to do, where they know the context (CI, a browser...)
@@ -177,10 +250,11 @@ def bearer_token() -> Optional[str]:
 
 def resolve_token(token_str: str):
   """(token, None) or (None, error response)"""
+  from sqlalchemy.orm import joinedload
   from .models import Token
   if not tokens_lib.is_well_formed(token_str):
     return None, error(401, 'token_invalid', "This token is not valid.")
-  token = Token.query.filter(Token.token_hash == tokens_lib.hash_token(token_str)).one_or_none()
+  token = Token.query.options(joinedload(Token.user)).filter(Token.token_hash == tokens_lib.hash_token(token_str)).one_or_none()
   if token is None:
     return None, error(401, 'token_invalid', "This token is unknown: it was deleted, or it's mistyped.")
   token_status = tokens_lib.status(token)
@@ -196,7 +270,11 @@ def touch(token):
   """Saves when and from where tokens were used, at most every few minutes per token"""
   from backend import db_session
   from .audit import audit, client_ip
-  now = datetime.datetime.utcnow()
+  from .maintenance import read_only
+  if read_only():
+    # nothing is written while the server is read-only, not even this
+    return
+  now = clock.utcnow()
   ip = client_ip()
   # /user/me says when the token was used before this request
   g.token_previous_use = token.last_used_at
@@ -210,7 +288,7 @@ def touch(token):
     db_session.commit()
   except Exception as e:
     # e.g. a concurrent update: the next request will try again
-    print(f"[auth] WARNING: could not update when {token} was last used: {type(e).__name__}")
+    logger.warning("Could not update when %s was last used: %s", token, type(e).__name__)
     db_session.rollback()
 
 
@@ -274,6 +352,10 @@ def is_same_origin() -> bool:
   Whether the browser says the request comes from our pages, for the GETs that change things (cookies come with
   other websites' links). Unlike is_cross_site, nothing said means no.
   """
+  # an opaque origin: sandboxed frames, or the worker that runs the tuning form's code (webapp's code_runner.js),
+  # which Safari says are same-origin
+  if request.headers.get('Origin') == 'null':
+    return False
   if request.headers.get('Sec-Fetch-Site'):
     return request.headers['Sec-Fetch-Site'] == 'same-origin'
   # older browsers
@@ -290,6 +372,10 @@ def is_public_endpoint() -> bool:
 
 
 def resolve_actor():
+  # Users' files on hosts of their own (QABOARD_FILES_URL): there only the host's cookie says who reads (backend/files_host.py)
+  if request.environ.get('QABOARD_FILES_HOST'):
+    from . import files_host
+    return files_host.resolve_actor()
   g.actor = Actor()
   # only the API: /s/ and /webhook/ check access themselves
   is_api = request.path.startswith('/api/')
@@ -300,6 +386,8 @@ def resolve_actor():
     return error(401, 'token_in_url', "Tokens in URLs are only accepted to read: send it in the Authorization header.")
   if token_str is not None:
     token, response = resolve_token(token_str)
+    from .monitoring import token_authentication
+    token_authentication(response is None)
     if response is not None:
       return response
     g.actor = Actor(token.user, token)
@@ -320,7 +408,26 @@ def resolve_actor():
       else:
         g.actor = Actor(user)
 
+  # A token for images (tokens.mint_for_images) only answers nginx when it asks whether the image server may send one
+  # of its images. Before anything else: it reads nothing, not even what's public, not the files under /s/ either
+  if tokens_lib.is_images_token(g.actor.token) and request.endpoint != IMAGES_TOKEN_ENDPOINT:
+    return error(403, 'images_token', "This token only reads the images it was made for, from the image server.")
+  # The token of an export an agent claimed (backend/export_agents.py) only reads that export's plan and files
+  if tokens_lib.is_export_token(g.actor.token) and request.endpoint not in EXPORT_TOKEN_ENDPOINTS:
+    return error(403, 'export_token', "This token only reads the files of the export an agent is writing.")
+  # An agent's token (backend/agents.py) only asks for the batches to run and reports on them
+  if SCOPE_AGENT in (getattr(g.actor.token, 'scopes', None) or []) and request.endpoint not in AGENT_ENDPOINTS:
+    return error(403, 'agent_token', "This is an agent's token: it only asks for the batches to run (qa agent run).")
+  # A connected app's token for QA-Board's MCP server (the resource it asked for, RFC 8707) reads what the MCP server
+  # reads with it: backend/oauth.py audience_of
+  if is_mcp_token(g.actor.token) and request.endpoint not in MCP_TOKEN_ENDPOINTS:
+    return error(403, 'mcp_token', "This app's token is for QA-Board's MCP server (/mcp) only. To call the API, the "
+                 "app asks for the resource QA-Board's URL (RFC 8707), and the user allows it again.")
   if not is_api or request.method == 'OPTIONS':
+    # git hosts' push webhooks change things too: refused while the server is read-only
+    if request.path.startswith('/webhook/') and request.method not in SAFE_METHODS:
+      from . import maintenance
+      return maintenance.read_only_refusal(request.method, request.endpoint)
     return None
   if g.actor.via == 'session' and request.method not in SAFE_METHODS and is_cross_site():
     return error(403, 'cross_site_write', "This change was sent from another website: QA-Board refused it. If it's expected, ask an admin to add it to auth.allowed_origins.")
@@ -328,9 +435,16 @@ def resolve_actor():
     return unauthenticated()
   if g.actor.token is not None and request.method in SAFE_METHODS and not g.actor.has_scope('read') and request.endpoint != 'get_current_user':
     return error(403, 'missing_scope', "This token can't read: it needs the \"read\" scope.", required='read')
-  if tokens_lib.is_batch_token(g.actor.token) and request.method not in SAFE_METHODS and request.endpoint not in BATCH_TOKEN_ENDPOINTS:
-    return error(403, tokens_lib.BATCH_TOKEN_REFUSAL, "This is the token of a batch QA-Board started: it can only send the results of its batch.")
-  return None
+  if tokens_lib.is_batch_token(g.actor.token) and request.endpoint not in (BATCH_TOKEN_READS if request.method in SAFE_METHODS else BATCH_TOKEN_ENDPOINTS):
+    return error(403, tokens_lib.BATCH_TOKEN_REFUSAL, "This is the token of a batch QA-Board started: it only sends the results of its batch, and reads what its runs need.")
+  # read-only mode (backend/maintenance.py): changes are refused, but signing in and out, and admins' settings
+  from . import maintenance
+  if refused := maintenance.read_only_refusal(request.method, request.endpoint, current_app.view_functions.get(request.endpoint or '')):
+    return refused
+  # the most requests a person sends per minute, when admins set it (backend/limits.py)
+  from . import limits
+  from .audit import client_ip
+  return limits.request_refusal(g.actor, request.path, client_ip())
 
 
 class SessionInterface(SecureCookieSessionInterface):
@@ -345,6 +459,11 @@ class SessionInterface(SecureCookieSessionInterface):
 def after_request(response):
   # browsers use the Content-Type we send: e.g. they don't run a JSON answer that looks like HTML
   response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+  # the banner admins set (backend/maintenance.py), that `qa` prints once per command
+  if request.path.startswith('/api/'):
+    from .maintenance import banner_header
+    if text := banner_header():
+      response.headers['X-QABoard-Banner'] = text
   warning = g.get('qaboard_warning')
   if warning:
     # HTTP headers are latin-1: uWSGI drops the whole response's body if they aren't

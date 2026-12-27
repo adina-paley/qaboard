@@ -9,7 +9,7 @@ Your runs write files in `context.output_dir`. List the ones people should look 
 page's **Visualizations** view shows them on each run's card, next to the reference run's, in a viewer picked from
 the file's extension.
 
-## Show an image {#show-an-image}
+## Show an image {/* #show-an-image */}
 If your code writes *out.png*:
 
 ```yaml title="qaboard.yaml"
@@ -28,14 +28,25 @@ zooms the other.
   caption="Each run's card starts with its main metrics, then shows out.png next to the reference's, zoomed on the same window."
 />
 
-:::note When the web app sees your changes
+:::note[When the web app sees your changes]
 A commit keeps the *qaboard.yaml* that `qa` sent with its first results. To try new visualizations, edit
 *qaboard.yaml* and run `qa batch <batch>` again: the batch keeps your edited *qaboard.yaml*, and the web app
 shows its new visualizations for that batch. The commit's other batches, like the CI's, keep the commit's.
 `qa run` doesn't change which *qaboard.yaml* a batch uses.
 :::
 
-## Which viewer opens a file {#available-file-viewers}
+### Try it in the web app first {/* #try-in-the-web-app */}
+In a commit's **View options**, under **Visualizations**, **Add a visualization** takes a `path` like those above and
+says how many of the runs' files it matches as you type. It also suggests paths from the runs' files: those that
+differ only by a number become an option (`:frame/output.jpg`), like the same file in several folders. What you add
+shows on every card and is kept in the page's link, for you and those you send it to. **Copy for qaboard.yaml** gives
+the YAML to paste, to show it to everyone in every commit.
+
+Runs sent without visualizations in *qaboard.yaml* (`qa upload`, `qaboard.start_run()`) show their images, videos,
+plots and HTML pages by themselves, grouped the same way ([what they show](/docs/upload-results#files)). Once
+*qaboard.yaml* lists visualizations, cards show those instead.
+
+## Which viewer opens a file {/* #available-file-viewers */}
 The extension picks the viewer. Set `type` when it doesn't say, e.g. `type: 6dof/txt` for a trajectory saved as
 *poses.tsv*.
 
@@ -44,24 +55,33 @@ The extension picks the viewer. Set `type` when it doesn't say, e.g. `type: 6dof
 | *.png*, *.jpg*, *.jpeg*, *.bmp*, *.tif*, *.tiff*, *.pdf* | `image/*` | **Image**: side by side, wipe, difference, pixel values | [The image viewer](/docs/user-guide/image-viewer) |
 | *.raw*, *.dng*, *.hex* | `image/*` | **Image**, if the image server reads these raw formats (not included) | [The image viewer](/docs/user-guide/image-viewer) |
 | *.mp4*, *.webm*, *.mov*, *.mkv*..., animated *.webp* and *.gif* | `video/*` | **Video**: in sync, frame by frame | [The video viewer](/docs/user-guide/video-viewer) |
-| *.plotly.json*, *.plotly.html* | `plotly/json`, `plotly/html` | **Plot**, side by side or on the same axes | [Plots](/docs/user-guide/other-viewers#plots) |
-| *.folded*, *.collapsed*, *.stacks.txt*, *.speedscope.json*, *.cpuprofile*, *.flame.json* ([from your profiler](/docs/flame-graphs)) | any `flame/...` | **Flame graph**, differential, with the top functions | [Flame graphs](/docs/user-guide/other-viewers#flame-graphs) |
-| *benchmarks.json*, *\*.benchmarks.json*, *\*-bench.json*... ([from your harness](/docs/benchmarks)) | `benchmarks` | **Benchmarks**, each against the reference's, beyond noise or within it | [Benchmarks](/docs/user-guide/other-viewers#benchmarks) |
+| *.plotly.json*, *.plotly.html* | `plotly/json`, `plotly/html` | **Plot**, on the same axes or side by side | [Plots](/docs/user-guide/other-viewers#plots) |
+| *.csv*, *.tsv*, *.xvg* | `csv` | **Curves or table**: signals on the reference's axes, or rows matched with its rows | [CSV files and tables](/docs/user-guide/other-viewers#csv) |
+| *.s1p*, *.s2p*..., and SPICE's *.raw* | none: by their names | **Curves**: S-parameters in dB, or a simulation's signals, on the reference's axes | [S-parameters and circuit simulations](/docs/user-guide/other-viewers#signals) |
+| *.folded*, *.collapsed*, *.stacks.txt*, *.speedscope.json*, *.pb.gz*, *.pprof*, *.cpuprofile*, *.flame.json* ([from your profiler](/docs/flame-graphs)) | any `flame/...` | **Flame graph**, differential, with the top functions | [Flame graphs](/docs/user-guide/other-viewers#flame-graphs) |
+| *benchmarks.json*, *\*.benchmarks.json*, *\*-bench.json*, *locust_stats.csv*... ([from your harness, or your load test](/docs/benchmarks)) | `benchmarks` | **Benchmarks**, each against the reference's, beyond noise or within it | [Benchmarks](/docs/user-guide/other-viewers#benchmarks) |
 | *series.json*, *series.jsonl*, *\*.series.json* ([logged from your code](/docs/log-from-code)) | `series` | **Logged series**: one plot per series, the reference's on the same axes | [Logged series](/docs/user-guide/other-viewers#logged-series) |
-| *junit.xml*, *\*.junit.xml*, *TEST-\*.xml* | `junit/xml` | **Test report**: new failures, fixed, flaky tests | [Test reports](/docs/user-guide/other-viewers#test-reports) |
+| *events.jsonl*, *\*.events.jsonl* | `events` | **Events**: what went wrong and when, new and gone against the reference | [Events](/docs/user-guide/other-viewers#events) |
+| *transcript.json*, *\*.transcript.json*, *.jsonl* | `transcript` | **Transcript**: a conversation with an LLM, its tool calls and scores, aligned with the reference's | [Conversations with LLMs](/docs/user-guide/other-viewers#transcripts) |
+| *junit.xml*, *\*.junit.xml*, *TEST-\*.xml*, *go-test.json*, *\*.trx*, *ctrf-report.json*, *\*.tap*, *allure-results.json* | `junit/xml` | **Test report**: new failures, fixed, flaky tests | [Test reports](/docs/user-guide/other-viewers#test-reports) |
 | *.html* | `text/html` | **HTML**, in a frame, without scripts | [HTML reports](/docs/user-guide/other-viewers#html-reports) |
-| *.pcd* | `pointcloud/pcd` | **Point cloud** in 3D, with the reference's and a ground truth | [Point clouds](/docs/user-guide/other-viewers#point-clouds-and-trajectories) |
-| any, e.g. *.tsv* | `6dof/txt` | **6DoF trajectory**, with the reference's and the ground truth | [Trajectories](/docs/user-guide/other-viewers#point-clouds-and-trajectories) |
+| *.pcd*, *.ply*, *.las* | `pointcloud/pcd` | **Point cloud** in 3D, with the reference's and a ground truth | [Point clouds](/docs/user-guide/other-viewers#point-clouds-and-trajectories) |
+| *.npy*, *.npz*, *.nc*, *.fits*, *.tif* with floats or elevations | `field` | **Field of numbers**: the values as colors, the same as the reference's, and their difference in their own unit | [Fields](/docs/user-guide/other-viewers#fields) |
+| *.nii*, *.mrc*, *.map*, gzipped too | `volume` | **Volume**: slices of a 3D scan or map, with the reference's, label maps and a ground truth | [Volumes](/docs/user-guide/other-viewers#volumes) |
+| *.tum*, others with the `type` | `6dof/txt` | **6DoF trajectory**, with the reference's and the ground truth | [Trajectories](/docs/user-guide/other-viewers#point-clouds-and-trajectories) |
 | any | `pointcloud/txt` | A time-of-flight camera's frames: point clouds and depth maps (legacy layout) | |
-| anything else: *.txt*, *.json*, *.log*... | `text/plain` | **Text**, diffed with the reference's | [Text](/docs/user-guide/other-viewers#text) |
+| anything else: *.txt*, *.json*, *.log*... | `text` | **Text**, diffed with the reference's | [Text](/docs/user-guide/other-viewers#text) |
 
 <Anchor id="video-viewer" /><Anchor id="point-clouds-and-trajectories" />
-What each viewer reads (video codecs, point cloud formats, the trajectories' columns...) and its options are in
+What each viewer reads (video codecs, point cloud formats, volumes' data types, the trajectories' columns...) and its options are in
 [Viewers and file formats](/docs/viewers).
 
-## Show several files, hide the debug ones {#hidden-by-default}
+With a `type` that no viewer knows, cards say so instead of showing the file: `qa doctor` lists those, with the closest name.
+
+## Show several files, hide the debug ones {/* #hidden-by-default */}
 Cards show the visualizations in the order of the list. Those with `default_hidden: true` start hidden: people turn
-them on in the **View options**. Hide the debug plots and the large files.
+them on in the **View options**, or from a card that shows nothing else, which says they're hidden. Hide the debug
+plots and the large files.
 
 ```yaml title="qaboard.yaml" {7-9}
 outputs:
@@ -83,7 +103,25 @@ outputs:
 Give each visualization a `name`: the View options list it by its name (or by its `label`, if you give one), and the
 web app shows and hides visualizations by name. Visualizations without a name are shown and hidden together.
 
-## Show each test what matters for it {#per-test-views}
+## Choose the image that stands for a run {/* #cover */}
+[Tiles and rows](/docs/user-guide/commit-page#layouts) show one small image per run. QA-Board
+[picks it](/docs/user-guide/commit-page#covers) from the names of your visualizations: a result rather than an input, a mask or a plot.
+When it picks the wrong one, say which with `cover: true`:
+
+```yaml title="qaboard.yaml" {7}
+outputs:
+  visualizations:
+    - name: Photo
+      path: photo.jpg
+    - name: Contours
+      path: contours.png
+      cover: true
+```
+
+It can be an image, a video or a [pattern](#dynamic-visualizations). To make an image for the tiles only, e.g. a crop of what
+matters, give it `default_hidden: true` too: it stays out of the cards.
+
+## Show each test what matters for it {/* #per-test-views */}
 A batch often mixes tests that each have their own thing to look at: a histogram for one, a debug image for another,
 the profile across an edge for a third. A run can say what its card opens on, with a `view` mapping. It goes in the
 batch's configurations, or in the [input's metadata](/docs/metadata-integration-external-databases):
@@ -114,6 +152,19 @@ view:
   show: [Output, Edge profile]
 ```
 
+A codec's tests care about what each output lost of its input. There is no need to save difference images: ask
+the viewer to compare the output and its reference with the input, and it shows each one's difference with it, and
+[which is further](/docs/user-guide/image-viewer#compare-both-with-a-target):
+
+```yaml title="qa/batches.yaml"
+codec:
+  inputs:
+  - photos/
+  configs:
+  - base
+  - view: {images: {mode: difference, target: input, diff: {method: deltaE, max: 3, scale: log}}}
+```
+
 *qaboard.yaml* still lists the visualizations: a run picks among them. Runs that say nothing show the project's
 defaults, like before.
 
@@ -121,11 +172,18 @@ defaults, like before.
 |---|---|
 | `show` | The names of the visualizations the run's card shows by default, instead of the project's (those without `default_hidden`). Names that aren't in *qaboard.yaml* are ignored. |
 | `images.mode` | How the run's images are compared until people pick a mode: `side-by-side`, `wipe`, `single` or `difference`. |
+| `images.compare` | What the run's images are compared with instead of the reference, until people pick in the **vs** menu: `input` (the run's input), or a file of the run by its path, like `gt/{name}`. In the path, `{name}`, `{stem}` and `{dir}` stand for the shown image's file name, its name without extension and its folder. |
+| `images.target` | The same values, as the [target](/docs/user-guide/image-viewer#compare-both-with-a-target): the image and its reference are both compared with it, and the images open on their **Difference** unless `mode` says otherwise. It wins over `compare`. |
+| `images.diff` | The settings of the [difference](/docs/user-guide/image-viewer#the-difference) until people change them: `method` (`perceptual`, `deltaE`, `absolute`, `signed` or `exact`), its `max` (perceptual: a fraction, like `0.05`; deltaE) or `gain` (absolute, signed), `scale` (`linear` or `log`) and `aggregation` (`max`, `rms` or `mean`: what a point shows when zoomed out, for `absolute`). Given whole: the last `diff` replaces the others. |
 | `images.analysis` | Opens the analysis panel under the run's images, on `histogram`, `profiles` (rows and columns) or `stats`. |
 | `images.roi` | [Regions of interest](#regions-of-interest). A `roi` key next to `view` does the same. |
 
 - **Image options are for all the run's images**, not for one visualization: they also apply to an image opened from
-  the **Output Files**.
+  the **Output files**.
+- **`input` needs an input the server reads**: an image (or a format your image servers open) in the storage or a
+  [data folder](/docs/backend-admin/storage#data-folders), like in the viewer's
+  [**vs** menu](/docs/user-guide/image-viewer#compare-with-another-file-of-the-run). When a run doesn't have the file
+  asked for, its viewer says so and compares with the reference. Values the viewer doesn't know are ignored.
 - **When several apply**, the input's metadata comes first, then the configurations in order: the last one wins, key
   by key, and lists of regions add up.
 - **People keep the last word.** What they turn on or off in the **View options** applies to all runs, and
@@ -135,11 +193,12 @@ defaults, like before.
   runs' configuration tags, and ignores it when it matches runs with the reference's. A `view` that isn't a mapping,
   like `view: left`, stays your own parameter.
 
-## Every file your run writes {#output-files}
+## Every file your run writes {/* #output-files */}
 A visualization only chooses what shows on the cards: QA-Board keeps every file your run writes in
 `context.output_dir`.
-- The **Output Files** view lists all of a run's files, and which differ from the reference's: see
-  [the commit page](/docs/user-guide/commit-page#output-files). `qa` writes their sizes and hashes in
+- The **Output files** view lists all of a run's files, and which differ from the reference's: see
+  [the commit page](/docs/user-guide/commit-page#output-files). A file opens there with the `type` and options of the first
+  visualization whose `path` matches it, also when it's `default_hidden`. `qa` writes their sizes and hashes in
   *manifest.outputs.json* at the end of each run, next to the run's log (*log.txt*) and metrics (*metrics.json*).
 - The [file browser](/docs/user-guide/files) opens any run's folder.
 - `qa run` empties the output directory before it runs your code. To keep what's there, e.g. your own cache, use
@@ -147,7 +206,7 @@ A visualization only chooses what shows on the cards: QA-Board keeps every file 
 - Where the files are saved and when they are deleted: [Where is the data saved?](/docs/storage/where-is-the-data) and
   [Deleting old data](/docs/storage/deleting-old-data).
 
-## Show a file per frame, stage or step {#dynamic-visualizations}
+## Show a file per frame, stage or step {/* #dynamic-visualizations */}
 When runs write one file per frame, pipeline stage or iteration, one visualization can offer them all. Name the part
 of the path that changes with `:`, here `:stage`:
 
@@ -168,7 +227,8 @@ select. The value applies to all the runs' cards, unless people choose it **Per 
 />
 
 - **Name the parts of your paths** for your users: each option is labeled after its part, `:stage` as *Stage*,
-  `:noise_level` as *Noise level*. Visualizations that use the same name share the option.
+  `:noise_level` as *Noise level*. Visualizations that use the same name share the option. It shows only when one of
+  them does, and keeps its value meanwhile.
 - **Runs don't need the same values.** The View options offer the values of all runs, and sort numbers as numbers
   (`2` before `10`). Until people pick a value, each run shows its own default: its last value when the values are
   numbers (e.g. its last frame), else its first. When a run doesn't have the selected value, its card shows the
@@ -208,7 +268,7 @@ With regular expressions:
 
 </details>
 
-## Preset regions of interest {#regions-of-interest}
+## Preset regions of interest {/* #regions-of-interest */}
 The image and video viewers show thumbnails of regions of interest above the images, to jump to the details that
 matter: your presets, and the regions where the images differ most. The viewer opens on the first preset.
 
@@ -228,7 +288,7 @@ Presets are a list of regions under the key `roi` (or `view.images.roi`, with th
 A run with both shows both, the input's first. Runs on other inputs, or of other batches, show their own on the
 same page: you don't need a *qaboard.yaml* per batch.
 
-### Regions of an input, in its metadata {#regions-per-input}
+### Regions of an input, in its metadata {/* #regions-per-input */}
 Your entrypoint's `metadata(context)` returns what you know about an input, as a dict: put the regions under `roi`.
 The camera ISP example reads them from a YAML file next to each photo, when there is one:
 
@@ -239,7 +299,7 @@ The camera ISP example reads them from a YAML file next to each photo, when ther
 The regions can come from anywhere `metadata()` can read: a file next to the input, a spreadsheet, your database of
 test charts. More on metadata: [Input metadata](/docs/metadata-integration-external-databases).
 
-### Regions of a batch, in a configuration {#regions-per-batch}
+### Regions of a batch, in a configuration {/* #regions-per-batch */}
 Add a mapping with a `roi` key to the batch's configurations. This batch checks the corners of every photo:
 
 ```yaml title="qa/batches.yaml"
@@ -261,7 +321,7 @@ With `qa run`, give the mapping as JSON: `qa --config base --config '{"roi": [{"
 - The regions are part of the runs' configuration: with other regions, `qa batch` makes new runs. For regions that
   change often, prefer the input's metadata.
 
-### What a region is {#region-format}
+### What a region is {/* #region-format */}
 
 | Key | What it is |
 |---|---|
@@ -271,8 +331,8 @@ With `qa run`, give the mapping as JSON: `qa --config base --config '{"roi": [{"
 | `color` | Optional: the color of its outline, as in CSS (`orange`, `#f5498b`). |
 | `image_width`, `image_height` | Optional: the size of the image the region was drawn on, when it's not the image shown. |
 
-Regions are in the pixels of the image shown. When that image is smaller than the one the regions were drawn on,
-e.g. a downscaled output, the viewer scales them if it knows the original size: give `image_width` and
+Regions are in the pixels of the image shown. That image can be smaller than the one the regions were drawn on, e.g. a
+downscaled output. The viewer then scales them if it knows the original size: give `image_width` and
 `image_height` on a region, or `width` and `height` in the input's metadata, for all the input's regions.
 
 ```yaml title="An input's metadata, for outputs smaller than the input"
@@ -282,7 +342,10 @@ roi:
 - {x: 400, y: 160, w: 640, h: 800, label: Window frame (halos), color: orange}
 ```
 
-### Write presets from the web app {#copy-a-region}
+Regions of sounds have a `start` and an `end`, in seconds, instead of `x`, `y`, `w` and `h`: see
+[moments to listen to](/docs/viewers#audio-regions).
+
+### Write presets from the web app {/* #copy-a-region */}
 Zoom on what you want to keep, then pick **Copy the view as a region** in the regions menu. You get the size of the
 image and the region's line:
 
@@ -295,7 +358,7 @@ height: 816
 Paste the line under `roi`, and give it a label. Regions are saved with the runs: they show on the runs made after
 you add them. How people use regions: [the image viewer](/docs/user-guide/image-viewer#regions-of-interest).
 
-## Make room on the cards {#styles}
+## Make room on the cards {/* #styles */}
 <Anchor id="custom-styles" />
 
 Cards take the page's whole width, one under the other, with their visualizations one under the other. Images,
@@ -303,7 +366,8 @@ videos and HTML reports fill the card, but not more than the window's height: an
 scrolls. Plots, point clouds, test reports and benchmarks keep their own size.
 
 To see several cards side by side, set their width in `outputs.style`: they're at most that wide, and as many as fit
-share a row. Set a visualization's size in its `style`: `width`, and for HTML reports `maxHeight` (or `none`).
+share a row. People can still see them as wide as the page, with the button above the cards
+([run cards](/docs/user-guide/commit-page#run-cards)). Set a visualization's size in its `style`: `width`, and for HTML reports `maxHeight` (or `none`).
 
 ```yaml title="qaboard.yaml"
 outputs:
@@ -317,22 +381,24 @@ outputs:
         maxHeight: 2000px   # taller than the window, before it scrolls
 ```
 
-## The view commit pages open on {#default-view}
+## The view commit pages open on {/* #default-view */}
 Commit pages open on **Visualizations** when *qaboard.yaml* declares some, else on the metrics' **Summary** when the runs
-have metrics, else on the runs' **Output Files**. When every run failed, they open on the **Logs**. To always open
+have metrics, else on the runs' **Output files**. When every run failed, they open on the **Logs**. To always open
 another view, set `outputs.default_tab_details`:
 
 ```yaml title="qaboard.yaml"
 outputs:
-  default_tab_details: summary   # or table-kpi (Metrics Table), table-compare (Metrics Diff), output-list, bit-accuracy, logs
+  default_tab_details: summary   # or metrics-table, metrics-diff, visualizations, output-files, logs
 ```
 
-Links that name a view (`selected_views` in the URL) still open it.
+Links that name a view (`selected_views` in the URL) still open it. The views' older names (`table-kpi`,
+`table-compare`, `output-list`, `bit-accuracy`) still work, here and in links; older QA-Board servers
+only know those.
 
-## Viewer options {#viewer-options}
+## Viewer options {/* #viewer-options */}
 <Anchor id="viewer-configuration" />
 
-Other keys of a visualization go to its viewer: `side_by_side: false` draws a plot over the reference's, `fps` sets a
+Other keys of a visualization go to its viewer: `side_by_side: true` first shows plots next to the reference's, `fps` sets a
 video's frame rate, `point_size` a point cloud's. Each viewer's options are in
 [Viewers and file formats](/docs/viewers).
 
@@ -346,6 +412,7 @@ video's frame rate, `point_size` a point cloud's. Each viewer's options are in
 | `path` | The file, relative to the run's output directory, or a [pattern](#dynamic-visualizations). |
 | `type` | The viewer, when the extension doesn't say it: see [the table](#available-file-viewers). |
 | `default_hidden` | `true` to start hidden. |
+| `cover` | `true` for the image that [stands for the run](#cover) in tiles and rows. |
 | `display` | With a pattern: `single` (default) shows the file picked in the View options, `all` every matching file, `viewer` gives the pattern to the viewer. |
 | `style` | CSS for the viewer, e.g. `width`. |
 | Other keys | Options of the viewer: see [Viewers and file formats](/docs/viewers). |
@@ -365,13 +432,15 @@ outputs:
       default: false
 ```
 
-## When nothing shows {#troubleshooting}
+## When nothing shows {/* #troubleshooting */}
 - **Invalid visualization path** on the cards: the web app can't read a `path` pattern. Hover the tag for the error.
 - A line like **2 more without files in these runs**, under the visualizations of the View options: hover it to see
-  which visualizations found no file in the runs shown. Compare their `path` with the run's files in **Output Files**.
+  which visualizations found no file in the runs shown. Compare their `path` with the run's files in **Output files**.
 - A run without the file shows nothing for that visualization. A file only the new run has shows alone, without the
   reference's.
 - You changed *qaboard.yaml* but the cards didn't: see [when the web app sees your changes](#show-an-image).
+- A card that only says its visualizations are hidden, or that none of them has files in its run: its buttons show
+  them, or [add one](#try-in-the-web-app) for the run's files.
 
 ## Examples
 The demo projects show complete configurations, with what they look like in the web app:

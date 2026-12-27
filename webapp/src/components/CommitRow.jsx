@@ -24,25 +24,42 @@ import { LoginMenuItem } from "./authentication/login";
 import { CommitAvatar } from "./avatars";
 import { DoneAtTag } from "./DoneAtTag";
 import { LazyPopover, LazyTooltip } from "./LazyPopover";
-import { format, shortId, pretty_label, metric_info, is_placeholder_commit } from "../utils";
+import { format, shortId, pretty_label, metric_info, is_placeholder_commit, placeholder_hint, placeholder_title } from "../utils";
 import { commit_url as git_commit_url } from "../git"
 import { milestones_of, milestone_name } from '../milestones/api'
 import { useMilestones } from '../milestones/hooks'
-import { copyDirectory } from './logs/DirectoryActions'
+import { CopyFolderMenuItems } from './logs/DirectoryActions'
 import { copyWithToast } from '../utils/clipboard'
-import { hasPathMappings } from '../utils/paths'
 import { toaster } from "../toaster";
+import { aggregateTarget, headlineAggregate } from "../metricGroups";
+import { toRelative, formatDateTime } from '../utils/dates';
+import { missed_text, nb_missed } from "../missed";
+import { headline_metric_key } from "../keyMetrics";
 
+// The results go under the message when they don't fit next to it (phones)
 const CommitDetails = styled.div`
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
+  gap: 6px 0;
   flex-grow: 1;
+  min-width: 0;
   padding-left: 10px;
 `;
 
 const Message = styled.span`
   font-weight: 600;
+`;
+
+// The commit's message opens its page: it reads as text, a link when pointed at
+const MessageLink = styled(Link)`
+  && {
+    color: inherit;
+  }
+  &&:hover {
+    color: var(--qa-link);
+  }
 `;
 
 // The commit message's body, after its first line
@@ -54,6 +71,8 @@ const MessageBody = styled.div`
 `;
 
 const CommitContent = styled.div`
+  flex: 1 1 260px;
+  min-width: 0;
   padding-right: 10px;
   max-width: 750px;
 `;
@@ -65,6 +84,33 @@ const CommitRowWrapper = styled.li`
   color: var(--qa-text);
   padding: 10px 0;
   margin: 0;
+  /* phones: the avatar at the top, by the message; buttons big enough for fingers, apart from each other and from the
+     tags */
+  @media (max-width: 640px) {
+    & > :first-child {
+      align-self: flex-start;
+      margin-top: 2px;
+    }
+    & > :first-child, & > :first-child img {
+      width: 32px;
+      height: 32px;
+    }
+    .${Classes.BUTTON} {
+      min-width: 32px;
+      min-height: 32px;
+    }
+  }
+`;
+
+// The hash, its copy button, the menu, the branch and when it ran: on phones, a row that wraps, with room between them
+const CommitMeta = styled.div`
+  @media (max-width: 640px) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0 4px;
+    margin-top: 2px;
+  }
 `;
 
 const has_outputs_in_batch = label => commit => {
@@ -127,15 +173,23 @@ const OtherBatches = ({ project, commit, labels }) => <div>
       {batch.failed_outputs > 0 && <span title={`${batch.failed_outputs} failed`} style={{marginLeft: '8px'}}>
         {batch.failed_outputs}<Icon icon="error" size={12} intent={Intent.DANGER} style={status_icon_style}/>
       </span>}
+      {nb_missed(batch) > 0 && <span title={missed_text(nb_missed(batch))} style={{marginLeft: '8px'}}>
+        {nb_missed(batch)}<Icon icon="warning-sign" size={12} intent={Intent.WARNING} style={status_icon_style}/>
+      </span>}
     </LinkButton>
   })}
 </div>
 
-// We compare the batch with the same batch in the reference commit
-const commit_page = (project, commit, label) => {
-  const search = label !== 'default' ? `?${new URLSearchParams({ batch: label, batch_ref: label })}` : ''
+// We compare the batch with the same batch in the reference commit, else with the CI's (available_batch)
+export const commit_page = (project, commit, label) => {
+  const search = label && label !== 'default' ? `?${new URLSearchParams({ batch: label, batch_ref: label })}` : ''
   return `/${project}/commit/${commit.id}${search}`
 }
+
+// Its batches were all deleted, e.g. to run tests on it again: it had runs (latest_output_datetime is never cleared)
+export const batches_deleted = commit => Object.keys(commit.batches ?? {}).length === 0 && !!commit.latest_output_datetime;
+const run_tests_page = (project, commit) => `/${project}/commit/${commit.id}?selected_views=tuning`;
+const batches_deleted_tooltip = "Its batches were deleted. Run tests on it again from Run tests / tuning.";
 
 
 const CommitResults = ({ project, project_data = {}, commit, className, default_batch = "default" }) => {
@@ -154,10 +208,14 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
     )
       return (
         <div className={className}>
-        <AnchorButton variant="minimal" href={code_url} text="View the commit" endIcon="share" />
+        {code_url && <AnchorButton variant="minimal" href={code_url} text="View the commit" endIcon="share" />}
         {commit.is_recent
           ? <LazyTooltip content={<span>The CI may still be running: results appear once <code>qa batch</code> uploads them.</span>}>
               <Tag minimal icon="time" style={{ marginLeft: "10px" }}>Waiting for results</Tag>
+            </LazyTooltip>
+          : batches_deleted(commit)
+          ? <LazyTooltip content={batches_deleted_tooltip}>
+              <LinkButton style={{ marginLeft: "10px" }} to={run_tests_page(project, commit)} variant="minimal" icon="play" text="Batches deleted: run tests"/>
             </LazyTooltip>
           : <LazyTooltip content="No run was uploaded for this commit. Check its CI pipeline.">
               <LinkButton
@@ -171,12 +229,23 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
         </div>
       );
 
-    const formatter = v => format(v, {precision: 3})
     let tuning_batches_labels = Object.keys(commit.batches).filter(label => label !== ci_batch_label);
 
-    const { available_metrics={}, default_metric } = project_data.data?.qatools_metrics || {};
-    const default_metric_info = default_metric ? metric_info(available_metrics, default_metric) : {};
-    const aggregate_tooltip = aggregate => `${default_metric_info.label ?? default_metric_info.key}: ${aggregate} over the ${ci_batch.valid_outputs} runs of ${pretty_label(ci_batch)}`
+    const { available_metrics={} } = project_data.data?.qatools_metrics || {};
+    const headline_metric = headline_metric_key(project_data.data?.qatools_metrics, ci_batch.aggregated_metrics);
+    const default_metric_info = headline_metric ? metric_info(available_metrics, headline_metric) : {};
+    const formatter = v => format(v, { precision: default_metric_info.precision ?? 3 });
+    // metrics that add up (e.g. test counts) show the batch's total, not a median and an average per run
+    const headline = headlineAggregate(default_metric_info, ci_batch.aggregated_metrics);
+    const sum_headline = headline?.sum ? headline : null;
+    // the median and the average, or the one the metric's definition asks for
+    const only = ['median', 'average'].includes(default_metric_info.aggregation) ? default_metric_info.aggregation : null;
+    const targets = {
+      median: aggregateTarget(default_metric_info, ci_batch.aggregated_metrics[`${default_metric_info.key}_median`]),
+      average: aggregateTarget(default_metric_info, ci_batch.aggregated_metrics[`${default_metric_info.key}_average`]),
+    };
+    const aggregate_intent = aggregate => targets[aggregate]?.misses ? Intent.DANGER : undefined;
+    const aggregate_tooltip = aggregate => `${default_metric_info.label ?? default_metric_info.key}: ${aggregate} over the ${ci_batch.valid_outputs} runs of ${pretty_label(ci_batch)}${targets[aggregate] ? `, ${targets[aggregate].text}` : ''}`
     // const default_metric_info = available_metrics['WB_Err_HSV'] || {};
     
     let status_messages = (
@@ -210,6 +279,17 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
             </LinkTag>
           </LazyTooltip>
         )}
+        {nb_missed(ci_batch) > 0 && (
+          <LazyTooltip content="They ran, and their results aren't good enough: the commit's page says why">
+            <LinkTag
+              to={commit_page(project, commit, ci_batch_label)}
+              intent={Intent.WARNING}
+              style={{ marginRight: "4px" }}
+            >
+              {missed_text(nb_missed(ci_batch))}
+            </LinkTag>
+          </LazyTooltip>
+        )}
         {tuning_batches_labels.length > 0 && (
           <LazyTooltip inheritDarkTheme={false} hoverCloseDelay={2000} content={<OtherBatches project={project} commit={commit} labels={tuning_batches_labels}/>}>
             <Tag
@@ -228,9 +308,12 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
           variant="minimal"
           text="No results"
         />}
-        {ci_batch.valid_outputs > 0 &&
+        {ci_batch.valid_outputs > 0 && sum_headline && <LazyTooltip content={aggregate_tooltip('total')}><Tag style={{ marginRight: "4px" }} minimal>
+          <strong>{formatter(default_metric_info.scale * sum_headline.value)}{default_metric_info.suffix}</strong> {default_metric_info.short_label}
+        </Tag></LazyTooltip>}
+        {ci_batch.valid_outputs > 0 && !sum_headline &&
             <Fragment>
-              {ci_batch.aggregated_metrics[`${default_metric_info.key}_median`] !== ci_batch.aggregated_metrics[`${default_metric_info.key}_average`] && <LazyTooltip content={aggregate_tooltip('median')}><Tag minimal style={{ marginRight: "4px" }}>
+              {only !== 'average' && (only === 'median' ? headline : ci_batch.aggregated_metrics[`${default_metric_info.key}_median`] !== ci_batch.aggregated_metrics[`${default_metric_info.key}_average`]) && <LazyTooltip content={aggregate_tooltip('median')}><Tag minimal intent={aggregate_intent('median')} style={{ marginRight: "4px" }}>
                 <strong>
                   {formatter(
                     default_metric_info.scale *
@@ -240,9 +323,9 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
                   )}
                   {default_metric_info.suffix}
                 </strong>{" "}
-                median{" "}
+                median{" "}{only && default_metric_info.short_label}
               </Tag></LazyTooltip>}
-              {ci_batch.aggregated_metrics[`${default_metric_info.key}_median`] !== undefined && <LazyTooltip content={aggregate_tooltip('average')}><Tag style={{ marginRight: "4px" }} minimal>
+              {only !== 'median' && ci_batch.aggregated_metrics[`${default_metric_info.key}_median`] !== undefined && <LazyTooltip content={aggregate_tooltip('average')}><Tag style={{ marginRight: "4px" }} minimal intent={aggregate_intent('average')}>
                 <strong>
                   {formatter(
                     default_metric_info.scale *
@@ -254,13 +337,13 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
                 </strong>{" "}
                 avg {default_metric_info.short_label}
               </Tag></LazyTooltip>}
-              {/* more than the main metric's median, average and sum */}
-              {Object.keys(ci_batch.aggregated_metrics).length > 3 && <LazyTooltip content={<>
+              {/* more than the main metric's median, average, sum and geometric mean */}
+              {Object.keys(ci_batch.aggregated_metrics).length > 4 && <LazyTooltip content={<>
                 <strong>All aggregated metrics</strong>
                 <ul className={Classes.LIST}>
                   {Object.entries(ci_batch.aggregated_metrics || {}).map(([k, v]) => (
                     <li key={k}>
-                      <strong>{k}:</strong> {formatter(v)}
+                      <strong>{k}:</strong> {format(v, { precision: 3 })}
                     </li>
                   ))}
                 </ul>
@@ -277,7 +360,7 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
         {ci_batch.valid_outputs > 0 && (
           <LazyTooltip content={`Open the ${runs(ci_batch.valid_outputs)} of the ${pretty_label(ci_batch)} batch`}>
             <LinkButton
-              style={{ marginLeft: "6px" }}
+              className="commit-runs"
               to={commit_page(project, commit, ci_batch_label)}
               variant="outlined"
               size="small"
@@ -290,6 +373,19 @@ const CommitResults = ({ project, project_data = {}, commit, className, default_
 }
 const CommitResultsStyled = styled(CommitResults)`
   margin-left: auto;
+  .commit-runs {
+    margin-left: 6px;
+  }
+  /* phones: under the message, the tags and the runs' button on rows that wrap together */
+  @media (max-width: 640px) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 0;
+    .commit-runs {
+      margin-left: 0;
+    }
+  }
 `;
 
 const CommitShortId = styled.a`
@@ -316,10 +412,12 @@ const CommitMenu = ({ commit, project, project_data = {}, style }) => {
   const is_subproject = git.path_with_namespace !== project;
   const commit_milestones = milestones_of(useMilestones(project), {project, commit: commit.id})
   const short_id = shortId(project, commit.id)
+  // "of abcdef12", or for runs outside git "from alice's machine"
+  const of_commit = is_placeholder_commit(commit.id) ? placeholder_title(commit.id).replace(/^Runs /, '') : `of ${short_id}`
   const deleteRuns = ({ url, all_projects }) => {
     closeConfirmation()
     setWaiting(true)
-    const what = `all the runs of ${short_id}${all_projects ? ' in all projects' : ''}`
+    const what = `all the runs ${of_commit}${all_projects ? ' in all projects' : ''}`
     toaster.show({message: `Deleting ${what}…`, icon: 'time'}, 'delete-commit');
     http.delete(url)
       .then(({ data }) => {
@@ -340,8 +438,7 @@ const CommitMenu = ({ commit, project, project_data = {}, style }) => {
     <LazyPopover
       placement="bottom"
       content={<Menu>
-        {hasPathMappings() && <MenuItem text="Copy directory" label={<Tag minimal>windows</Tag>} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(commit.artifacts_url, { windows: true })} />}
-        <MenuItem text="Copy directory" label={hasPathMappings() ? <Tag minimal>linux</Tag> : undefined} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(commit.artifacts_url)} />
+        <CopyFolderMenuItems url={commit.artifacts_url} what="the commit's artifacts" text="Copy directory" className={Classes.TEXT_MUTED} minimal/>
         <MenuItem text="View in browser" rel="noopener noreferrer" target="_blank" href={commit.artifacts_url} className={Classes.TEXT_MUTED} minimal icon="folder-shared-open"/>
         <MenuDivider title="Manage"/>
         {!is_logged && <LoginMenuItem text="Sign in to delete runs"/>}
@@ -387,7 +484,7 @@ const CommitMenu = ({ commit, project, project_data = {}, style }) => {
       onConfirm={() => deleteRuns(confirm_delete)}
       onClosed={() => setConfirmDelete(null)}
     >
-      <p><strong>Delete all the runs of {short_id}{confirm_delete.all_projects ? ', in all projects' : ''}?</strong></p>
+      <p><strong>Delete all the runs {of_commit}{confirm_delete.all_projects ? ', in all projects' : ''}?</strong></p>
       <p>Their output files and metrics will be deleted. This can't be undone.</p>
       {!!milestones_title && <p>{milestones_title}.</p>}
     </Alert>}
@@ -411,7 +508,8 @@ const MilestoneStar = ({ milestones }) => <LazyTooltip content={<span>Milestone{
 </LazyTooltip>
 
 
-// A few lines per commit: its message, its body's first line, hash, branch, date and committer, then its CI batch's results
+// A few lines per commit: its message (the link to its page), its body's first line, hash, branch, date and committer,
+// then the results of its batch: the CI's `default`
 const ComfortableCommitRow = ({ commit, project, project_data = {}, className, tag, default_batch }) => {
   const commit_url = git_commit_url(project_data, commit.id)
   const has_data = !!commit?.authored_datetime
@@ -420,6 +518,7 @@ const ComfortableCommitRow = ({ commit, project, project_data = {}, className, t
   const [message_title, ...message_body_lines] = (commit.message ?? '').split(/\r?\n/)
   const message_body = message_body_lines.join('\n').trim()
   const short_id = shortId(project, commit.id)
+  const placeholder = is_placeholder_commit(commit.id)
   const prefetch = usePrefetchCommitPage(project, has_data ? commit.id : null)
 
   return (
@@ -433,30 +532,39 @@ const ComfortableCommitRow = ({ commit, project, project_data = {}, className, t
         <CommitContent style={{ maxWidth: "600px" }}>
           {tag}
           {commit_milestones.length > 0 && <MilestoneStar milestones={commit_milestones}/>}
-          <Message className={maybe_skeletton}>{has_data ? message_title : 'xxxxxxxxxx xxxxxx xxxxxxxxx xxxxxxxxxxx'}</Message>
+          <Message className={maybe_skeletton}>{has_data
+            ? <MessageLink to={commit_page(project, commit, ci_batch_of(commit, default_batch).label)}>{message_title || short_id}</MessageLink>
+            : 'xxxxxxxxxx xxxxxx xxxxxxxxx xxxxxxxxxxx'}</Message>
           {has_data && !!message_body && <MessageBody className={Classes.TEXT_MUTED} title={message_body}>{message_body}</MessageBody>}
-          <div>
-            <LazyTooltip content="View the commit's diff">
-              <CommitShortId href={commit_url}>
-                {short_id}
-              </CommitShortId>
-            </LazyTooltip>
-            <CopyHashButton commit={commit} style={{marginLeft: '2px'}}/>
+          <CommitMeta>
+            {/* runs outside git: no commit id or branch to show (normalize_commit) */}
+            {!placeholder && <>
+              <LazyTooltip content="View the commit's diff">
+                <CommitShortId href={commit_url}>
+                  {short_id}
+                </CommitShortId>
+              </LazyTooltip>
+              <CopyHashButton commit={commit} style={{marginLeft: '2px'}}/>
+            </>}
             <CommitMenu commit={commit} project={project} project_data={project_data} style={{marginRight: '6px'}}/>
 
-            <Icon icon="git-branch" style={{ marginRight: '4px' }} />
-            <Link
-              style={{
-                color: "var(--qa-text-secondary)",
-                marginRight: '5px',
-                marginTop: !!commit.message && '4px',
-              }}
-              to={`/${project}/commits/${(commit.branch || '')}`}
-            >
-              {(commit.branch || '')}
-            </Link>
+            {/* the icon and the branch's name wrap together, to the next line when the name doesn't fit (phones) */}
+            {!!commit.branch && <span style={{ display: 'inline-block', maxWidth: '100%' }}>
+              <Icon icon="git-branch" style={{ marginRight: '4px' }} />
+              <Link
+                style={{
+                  color: "var(--qa-text-secondary)",
+                  marginRight: '5px',
+                  marginTop: !!commit.message && '4px',
+                  overflowWrap: 'anywhere',
+                }}
+                to={`/${project}/commits/${commit.branch}`}
+              >
+                {commit.branch}
+              </Link>
+            </span>}
             <DoneAtTag project={project} commit={commit} />
-          </div>
+          </CommitMeta>
         </CommitContent>
 
         <CommitResultsStyled project={project} project_data={project_data} commit={commit} default_batch={default_batch}/>
@@ -480,6 +588,8 @@ const compact_columns = {
 // By the list's width, not the window's: compact lists must be in a <CompactListContainer>
 const compact_medium = 'commit-list (max-width: 860px)'
 const compact_narrow = 'commit-list (max-width: 560px)'
+// Phones: two lines per row, in a row's own grid (see CompactRowWrapper)
+const compact_phone = 'commit-list (max-width: 480px)'
 export const CompactListContainer = styled.div`
   container: commit-list / inline-size;
 `;
@@ -494,6 +604,9 @@ export const compact_columns_css = css`
   }
   @container ${compact_narrow} {
     grid-template-columns: ${compact_columns.narrow};
+  }
+  @container ${compact_phone} {
+    grid-template-columns: minmax(0, 1fr);
   }
 `;
 
@@ -538,6 +651,30 @@ const CompactRowWrapper = styled.li`
       display: none;
     }
   }
+  /* the message on its own line, the hash, branch, committer and results under it (their tags wrap); the menu on the
+     right, big enough for fingers. The hash's link opens the commit, its copy button is left to wider screens */
+  @container ${compact_phone} {
+    grid-template-columns: max-content max-content minmax(0, 1fr) max-content minmax(0, max-content) max-content;
+    grid-template-areas:
+      "status message message message message actions"
+      ". hash branch committer results actions";
+    gap: 2px 8px;
+    padding: 6px;
+    .compact-status { grid-area: status; align-self: start; margin-top: 2px; }
+    .compact-hash { grid-area: hash; }
+    .compact-message { grid-area: message; }
+    .compact-branch { grid-area: branch; }
+    .compact-committer { grid-area: committer; }
+    .compact-results { grid-area: results; }
+    .compact-actions { grid-area: actions; }
+    .compact-actions .${Classes.BUTTON} {
+      min-width: 32px;
+      min-height: 32px;
+    }
+    .compact-actions .copy-hash {
+      display: none;
+    }
+  }
 `;
 
 // Cells that cut what doesn't fit with an ellipsis
@@ -579,11 +716,14 @@ const CompactCell = styled.span`
   min-width: 0;
 `;
 
+// With many tags (pending, running, failed, other batches...), they wrap in their column instead of covering the date
 const CompactResultsCell = styled.span`
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 4px;
+  gap: 2px 4px;
+  min-width: 0;
   white-space: nowrap;
 `;
 
@@ -605,19 +745,23 @@ const RowActions = styled.span`
 `;
 
 
-// The status of the commit's CI batch, as an icon: finished, failed, running, waiting...
+// The status of the commit's batch (the CI's `default`), as an icon: finished, failed, running, waiting...
 export const commit_status = (commit, default_batch) => {
   const { batch } = ci_batch_of(commit, default_batch);
   const { valid_outputs = 0, pending_outputs = 0, running_outputs = 0, failed_outputs = 0 } = batch ?? {};
   const waiting_outputs = pending_outputs - running_outputs;
   if (failed_outputs > 0)
-    return { icon: 'error', intent: Intent.DANGER, label: `${failed_outputs} failed${valid_outputs > 0 ? `, ${valid_outputs} finished` : ''}` };
+    return { icon: 'error', intent: Intent.DANGER, label: `${failed_outputs} failed${nb_missed(batch) > 0 ? `, ${missed_text(nb_missed(batch))}` : ''}${valid_outputs > 0 ? `, ${valid_outputs} finished` : ''}` };
   if (pending_outputs > 0)
     return { icon: 'time', intent: Intent.PRIMARY, label: [running_outputs > 0 && `${running_outputs} running`, waiting_outputs > 0 && `${waiting_outputs} waiting for a runner`, valid_outputs > 0 && `${valid_outputs} finished`].filter(Boolean).join(', ') };
+  if (nb_missed(batch) > 0)
+    return { icon: 'warning-sign', intent: Intent.WARNING, label: `${missed_text(nb_missed(batch))}, ${valid_outputs} finished` };
   if (valid_outputs > 0)
     return { icon: 'tick-circle', intent: Intent.SUCCESS, label: `${runs(valid_outputs)} finished` };
   if (commit.is_recent)
     return { icon: 'time', label: 'Waiting for results' };
+  if (batches_deleted(commit))
+    return { icon: 'circle', label: 'Its batches were deleted' };
   return { icon: 'circle', label: 'No results' };
 }
 
@@ -630,7 +774,7 @@ const CommitStatusIcon = ({ commit, default_batch }) => {
   </LazyTooltip>;
 }
 
-// The CI batch's results, on one line: what's still running or failed, the main metric, and a link to the runs.
+// The results of the commit's batch (the CI's `default`), on one line: what's still running or failed, the main metric, and a link to the runs.
 // What doesn't fit (the median, all the aggregated metrics, other batches) is in tooltips.
 const CompactCommitResults = ({ project, project_data = {}, commit, default_batch = "default" }) => {
   if (commit.message === undefined || commit.message === null)
@@ -642,32 +786,41 @@ const CompactCommitResults = ({ project, project_data = {}, commit, default_batc
       ? <LazyTooltip content={<span>The CI may still be running: results appear once <code>qa batch</code> uploads them.</span>}>
           <Tag minimal icon="time">Waiting for results</Tag>
         </LazyTooltip>
+      : batches_deleted(commit)
+      ? <LazyTooltip content={batches_deleted_tooltip}>
+          <LinkButton to={run_tests_page(project, commit)} variant="minimal" size="small" icon="play" text="Batches deleted: run tests"/>
+        </LazyTooltip>
       : <LazyTooltip content="No run was uploaded for this commit. Check its CI pipeline.">
           <LinkButton to={page} className={Classes.TEXT_MUTED} variant="minimal" size="small" text="No results"/>
         </LazyTooltip>;
 
-  const formatter = v => format(v, {precision: 3})
   const waiting_outputs = ci_batch.pending_outputs - ci_batch.running_outputs;
   const other_batches = Object.keys(commit.batches).filter(label => label !== ci_batch_label);
-  const { available_metrics={}, default_metric } = project_data.data?.qatools_metrics || {};
-  const metric = default_metric ? metric_info(available_metrics, default_metric) : {};
+  const { available_metrics={} } = project_data.data?.qatools_metrics || {};
+  const headline_metric = headline_metric_key(project_data.data?.qatools_metrics, ci_batch.aggregated_metrics);
+  const metric = headline_metric ? metric_info(available_metrics, headline_metric) : {};
+  const formatter = v => format(v, { precision: metric.precision ?? 3 });
   const aggregated_metrics = ci_batch.aggregated_metrics ?? {};
   const median = aggregated_metrics[`${metric.key}_median`];
   const average = aggregated_metrics[`${metric.key}_average`];
+  const headline = headlineAggregate(metric, aggregated_metrics);
   const value = v => <>{formatter(metric.scale * v)}{metric.suffix}</>;
+  const median_target = aggregateTarget(metric, median);
+  const average_target = aggregateTarget(metric, average);
+  const headline_target = aggregateTarget(metric, headline?.value);
   const nb_aggregated_metrics = Object.keys(aggregated_metrics).length;
   const metrics_tooltip = <>
     {median !== undefined && <>
       <strong>{metric.label ?? metric.key}</strong> over the {runs(ci_batch.valid_outputs)} of {pretty_label(ci_batch)}
       <ul className={Classes.LIST}>
-        <li>median: {value(median)}</li>
-        <li>average: {value(average)}</li>
+        <li>median: {value(median)}{median_target && `, ${median_target.text}`}</li>
+        <li>average: {value(average)}{average_target && `, ${average_target.text}`}</li>
       </ul>
     </>}
-    {nb_aggregated_metrics > 2 && <>
+    {nb_aggregated_metrics > 4 && <>
       <strong>All aggregated metrics</strong>
       <ul className={Classes.LIST}>
-        {Object.entries(aggregated_metrics).map(([k, v]) => <li key={k}><strong>{k}:</strong> {formatter(v)}</li>)}
+        {Object.entries(aggregated_metrics).map(([k, v]) => <li key={k}><strong>{k}:</strong> {format(v, { precision: 3 })}</li>)}
       </ul>
     </>}
   </>;
@@ -682,11 +835,17 @@ const CompactCommitResults = ({ project, project_data = {}, commit, default_batc
     {ci_batch.failed_outputs > 0 && <LazyTooltip content="Failed: open the logs to see why">
       <LinkTag to={page} intent={Intent.DANGER}>{ci_batch.failed_outputs} failed</LinkTag>
     </LazyTooltip>}
+    {nb_missed(ci_batch) > 0 && <LazyTooltip content={`${missed_text(nb_missed(ci_batch))}: the commit's page says why`}>
+      <LinkTag to={page} intent={Intent.WARNING}>{nb_missed(ci_batch)} missed</LinkTag>
+    </LazyTooltip>}
     {other_batches.length > 0 && <LazyTooltip inheritDarkTheme={false} hoverCloseDelay={2000} content={<OtherBatches project={project} commit={commit} labels={other_batches}/>}>
       <Tag minimal intent={Intent.SUCCESS}>+{other_batches.length} batch{other_batches.length > 1 ? "es" : ""}</Tag>
     </LazyTooltip>}
-    {ci_batch.valid_outputs > 0 && median !== undefined && <LazyTooltip content={metrics_tooltip} className="compact-metric">
-      <Tag minimal><strong>{value(average)}</strong><span className="compact-metric-name"> avg {metric.short_label}</span></Tag>
+    {ci_batch.valid_outputs > 0 && headline?.sum && <LazyTooltip content={`${metric.label ?? metric.key}: total over the ${runs(ci_batch.valid_outputs)} of ${pretty_label(ci_batch)}`} className="compact-metric">
+      <Tag minimal><strong>{value(headline.value)}</strong><span className="compact-metric-name"> {metric.short_label}</span></Tag>
+    </LazyTooltip>}
+    {ci_batch.valid_outputs > 0 && headline && !headline.sum && <LazyTooltip content={metrics_tooltip} className="compact-metric">
+      <Tag minimal intent={headline_target?.misses ? Intent.DANGER : undefined}><strong>{value(headline.value)}</strong><span className="compact-metric-name"> {headline.prefix}{metric.short_label}</span></Tag>
     </LazyTooltip>}
     {ci_batch.valid_outputs > 0 && median === undefined && nb_aggregated_metrics > 2 && <LazyTooltip content={metrics_tooltip} className="compact-metric">
       <Tag minimal round aria-label="All aggregated metrics">…</Tag>
@@ -708,44 +867,57 @@ const CompactCommitRow = ({ commit, project, project_data = {}, className, tag, 
   const message = commit.message ?? ''
   const [message_title] = message.split(/\r?\n/)
   const short_id = shortId(project, commit.id)
+  const placeholder = is_placeholder_commit(commit.id)
   const date = DateTime.fromISO(commit.authored_datetime ?? '', { zone: 'utc' })
   const committer = commit.committer_name
   const prefetch = usePrefetchCommitPage(project, has_data ? commit.id : null)
 
   return (
     <CompactRowWrapper className={className} {...prefetch}>
-      <CompactCell><CommitStatusIcon commit={commit} default_batch={default_batch}/></CompactCell>
-      <LazyTooltip content="View the commit's diff">
-        <CommitShortId href={git_commit_url(project_data, commit.id)} className={has_data ? undefined : Classes.SKELETON}>
-          {short_id}
-        </CommitShortId>
-      </LazyTooltip>
-      <CompactMessage title={has_data ? message.trim() : undefined}>
+      <CompactCell className="compact-status"><CommitStatusIcon commit={commit} default_batch={default_batch}/></CompactCell>
+      <CompactCell className="compact-hash">
+        {placeholder
+          // runs outside git: no commit id (the row keeps its column)
+          ? <Icon icon="desktop" size={12} className={Classes.TEXT_MUTED} title={placeholder_hint}/>
+          : <LazyTooltip content="View the commit's diff">
+            <CommitShortId href={git_commit_url(project_data, commit.id)} className={has_data ? undefined : Classes.SKELETON}>
+              {short_id}
+            </CommitShortId>
+          </LazyTooltip>}
+      </CompactCell>
+      <CompactMessage className="compact-message">
         {tag}
         {commit_milestones.length > 0 && <MilestoneStar milestones={commit_milestones}/>}
-        {has_data ? message_title : skeleton_text('xxxxxxxxxx xxxxxx xxxxxxxxx xxxxxxxxxxx')}
+        {has_data
+          ? <MessageLink to={commit_page(project, commit, ci_batch_of(commit, default_batch).label)} title={message.trim()}>{message_title || short_id}</MessageLink>
+          : skeleton_text('xxxxxxxxxx xxxxxx xxxxxxxxx xxxxxxxxxxx')}
       </CompactMessage>
-      {has_data
-        ? <CompactLink to={`/${project}/commits/${commit.branch || ''}`} title={commit.branch}>
-            <Icon icon="git-branch" size={12}/>
-            <Ellipsis>{commit.branch || ''}</Ellipsis>
-          </CompactLink>
-        : skeleton_text('xxxxxxxx')}
-      {has_data
-        ? <CompactLink to={`/${project}/committer/${committer}`} title={committer} aria-label={committer}>
-            {/* the name says who it is: the picture is decoration */}
-            <span aria-hidden="true"><CommitAvatar commit={commit} size="20px"/></span>
-            <CommitterName>{committer}</CommitterName>
-          </CompactLink>
-        : skeleton_text('xxxxxxxxx')}
-      <span className={`${Classes.TEXT_MUTED} compact-date`} style={{ whiteSpace: 'nowrap' }} title={date.isValid ? date.toLocal().toLocaleString(DateTime.DATETIME_MED) : undefined}>
-        {has_data ? date.toRelative({ style: 'short' }) : skeleton_text('xx hours ago')}
+      <CompactCell className="compact-branch">
+        {!has_data ? skeleton_text('xxxxxxxx')
+          : commit.branch
+          ? <CompactLink to={`/${project}/commits/${commit.branch}`} title={commit.branch}>
+              <Icon icon="git-branch" size={12}/>
+              <Ellipsis>{commit.branch}</Ellipsis>
+            </CompactLink>
+          : null}
+      </CompactCell>
+      <CompactCell className="compact-committer">
+        {has_data
+          ? <CompactLink to={`/${project}/committer/${committer}`} title={committer} aria-label={committer}>
+              {/* the name says who it is: the picture is decoration */}
+              <span aria-hidden="true"><CommitAvatar commit={commit} size="20px"/></span>
+              <CommitterName>{committer}</CommitterName>
+            </CompactLink>
+          : skeleton_text('xxxxxxxxx')}
+      </CompactCell>
+      <span className={`${Classes.TEXT_MUTED} compact-date`} style={{ whiteSpace: 'nowrap' }} title={date.isValid ? formatDateTime(date.toLocal(), DateTime.DATETIME_MED) : undefined}>
+        {has_data ? toRelative(date, { style: 'short' }) : skeleton_text('xx hours ago')}
       </span>
-      <CompactResultsCell>
+      <CompactResultsCell className="compact-results">
         {has_data && <CompactCommitResults project={project} project_data={project_data} commit={commit} default_batch={default_batch}/>}
       </CompactResultsCell>
-      <RowActions>
-        <CopyHashButton commit={commit} className="copy-hash"/>
+      <RowActions className="compact-actions">
+        {!placeholder && <CopyHashButton commit={commit} className="copy-hash"/>}
         <CommitMenu commit={commit} project={project} project_data={project_data}/>
       </RowActions>
     </CompactRowWrapper>

@@ -198,6 +198,73 @@ body {
   margin: 0 16px 8px;
 }
 
+/* A user's HTML, SVG or XML file opened in a tab (UserFile.jsx): the page is the window, the file fills what the
+   headers leave. The header says it's a user's file, not QA-Board's */
+.fb-page-file {
+  height: 100vh;
+  min-height: 0;
+}
+.fb-main-file {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.fb-file {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.fb-usercontent {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 8px 6px 16px;
+  background: #fbf3e4;
+  border-bottom: 2px solid #c87619;
+  color: #1c2127;
+}
+.bp6-dark .fb-usercontent {
+  background: #3b2f20;
+  border-bottom-color: #ec9a3c;
+  color: #f6f7f9;
+}
+.fb-usercontent-icon {
+  color: #c87619;
+  flex: none;
+}
+.fb-usercontent-text {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+.fb-usercontent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.fb-file-image {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px;
+  background: repeating-conic-gradient(#e5e8eb 0% 25%, #fff 0% 50%) 50% / 20px 20px;
+}
+.fb-file-image img {
+  max-width: 100%;
+}
+.fb-file-text {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px 16px;
+}
+.fb-file-text pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* The run a folder belongs to, with its actions */
 .fb-run {
   display: flex;
@@ -301,6 +368,45 @@ td.fb-col-owner {
 td.fb-col-size {
   text-align: right;
 }
+/* A column's left edge, to resize it. Over the end of the previous header too: easier to grab */
+.fb-table thead th {
+  overflow: visible;
+}
+.fb-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -4px;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.fb-resize::after {
+  content: "";
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 50%;
+  width: 1px;
+  background: var(--fb-border);
+}
+.fb-resize:hover::after,
+.fb-resize:focus-visible::after,
+.fb-resize[data-active]::after {
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--fb-primary);
+}
+.fb-resize:focus-visible {
+  outline: none;
+}
+@media (pointer: coarse) {
+  .fb-resize {
+    left: -14px;
+    width: 28px;
+  }
+}
 .fb-visually-hidden {
   position: absolute;
   width: 1px;
@@ -318,6 +424,7 @@ td.fb-col-size {
   font-weight: 600;
   color: var(--fb-muted);
   cursor: pointer;
+  overflow: hidden;
 }
 .fb-sort:hover,
 .fb-sort:focus-visible {
@@ -430,9 +537,13 @@ td.fb-col-size {
 
 @media (max-width: 720px) {
   col.fb-col-mtime { width: 92px; }
-  col.fb-col-owner { width: 0; }
+  /* !important: over the width people chose in wider windows */
+  col.fb-col-owner { width: 0 !important; }
   .fb-table .fb-col-owner {
     padding: 0;
+  }
+  .fb-col-owner .fb-resize {
+    display: none;
   }
   .fb-actions {
     opacity: 1;
@@ -447,6 +558,24 @@ td.fb-col-size {
   }
   .fb-summary,
   .fb-hidden-count .bp6-button-text {
+    display: none;
+  }
+}
+/* Phones: more of the names */
+@media (max-width: 480px) {
+  .fb-table {
+    width: calc(100% - 16px);
+    margin: 0 8px;
+  }
+  .fb-table th,
+  .fb-table td {
+    padding: 0 6px;
+  }
+  col.fb-col-size { width: 68px; }
+  col.fb-col-mtime { width: 84px; }
+  col.fb-col-actions { width: 62px; }
+  /* no Windows paths to open there */
+  .fb-action-text {
     display: none;
   }
 }

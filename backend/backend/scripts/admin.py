@@ -15,7 +15,7 @@ import click
 
 import backend
 from backend import db_session
-from backend.models import User, Token
+from backend.models import User
 from backend.audit import system_audit, purge
 from backend.settings import setting
 from backend import tokens as tokens_lib
@@ -48,7 +48,7 @@ def create_admin(user_name, with_password, email, full_name):
     if not password:
       raise click.ClickException("The password can't be empty.")
     from backend.api.auth import create_user
-    user = create_user({"user_name": user_name, "full_name": full_name, "email": email, "password": password, "login_type": "LOCAL", "data": {}})
+    user = create_user({"user_name": user_name, "full_name": full_name, "email": email, "password": password, "login_type": "LOCAL", "data": {}}, sign_up=False)
     system_audit('user.create', target_type='user', target_id=user.id, target_label=user.user_name, meta={"login_type": "LOCAL"})
   changes = {}
   if not user.is_admin:
@@ -104,10 +104,7 @@ def revoke_tokens(user_name):
   """Revokes all the tokens of a user"""
   from backend.actor import Actor
   user = find_user(user_name)
-  count = 0
-  for token in Token.query.filter(Token.user_id == user.id).all():
-    if tokens_lib.revoke(token, reason='qaboard-admin', actor=Actor(label='qaboard-admin')):
-      count += 1
+  count = tokens_lib.revoke_all(db_session, user, reason='qaboard-admin', actor=Actor(label='qaboard-admin'))
   db_session.commit()
   click.echo(f"Revoked {count} token{'s' if count != 1 else ''} of {user.user_name}.")
 
@@ -193,7 +190,14 @@ def jobs():
 @click.option('--poll', type=float, default=5, help="Seconds between checks for new jobs.")
 def jobs_worker(once, poll):
   """Runs the jobs: keep one running next to the backend (the `jobs` service). Stops gracefully on SIGTERM."""
-  from backend.jobs.worker import Worker
+  from backend.jobs.worker import Worker, DB_POOL_SIZE
+  from backend import monitoring
+  from backend.database import size_pool
+  # more threads than a uwsgi process: a connection for each, before they start
+  if not once:
+    size_pool(DB_POOL_SIZE)
+  # its metrics, for Prometheus: with the web server's if it runs next to it (backend/monitoring.py)
+  monitoring.start_jobs_worker()
   Worker(poll_seconds=poll).loop(once=once)
 
 
@@ -213,12 +217,14 @@ def jobs_start(kind, param_list):
     except ValueError:
       params[key] = value
   try:
-    job = queue.create(kind, params, label='qaboard-admin')
+    job = queue.create(kind, params, label='qaboard-admin', wait=True)
   except (ParamsError, queue.Busy) as e:
     raise click.ClickException(str(e))
   system_audit('job.create', target_type='job', target_id=job.id, target_label=kind, meta={"kind": kind, "params": job.params})
   db_session.commit()
-  click.echo(f"Queued job {job.id}: {queue.serialize_job(job)['description']}")
+  answer = queue.serialize_job(job)
+  waits = f" (it waits for job {answer['waits_for']['id']} to finish)" if answer.get('waits_for') else ''
+  click.echo(f"Queued job {job.id}: {answer['description']}{waits}")
 
 
 @jobs.command('list')
@@ -500,6 +506,58 @@ def storage_locations_remove(url, force):
     runs = locations.remove(url, force=force, record=system_audit)
   db_session.commit()
   click.echo(f"Removed {locations.normalize_url(url)}." + (f" Its {runs} runs keep their location: add it back to read them again." if runs else ""))
+
+
+@cli.group('data-folders')
+def data_folders_group():
+  """
+  Folders QA-Board reads but never changes, e.g. datasets: thumbnails and the file viewer can show files there.
+  Admins can also change them in the web app (Admin > Storage > Data folders). Changes apply within seconds.
+  Docs: /docs/backend-admin/storage#data-folders
+  """
+
+
+@contextlib.contextmanager
+def _data_folder_errors():
+  from backend.data_folders import DataFolderError
+  try:
+    yield
+  except DataFolderError as e:
+    raise click.ClickException(f"{e} Or add --no-check." if e.reason == 'not_a_folder' else str(e))
+
+
+@data_folders_group.command('list')
+def data_folders_list():
+  """The data folders"""
+  from pathlib import Path
+  from backend import data_folders
+  for path in data_folders.paths():
+    click.echo(path + ("" if Path(path).is_dir() else "  (not mounted)"))
+
+
+@data_folders_group.command('add')
+@click.argument('path')
+@click.option('--check/--no-check', default=True, show_default=True, help="Check that PATH is a folder the server sees.")
+def data_folders_add(path, check):
+  """Adds a folder QA-Board reads, never changes, e.g. /mnt/nas/datasets"""
+  from backend import data_folders, settings
+  with _data_folder_errors():
+    path = data_folders.add(path, check=check, record=system_audit)
+  db_session.commit()
+  settings.invalidate_cache()
+  click.echo(f"Added {path}.")
+
+
+@data_folders_group.command('remove')
+@click.argument('path')
+def data_folders_remove(path):
+  """Stops reading a data folder. Its files stay where they are."""
+  from backend import data_folders, settings
+  with _data_folder_errors():
+    path = data_folders.remove(path, record=system_audit)
+  db_session.commit()
+  settings.invalidate_cache()
+  click.echo(f"Removed {path}.")
 
 
 if __name__ == '__main__':

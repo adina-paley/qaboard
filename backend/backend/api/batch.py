@@ -1,24 +1,30 @@
+import logging
 import re
 from pathlib import Path
 
 from flask import request, jsonify, g
 from sqlalchemy.orm.attributes import flag_modified
-from sqlalchemy.orm.exc import NoResultFound
 
 from backend import app, db_session
 from ..models import CiCommit, Batch
-from ..storage import check_storage_path, UnsafePathError
+from .. import deleted_batches
+from ..storage import check_storage_path, UnsafePathError, shared_folders
 from .. import uploads
 from ..tokens import batch_token_for
 from qaboard.conventions import Reason
 from ..redo import redo_response
 from ..origins import run_origin, run_user, claim_batch, clean_run_context
-from ..notifications.batches import request_batch_notification
+from ..notifications.batches import request_batch_notification, notify_failure
 from .export_to_folder import filter_outputs
 from ..access import invalid_project
-from .auth import login_required, require_project_access, ingest_access
+from .auth import login_required, require_project_access, ingest_access, hidden_refusal
+from sqlalchemy.orm.exc import NoResultFound
+from ..public_ids import parse_ref, ref_filter
+from ..milestone_numbers import link_ref
 from ..actor import batch_token_limits, is_batch_request
 from ..audit import audit, capped
+
+logger = logging.getLogger(__name__)
 
 
 def refresh_soon(batch_ids):
@@ -26,7 +32,7 @@ def refresh_soon(batch_ids):
   try:
     from ..storage_usage import refresh_soon
   except Exception as e:  # e.g. the unit tests, without a database
-    print(f"WARNING: could not update the storage usage: {e}")
+    logger.warning("Could not update the storage usage: %s", e)
     return
   refresh_soon(batch_ids)
 
@@ -36,16 +42,23 @@ SERVER_OWNED_BATCH_DATA = ('submitted_by', 'run_context', 'submissions', 'comman
 
 
 def find_batch(batch_id):
-  """(the batch, None), or (None, a 404 response)"""
-  # ids come from JSON bodies too: anything but a number would fail in the SQL query
-  if isinstance(batch_id, str) and batch_id.isdigit():
-    batch_id = int(batch_id)
-  if isinstance(batch_id, int) and not isinstance(batch_id, bool):
-    try:
-      return Batch.query.filter(Batch.id == batch_id).one(), None
-    except NoResultFound:
-      pass
-  return None, (jsonify({"error": f"Batch {batch_id} not found"}), 404)
+  """(the batch, None), or (None, a 404 response). `batch_id`: its integer or public id (backend/public_ids.py)"""
+  # ids come from JSON bodies too: anything but an integer or a public id would fail in the SQL query
+  condition = ref_filter(Batch, batch_id)
+  try:
+    batch = Batch.query.filter(condition).one() if condition is not None else None
+  except NoResultFound:
+    batch = None
+  # who can't see its project gets the same answer as for batches that don't exist
+  if batch is not None and not (refused := hidden_refusal(batch.ci_commit.project_id, batch_not_found(batch_id))):
+    return batch, None
+  if batch is not None:
+    return None, refused
+  return None, batch_not_found(batch_id)
+
+
+def batch_not_found(batch_id):
+  return jsonify({"error": f"There is no batch {batch_id}, or you can't see it.", "reason": "not_found"}), 404
 
 
 @app.route('/api/v1/batch', methods=['POST'])
@@ -54,6 +67,9 @@ def update_batch():
   data = request.get_json()
   # prefix_output_dir for backward-compatibility
   batch_dir = data.get("batch_dir", data.get("prefix_output_dir"))
+  if batch_dir and not shared_folders():
+    # no storage shared with runs (storage.shared_folders): clients don't say where folders are
+    batch_dir = None
   if batch_dir:
     # The server will write, delete and run code in this folder
     try:
@@ -148,8 +164,8 @@ def update_batch():
   if origin == 'ci' and len(run_context) > 1:
     batch.data["run_context"] = run_context
     flag_modified(batch, "data")
-  if command:
-    batch.data["commands"] = {**batch.data.get('commands', {}), **command}
+  if isinstance(command, dict) and command:
+    batch.data["commands"] = merge_commands(batch.data.get('commands', {}), command)
     flag_modified(batch, "data")
 
   # It's a `qa optimize` experiment. Like all ingest, this call is unauthenticated (the CLI rarely has a token),
@@ -165,9 +181,9 @@ def update_batch():
       # we will save the outputs from the best iteration in the batch,
       # so first we need to remove any previous best results
       if not batch_data.get("keep_all_best_iters"):
-        for o in batch.outputs:
+        for o in list(batch.outputs):
           if o.output_type != 'optim_iteration' and (o.data or {}).get('optimization_best'):
-            print(f"  DELETE {o}")
+            logger.debug("Deleting the previous best run %s", o)
             o.delete(soft=False)
             db_session.delete(o)
       db_session.add(batch)
@@ -175,7 +191,8 @@ def update_batch():
 
       # Move results from the best iteration in this batch
       best_batch = ci_commit.get_or_create_batch(iteration_label)
-      for o in best_batch.outputs:
+      # (a copy: moving a run takes it out of the list we go through, which skipped every other one)
+      for o in list(best_batch.outputs):
         o.batch = batch
         o.data = {**(o.data or {}), 'optimization_best': iteration_label}
         db_session.add(o)
@@ -186,34 +203,118 @@ def update_batch():
     for b in ci_commit.batches:
       match = re.fullmatch(re.escape(optim_prefix) + r"(\d+)", b.label)
       if match and int(match.group(1)) <= iteration:
-        print(f'Deleting iteration {match.group(1)} in {b.label}')
+        logger.info("Deleting the tuning iteration %s of %s", match.group(1), b)
         b.delete(db_session)
         db_session.delete(b)
 
   db_session.add(batch)
   db_session.commit()
-  response = {"status": "OK", "id": batch.id}
-  notification = cli_notification(data, command, ci_commit, batch)
+  response = {"status": "OK", "id": batch.id, "public_id": batch.public_id}
+  notification = failure_notification(data, command, ci_commit, batch, submitted_by) or cli_notification(data, command, ci_commit, batch, submitted_by)
   if notification:
     response["notification"] = notification
   return jsonify(response)
 
 
-def cli_notification(data, command, ci_commit, batch):
+def merge_commands(commands, command):
+  """
+  What we know of each `qa batch` command: what it sends again is merged with what it sent, e.g. when it fails
+  (`failed`, qaboard/disk_full.py) after it said how it started
+  """
+  merged = dict(commands or {})
+  for command_id, command_data in command.items():
+    previous = merged.get(command_id)
+    merged[command_id] = {**previous, **command_data} if isinstance(previous, dict) and isinstance(command_data, dict) else command_data
+  return merged
+
+
+# Why `qa batch` says it can't go on (qaboard/disk_full.py), and how much of what it says we keep
+FAILURE_REASONS = ('disk_full',)
+MAX_FAILURE_TEXT = 500
+
+
+def clean_failure(failed):
+  """The `failed` of a command, as we store and email it, or None if it isn't one we know"""
+  if not isinstance(failed, dict) or failed.get('reason') not in FAILURE_REASONS:
+    return None
+  return {
+    "reason": failed['reason'],
+    **{key: str(failed[key])[:MAX_FAILURE_TEXT] for key in ('errno', 'error', 'path', 'at') if isinstance(failed.get(key), (str, int)) and failed.get(key) != ''},
+  }
+
+
+def notified_user(data, command_data, submitted_by):
+  """The user name `qa batch`'s emails are for: who sent the request, when we know it. Else who it says it is, or None"""
+  if submitted_by:
+    return submitted_by.get('user_name')
+  user_name = command_data.get('user') or data.get('user')
+  return user_name if isinstance(user_name, str) and user_name else None
+
+
+def notified(notification, user_name, submitted_by):
+  """What `qa batch` tells users: their address, or only the user name they gave when we don't know who asks"""
+  own = submitted_by and notification.user_name == user_name
+  return {"channel": "email", "recipient": notification.recipient if own else user_name}
+
+
+def failure_notification(data, command, ci_commit, batch, submitted_by=None):
+  """
+  `qa batch` says it can't go on, e.g. it ran out of disk space where nobody watched it: who started it gets an email
+  now (notifications/batches.py notify_failure), once. Returns what the CLI is told, like cli_notification, or None.
+  """
+  for command_id, command_data in (command or {}).items():
+    if not isinstance(command_data, dict) or 'failed' not in command_data:
+      continue
+    failure = clean_failure(command_data['failed'])
+    if failure is None:
+      return {"error": "QA-Board doesn't know this failure."}
+    # stored with the command as we keep it, not as it was sent
+    batch.data["commands"][command_id]["failed"] = failure
+    flag_modified(batch, "data")
+    db_session.add(batch)
+    db_session.commit()
+    notify = command_data.get('notify')
+    if not isinstance(notify, dict) or notify.get('channel') != 'email':
+      return None
+    if data.get('job_type') == 'ci':
+      return {"error": "QA-Board doesn't send emails for CI runs."}
+    # We only ever email the user's own address, or the one the batch had asked for
+    user_name = notified_user(data, command_data, submitted_by)
+    if not user_name:
+      return {"error": "qa batch didn't say who you are."}
+    try:
+      notification, error = notify_failure(db_session, str(command_id), ci_commit, batch, user_name, failure, data={
+        "source": "cli",
+        "label": data['batch_label'],
+        "platform": data.get('platform'),
+      })
+    except Exception as e:
+      # the failure is saved with the batch: the email is a bonus
+      logger.warning("Could not email about the failure of %s: %s: %s", command_id, type(e).__name__, e)
+      db_session.rollback()
+      return {"error": "QA-Board could not send the email."}
+    if error:
+      return {"error": error}
+    return notified(notification, user_name, submitted_by)
+  return None
+
+
+def cli_notification(data, command, ci_commit, batch, submitted_by=None):
   """
   `qa batch` asks for an email when its runs end, unless users turned it off with QA_NOTIFY=none.
   Returns what the CLI tells users: {"channel", "recipient"} or {"error"}, or None if nothing was asked.
   """
   for command_id, command_data in (command or {}).items():
     notify = command_data.get('notify') if isinstance(command_data, dict) else None
-    if not isinstance(notify, dict) or notify.get('channel') != 'email':
+    # (failures are failure_notification's)
+    if not isinstance(notify, dict) or notify.get('channel') != 'email' or 'failed' in command_data:
       continue
     # `qa batch` doesn't ask in CI, we double-check (runs started from QA-Board are notified by QA-Board itself)
     if data.get('job_type') == 'ci':
       return {"error": "QA-Board doesn't send emails for CI runs."}
-    # Like all ingest, unauthenticated: we only ever email the user's own address (their account's, or user@domain)
-    user_name = command_data.get('user') or data.get('user')
-    if not isinstance(user_name, str) or not user_name:
+    # We only ever email the user's own address (their account's, or user@domain)
+    user_name = notified_user(data, command_data, submitted_by)
+    if not user_name:
       return {"error": "qa batch didn't say who you are."}
     notification, error = request_batch_notification(db_session, str(command_id), ci_commit, batch, user_name, data={
       "source": "cli",
@@ -223,7 +324,7 @@ def cli_notification(data, command, ci_commit, batch):
     })
     if error:
       return {"error": error}
-    return {"channel": "email", "recipient": notification.recipient}
+    return notified(notification, user_name, submitted_by)
   return None
 
 
@@ -304,12 +405,17 @@ def redo_batch():
   only_deleted = data.get('only_deleted', False)
   try:
     # the web application sends the runs users see, e.g. those matching a filter
-    output_ids = {int(id) for id in data['output_ids']} if data.get('output_ids') is not None else None
+    # their integer or public ids (backend/public_ids.py)
+    refs = [parse_ref(id) for id in data['output_ids']] if data.get('output_ids') is not None else None
+    if refs is not None and None in refs:
+      raise ValueError
+    output_ids = {value for _, value in refs} if refs is not None else None
   except (TypeError, ValueError):
-    return jsonify({"error": "output_ids must be a list of output IDs"}), 400
+    return jsonify({"error": "output_ids must be a list of run ids"}), 400
   outputs = [
     o for o in batch.outputs
-    if (not only_failed or o.is_failed) and (not only_deleted or o.deleted) and (output_ids is None or o.id in output_ids)
+    if (not only_failed or o.is_failed) and (not only_deleted or o.deleted)
+    and (output_ids is None or o.id in output_ids or (o.public_id is not None and o.public_id in output_ids))
   ]
   selection = {"only_failed": bool(only_failed), "only_deleted": bool(only_deleted), "selected": output_ids is not None}
   return redo_response(batch, outputs, g.user, selection=selection)
@@ -351,10 +457,11 @@ def move_batch():
     return forbidden
   if not isinstance(data.get('label'), str) or not data['label']:
     return jsonify({"error": "`label` is required"}), 400
+  # a copy: moving a run removes it from batch.outputs. Before we create the batch: the filter may be refused
+  outputs = list(filter_outputs(data.get('filter'), batch.outputs))
   dst_batch = batch.ci_commit.get_or_create_batch(data['label'])
   moved = 0
-  # a copy: moving a run removes it from batch.outputs
-  for o in list(filter_outputs(data.get('filter'), batch.outputs)):
+  for o in outputs:
     o.batch = dst_batch
     db_session.add(o)
     moved += 1
@@ -372,8 +479,18 @@ def move_batch():
   return jsonify({"status": "OK"})
 
 
-@app.route('/api/v1/batch/<int:batch_id>', methods=['DELETE'])
-@app.route('/api/v1/batch/<int:batch_id>/', methods=['DELETE'])
+def milestone_names(batch, user_id):
+  """The milestones a batch is, to say why its runs are kept. Others' personal milestones aren't named."""
+  milestones = [m for m in batch.ci_commit.project.milestones_on(batch.ci_commit.hexsha) if (m.batch or 'default') == batch.label]
+  names = [f'"{m.label}"' if m.label else f"#{link_ref(m)}" for m in milestones if m.shared or m.user_id == user_id]
+  others = len(milestones) - len(names)
+  if others:
+    names.append(f"{others} personal milestone{'s' if others > 1 else ''} of other users")
+  return names
+
+
+@app.route('/api/v1/batch/<ref:batch_id>', methods=['DELETE'])
+@app.route('/api/v1/batch/<ref:batch_id>/', methods=['DELETE'])
 @login_required
 def delete_batch(batch_id):
   batch, not_found = find_batch(batch_id)
@@ -385,28 +502,28 @@ def delete_batch(batch_id):
   only_failed = request.args.get('only_failed') == 'true'
   # Milestones keep their runs: only their files, or their failed runs, can be deleted
   if not soft and not only_failed:
-    milestones = [m for m in batch.ci_commit.project.milestones_on(batch.ci_commit.hexsha) if (m.batch or 'default') == batch.label]
-    if milestones:
-      # we don't say what others' personal milestones are called
-      user_id = g.user.get('user_id')
-      names = [f'"{m.label}"' if m.label else f"#{m.id}" for m in milestones if m.shared or m.user_id == user_id]
-      others = len(milestones) - len(names)
-      if others:
-        names.append(f"{others} personal milestone{'s' if others > 1 else ''} of other users")
+    if names := milestone_names(batch, g.user.get('user_id')):
       return jsonify({"error": f"This batch is a milestone ({', '.join(names)}): its runs are kept. Delete the milestone first, or delete only the files or the failed runs."}), 403
   stop_status = batch.stop(db_session)
   if "error" in stop_status:
-    print(stop_status)
+    logger.warning("Could not stop %s: %s", batch, stop_status['error'])
     return jsonify(stop_status), 500
   filter = request.args.get('filter')
   ci_commit = batch.ci_commit
-  audit('batch.delete', 'batch', batch.id, batch.label, project_id=ci_commit.project_id, meta={
+  event = audit('batch.delete', 'batch', batch.id, batch.label, project_id=ci_commit.project_id, meta={
     "commit": ci_commit.hexsha, "soft": soft, "only_failed": only_failed, **({"filter": filter} if filter else {}),
   })
   batch_id = batch.id
-  batch.delete(session=db_session, soft=soft, only_failed=only_failed, filter=filter)
+  # lists still say people ran there (models/DeletedBatch.py)
+  deleted = None if soft else deleted_batches.snapshot(db_session, batch)
+  files_kept = batch.delete(session=db_session, soft=soft, only_failed=only_failed, filter=filter)
+  if files_kept:
+    event.meta = {**event.meta, "files_kept": files_kept}
+  deleted_batches.record(db_session, deleted, deleted_by=g.user.get('user_name'))
   db_session.commit()
   refresh_soon([batch_id])
+  if files_kept:
+    return {"status": "OK", "warning": f"The files of {files_kept} run{'s' if files_kept > 1 else ''} were kept: other runs' files are in the same folder."}
   return {"status": "OK"}
 
 

@@ -3,16 +3,21 @@
  * at the same step. Run with: cd webapp && npm test -- loggedMedia
  */
 import { createPortal } from 'react-dom';
-import { fireEvent, render as renderPlain, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render as renderPlain, screen, waitFor, within } from '@testing-library/react';
 
 import LoggedMedia, { defaultSeries } from '../media/LoggedMedia';
 import SeriesViewer from '../series';
 import BoxControls from '../media/BoxControls';
 import Timeline from '../media/Timeline';
 import { MediaContext, run_file_url } from '../media/context';
+import { fullscreenWhenThere } from '../media/fullscreen';
 import { OutputViewer } from '../OutputViewer';
 import { usePrefsStore } from '../../stores/prefs';
 import { renderWithProviders } from '../../test-utils';
+
+// keys.jsx loads these views lazily: we load them once here, so that findBy* waits for them to render, not for a busy
+// machine to transform their modules (it took over findBy's 1 s in CI)
+beforeAll(() => Promise.all([import('../media/TableView'), import('../media/HistogramView'), import('../media/EvolutionStrip')]));
 
 const line = item => JSON.stringify(item);
 const index = items => items.map(line).join('\n') + '\n';
@@ -71,9 +76,9 @@ const key = name => screen.getAllByTestId('media-key').find(section => section.g
 const lines = (dir, items) => { files[`/s/${dir}/media.jsonl`] = index(items); };
 const text = (step, key, extra = {}) => ({ _step: step, key, kind: 'text', path: `media/${key}/${step}_0.txt`, ...extra });
 const renderDirs = (dir_new, dir_ref, props = {}) => renderWithProviders(wrap(<LoggedMedia path="media.jsonl" output_new={{ id: 11, output_dir_url: `/s/${dir_new}` }} output_ref={dir_ref ? { id: 12, output_dir_url: `/s/${dir_ref}` } : undefined} project="p" {...props}/>));
-beforeEach(() => usePrefsStore.setState({ mediaPins: {}, mediaGroupsCollapsed: {} }));
 
 vi.mock('../../components/Plot', () => ({
+  usePreloadPlotly: () => {},
   default: ({ layout }) => <div data-testid="plot" data-cursor={layout.shapes?.[0]?.x0}/>,
 }));
 
@@ -98,13 +103,29 @@ describe('LoggedMedia: what runs logged', () => {
 
   it('teaches how to log media when there are none yet', async () => {
     files['/s/empty/media.jsonl'] = '';
-    renderWithProviders(<OutputViewer type="media" path="media.jsonl" output_new={{ id: 4, output_dir_url: '/s/empty', is_running: true }}/>);
+    renderWithProviders(<OutputViewer type="media" path="media.jsonl" output_new={{ id: 4, output_dir_url: '/s/empty', is_pending: true, is_running: true }}/>);
     expect(await screen.findByText("The run hasn't logged media yet")).toBeInTheDocument();
     expect(screen.getByText(/qaboard.Image\(img/)).toBeInTheDocument();
   });
 
   it('shows the new run alone when the reference has no media', async () => {
     render({ output_ref: { id: 5, output_dir_url: '/s/nothing' } });
+    await screen.findByTestId('logged-media');
+    expect(within(key('answer')).getByTestId('viewer')).toHaveTextContent(/^media\/answer\/20_0.txt$/);
+  });
+
+  it("says when the reference never logged a key, and when it hasn't yet", async () => {
+    lines('since-new', [text(0, 'answer'), text(10, 'answer'), text(0, 'new_key')]);
+    lines('since-ref', [text(5, 'answer')]);
+    renderDirs('since-new', 'since-ref', { onControlsChange: () => {}, media_step: 0 });
+    await screen.findByTestId('logged-media');
+    expect(within(key('answer')).getByText('not in reference yet')).toBeInTheDocument();
+    expect(within(key('new_key')).getByText('not in reference')).toBeInTheDocument();
+  });
+
+  it('shows the new run alone when the reference has no files to ask for', async () => {
+    // e.g. no output_dir_url: its query never runs, and stays pending
+    render({ output_ref: { id: 6 } });
     await screen.findByTestId('logged-media');
     expect(within(key('answer')).getByTestId('viewer')).toHaveTextContent(/^media\/answer\/20_0.txt$/);
   });
@@ -151,6 +172,23 @@ describe('LoggedMedia: what runs logged', () => {
     expect(screen.getByRole('slider', { name: 'Step' })).toHaveAttribute('aria-valuemax', '199999');
   });
 
+  it("previews the new run's image and the reference's on hover, those of the sample users are on", async () => {
+    const { rerender } = render({ onControlsChange: () => {} });
+    await screen.findByTestId('logged-media');
+    const timeline = screen.getByRole('slider', { name: 'Step' });
+    // jsdom lays out nothing: the timeline starts at 0, its first step
+    fireEvent.mouseMove(timeline, { clientX: 0 });
+    const preview = screen.getByTestId('media-timeline-preview');
+    expect(preview).toHaveTextContent('step 0');
+    // the first sample, cat, in each run: the reference logged it second
+    expect(images(preview)).toEqual(['/s/new/media/val/samples/0_0.png', '/s/ref/media/val/samples/0_1.png']);
+    expect(preview).toHaveTextContent('val/samples · cat');
+    rerender(wrap(<LoggedMedia path="media.jsonl" output_new={output_new} output_ref={output_ref} project="p" onControlsChange={() => {}} media_focus={{ run: 1, key: 'val/samples', sample: 'id:dog' }}/>));
+    fireEvent.mouseMove(timeline, { clientX: 1 });
+    expect(images(screen.getByTestId('media-timeline-preview'))).toEqual(['/s/new/media/val/samples/0_1.png', '/s/ref/media/val/samples/0_0.png']);
+    fireEvent.mouseLeave(timeline);
+    expect(screen.queryByTestId('media-timeline-preview')).not.toBeInTheDocument();
+  });
 });
 
 describe('LoggedMedia: steps and samples', () => {
@@ -186,6 +224,7 @@ describe('LoggedMedia: steps and samples', () => {
 
   it('has its own step without the page, and filters many keys', async () => {
     files['/s/many/media.jsonl'] = Array.from({ length: 10 }, (_, i) => line({ _step: i, key: `metrics/k${i}`, kind: 'text', path: `media/k${i}.txt` })).join('\n');
+    usePrefsStore.setState({ mediaPins: { '': { 'metrics/k5': true } } });
     renderWithProviders(wrap(<LoggedMedia path="media.jsonl" output_new={{ id: 3, output_dir_url: '/s/many' }}/>));
     await screen.findByTestId('logged-media');
     expect(screen.getByTestId('media-step')).toHaveTextContent('9');
@@ -193,8 +232,11 @@ describe('LoggedMedia: steps and samples', () => {
     expect(screen.getByTestId('media-step')).toHaveTextContent('8');
     fireEvent.keyDown(screen.getByRole('button', { name: 'Previous step' }), { key: 'ArrowLeft' });
     expect(screen.getByTestId('media-step')).toHaveTextContent('7');
+    expect(within(screen.getByTestId('media-contents')).getByRole('button', { name: 'Unpin metrics/k5' })).toBeInTheDocument();
     fireEvent.change(screen.getAllByLabelText('Filter keys')[0], { target: { value: 'k3' } });
     expect(screen.getAllByTestId('media-key').map(k => k.getAttribute('aria-label'))).toEqual(['metrics/k3']);
+    // pinned keys too
+    expect(within(screen.getByTestId('media-contents')).queryByRole('button', { name: 'Unpin metrics/k5' })).not.toBeInTheDocument();
   });
 
   it('matches samples logged with the same caption in order, with keys of their own', async () => {
@@ -371,6 +413,9 @@ describe('LoggedMedia: keyboard', () => {
     const strip = await screen.findByTestId('evolution-strip');
     // the first image at the step: dog, at every step it was logged, wherever the loader put it
     expect(strip).toHaveTextContent('across 2 steps');
+    // the rows named once, in the header; under a frame, only the reference's own step when it isn't the same
+    expect(within(strip).getByTestId('evolution-rows')).toHaveTextContent(/above, .* below/);
+    await waitFor(() => expect(strip).toHaveTextContent('@ 0'));
     await waitFor(() => expect(images(strip)).toEqual(['/s/new/media/val/samples/0_1.png', '/s/ref/media/val/samples/0_0.png', '/s/new/media/val/samples/10_0.png', '/s/ref/media/val/samples/0_0.png']));
     fireEvent.keyDown(button, { key: 'Escape' });
     expect(screen.queryByTestId('evolution-strip')).not.toBeInTheDocument();
@@ -410,6 +455,87 @@ describe('LoggedMedia: keyboard', () => {
     expect(images(key('val/samples'))[0]).toBe('/s/ref/media/val/samples/0_1.png');
   });
 
+  it('flips new and reference in place with space: one image per sample, Esc shows both again', async () => {
+    render();
+    await screen.findByTestId('logged-media');
+    const both = images(key('val/samples'));
+    expect(both).toEqual(['/s/new/media/val/samples/10_1.png', '/s/ref/media/val/samples/0_1.png', '/s/new/media/val/samples/10_0.png', '/s/ref/media/val/samples/0_0.png']);
+    const cat = within(key('val/samples')).getAllByRole('button', { name: /Open cat/ })[0];
+    cat.focus();
+    fireEvent.keyDown(cat, { key: ' ' });
+    // each sample's spot shows the reference's image, then the new run's: the same button, that keeps the focus
+    expect(images(key('val/samples'))).toEqual(['/s/ref/media/val/samples/0_1.png', '/s/ref/media/val/samples/0_0.png']);
+    expect(within(key('val/samples')).getAllByRole('button', { name: /^Open/ })[0]).toBe(cat);
+    expect(cat).toHaveFocus();
+    fireEvent.keyDown(cat, { key: ' ' });
+    expect(images(key('val/samples'))).toEqual(['/s/new/media/val/samples/10_1.png', '/s/new/media/val/samples/10_0.png']);
+    fireEvent.keyDown(cat, { key: 'Escape' });
+    expect(images(key('val/samples'))).toEqual(both);
+    // with the mouse: the key's header
+    fireEvent.click(within(key('val/samples')).getByRole('button', { name: 'Flip new and reference of val/samples' }));
+    expect(images(key('val/samples'))).toEqual(['/s/ref/media/val/samples/0_1.png', '/s/ref/media/val/samples/0_0.png']);
+    fireEvent.click(within(key('val/samples')).getByRole('button', { name: 'Flip new and reference of val/samples' }));
+    expect(images(key('val/samples'))).toEqual(['/s/new/media/val/samples/10_1.png', '/s/new/media/val/samples/10_0.png']);
+    fireEvent.click(within(key('val/samples')).getByRole('button', { name: 'Stop flipping val/samples' }));
+    expect(images(key('val/samples'))).toEqual(both);
+  });
+
+  describe('f: full screen', () => {
+    let requested;
+    beforeEach(() => {
+      requested = [];
+      Object.defineProperty(document, 'fullscreenEnabled', { configurable: true, value: true });
+      Element.prototype.requestFullscreen = function () { requested.push(this); return Promise.resolve(); };
+    });
+    afterEach(() => {
+      delete document.fullscreenEnabled;
+      delete Element.prototype.requestFullscreen;
+    });
+    // like the app's image viewer, which has its own full screen
+    const ImageViewer = ({ path }) => <div className="qiv" data-testid="viewer">{path}</div>;
+    const renderWith = viewer => renderWithProviders(<MediaContext.Provider value={{ fileUrl: run_file_url, Viewer: viewer }}>
+      <LoggedMedia path="media.jsonl" output_new={output_new} output_ref={output_ref} project="p"/>
+    </MediaContext.Provider>);
+
+    it('opens the sample in the image viewer, which takes the screen', async () => {
+      renderWith(ImageViewer);
+      await screen.findByTestId('logged-media');
+      fireEvent.keyDown(within(key('val/samples')).getAllByRole('button', { name: /Open dog/ })[0], { key: 'f' });
+      // it stays open under the sample's row when people leave full screen
+      const viewer = await within(key('val/samples')).findByTestId('viewer');
+      expect(viewer).toHaveTextContent('media/val/samples/10_0.png');
+      await waitFor(() => expect(requested).toEqual([viewer]));
+    });
+
+    it("takes the element a viewer marks, else what opened, when the viewer has no full screen of its own", async () => {
+      const OtherViewer = ({ path }) => <div data-testid="viewer"><div data-media-fullscreen>{path}</div></div>;
+      renderWith(OtherViewer);
+      await screen.findByTestId('logged-media');
+      fireEvent.keyDown(within(key('val/samples')).getAllByRole('button', { name: /Open dog/ })[0], { key: 'f' });
+      await waitFor(() => expect(requested).toHaveLength(1));
+      expect(requested[0]).toHaveAttribute('data-media-fullscreen');
+      // a viewer that shows nothing of the sort: what opened, once the viewer had its time
+      requested = [];
+      const root = document.createElement('div');
+      const opened = root.appendChild(document.createElement('div'));
+      fullscreenWhenThere(root, () => opened, 50);
+      expect(requested).toEqual([]);
+      await waitFor(() => expect(requested).toEqual([opened]));
+    });
+
+    it('opens the sample where it is when the browser has no full screen', async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      delete document.fullscreenEnabled;
+      renderWith(ImageViewer);
+      await screen.findByTestId('logged-media');
+      fireEvent.keyDown(within(key('val/samples')).getAllByRole('button', { name: /Open dog/ })[0], { key: 'f' });
+      expect(await within(key('val/samples')).findByTestId('viewer')).toBeInTheDocument();
+      // longer than it waits for a viewer to show up
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(requested).toEqual([]);
+    });
+  });
+
   it('takes the focus on a click, and opens its own help with ?, not the app\'s', async () => {
     const onControlsChange = vi.fn();
     render({ onControlsChange, media_step: 20 });
@@ -439,7 +565,6 @@ describe('LoggedMedia: keyboard', () => {
 
 describe('LoggedMedia: contents', () => {
   it('diffs texts against the previous step, and pins keys for the project', async () => {
-    usePrefsStore.setState({ mediaPins: {}, mediaGroupsCollapsed: {} });
     render();
     await screen.findByTestId('logged-media');
     fireEvent.click(within(key('answer')).getByRole('button', { name: 'vs step 10' }));

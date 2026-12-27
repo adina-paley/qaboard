@@ -4,7 +4,7 @@ and binaries runs need. QA-Board runs redos and tuning from that folder.
 
 This module answers two questions:
 - Can we still run from a commit's artifacts? Folders are also deleted outside of QA-Board (scripts,
-  quota cleanups, users...), so we check the files instead of trusting `CiCommit.deleted`.
+  quota cleanups, users...), so we check the files instead of trusting `CiCommit.artifacts_deleted`.
 - What may we delete? Subprojects of a repository share the commit's artifacts folder. Their manifests list
   files at the repository root (e.g. the root qaboard.yaml, binaries), so deleting a subproject's artifacts
   must keep the files that other subprojects still use.
@@ -20,6 +20,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 CONFIG_NAMES = ('qaboard.yaml', 'qatools.yaml')
 # In CiCommit.data: the location of the artifacts `qa save-artifacts` sent over HTTP (api/commit_artifacts.py)
 UPLOADED_ARTIFACTS = 'uploaded_artifacts'
+# In CiCommit.data: who sent the commit's artifacts over HTTP, {user_id, user_name, trusted} (api/commit_artifacts.py
+# claim_artifacts): what batches run on the commit isn't replaced by anyone who sends results
+ARTIFACTS_SENT_BY = 'artifacts_sent_by'
 
 # Checking that every file in the manifests exists is slow on network filesystems, we sample at most
 MAX_CHECKED_FILES = 500
@@ -42,15 +45,54 @@ def read_manifest(manifest: Path) -> Dict:
 
 
 def manifests(artifacts_dir: Path) -> List[Path]:
+  """The commit's manifests, one per group. Groups named with a / (`qa save-artifacts --file 'build/*'`) have theirs in subfolders"""
   manifests_dir = artifacts_dir / 'manifests'
   if not manifests_dir.is_dir():
     return []
-  return sorted(p for p in manifests_dir.iterdir() if p.suffix == '.json')
+  return sorted(p for p in manifests_dir.rglob('*.json') if p.is_file())
 
 
-def artifacts_status(artifacts_dir: Path, repo_artifacts_dir: Path, is_subproject: bool, max_checked_files=MAX_CHECKED_FILES) -> Dict:
+def group_of(manifest: Path, artifacts_dir: Path) -> str:
+  """The group a manifest lists the files of: a name under `artifacts` in qaboard.yaml, or one `qa` adds (`__qaboard.yaml`...)"""
+  return manifest.relative_to(artifacts_dir / 'manifests').as_posix()[:-len('.json')]
+
+
+def saved_files(artifacts_dir: Path) -> Dict:
   """
-  Checks that we can run from a commit's artifacts. Returns
+  What the manifests say was saved, for people: {"files": {path in the repository: {st_size, md5 or sha256, in_git,
+  "groups": [...]}}, "groups": [names], "saved_at": when they last changed (a timestamp), "problems": [...]}.
+  Doesn't check that the files are still there (artifacts_status samples them): storages can be slow.
+  """
+  files: Dict[str, Dict] = {}
+  groups: List[str] = []
+  problems: List[str] = []
+  saved_at = None
+  for manifest in manifests(artifacts_dir):
+    group = group_of(manifest, artifacts_dir)
+    try:
+      listed = read_manifest(manifest)
+      modified = manifest.stat().st_mtime
+    except Exception as e:
+      problems.append(f"Could not read the list of the group {group}: {e}")
+      continue
+    groups.append(group)
+    saved_at = max(saved_at or 0, modified)
+    for path, info in listed.items():
+      relative = normalize(path)
+      if relative.startswith(('/', '..')) or relative == '.':
+        continue
+      if relative in files:
+        files[relative]["groups"].append(group)
+      else:
+        files[relative] = {**(info if isinstance(info, dict) else {}), "groups": [group]}
+  return {"files": dict(sorted(files.items())), "groups": groups, "saved_at": saved_at, "problems": problems}
+
+
+def artifacts_status(artifacts_dir: Path, repo_artifacts_dir: Path, is_subproject: bool, max_checked_files=MAX_CHECKED_FILES,
+                     elsewhere: Optional[Callable[[str], bool]] = None) -> Dict:
+  """
+  Checks that we can run from a commit's artifacts. `elsewhere(path)`: whether a file listed in the manifests that
+  isn't in the folder is in the commit's bucket (api/commit_artifacts.py). Returns
     ok: False if runs started from there would fail or use the wrong configuration
     problems: what makes runs fail or go to the wrong project: we don't run then
     warnings: what may be fine, e.g. some files listed in the manifests are missing
@@ -81,7 +123,7 @@ def artifacts_status(artifacts_dir: Path, repo_artifacts_dir: Path, is_subprojec
         if nb_checked_files >= max_checked_files:
           break
         nb_checked_files += 1
-        if not (repo_artifacts_dir / file).exists():
+        if not (repo_artifacts_dir / file).exists() and not (elsewhere is not None and elsewhere(normalize(file))):
           nb_missing_files += 1
           if len(missing_files) < 10:
             missing_files.append(file)
@@ -115,6 +157,9 @@ def cd_lines(ci_commit, source_envrc: bool = False) -> List[str]:
   Bash lines that go to a commit's artifacts folder, in the scripts that run `qa batch` there (redo.py, api/tuning.py).
   When `qa save-artifacts` sent them to the server, the batch fetches its own copy (`qa fetch-artifacts`, cached in
   a temporary folder that EXIT_TRAP removes), wherever it runs: its runs save their files there, then send them.
+  Where the batch runs has a cache that lasts ($QABOARD_ARTIFACTS_CACHE, e.g. a hostPath on Kubernetes nodes): it
+  keeps the files by SHA-256 ($QABOARD_ARTIFACTS_FILES, <cache>/files), and the batch's copy is assembled from them:
+  the next batches of the commit there download nothing, and what runs write never reaches the cache.
   `source_envrc`: then source the repository's .envrc files down to the project's folder.
   """
   folder = quote(str(ci_commit.artifacts_dir))
@@ -123,6 +168,7 @@ def cd_lines(ci_commit, source_envrc: bool = False) -> List[str]:
   fetch = f"qa fetch-artifacts --project {quote(ci_commit.project_id)} --commit {quote(ci_commit.hexsha)}"
   lines = [
     'QABOARD_BATCH_TMP="$(mktemp -d)"',
+    'export QABOARD_ARTIFACTS_FILES="${QABOARD_ARTIFACTS_FILES:-${QABOARD_ARTIFACTS_CACHE:+$QABOARD_ARTIFACTS_CACHE/files}}"',
     'export QABOARD_ARTIFACTS_CACHE="$QABOARD_BATCH_TMP"',
     f'QABOARD_ARTIFACTS_DIR="$({fetch})" || {{ echo "[qaboard] ERROR: could not fetch the commit\'s artifacts from QA-Board (see above)" >&2; exit 1; }}',
     'cd "$QABOARD_ARTIFACTS_DIR"',

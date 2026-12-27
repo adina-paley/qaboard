@@ -5,7 +5,8 @@
 import { screen, fireEvent, waitFor } from '@testing-library/react';
 import { renderWithProviders } from '../../test-utils';
 import { BatchStatusMessages } from '../messages';
-import { match_query, shows_only_failed, only_failed_filter, without_failed_filter, only_run_filter } from '../../utils';
+import { OutputTags } from '../tags';
+import { match_query, shows_only_failed, only_failed_filter, without_failed_filter, only_run_filter, filter_batch } from '../../utils';
 
 const run = (id, path, more = {}) => ({ id, test_input_path: path, test_input_database: 'db', configurations: [], is_failed: true, output_dir_url: `/s/${id}`, ...more });
 const batch_of = runs => ({
@@ -68,6 +69,32 @@ describe('the failed runs', () => {
 });
 
 
+describe("the runs that couldn't send all their files", () => {
+  const finished = (id, path, files_missing, more) => run(id, path, { is_failed: false, data: { files_missing }, ...more });
+
+  it('says how many files each misses', () => {
+    render([finished(1, 'a.raw', 3), finished(2, 'b.raw', 1), finished(3, 'ok.raw', null), finished(4, 'again.raw', 2, { is_pending: true })]);
+    expect(screen.getByText('2 runs without all their files')).toBeInTheDocument();
+    expect(screen.getByText('3 files missing')).toBeInTheDocument();
+    expect(screen.getByText('1 file missing')).toBeInTheDocument();
+    expect(screen.getByText('a.raw').closest('a')).toHaveAttribute('href', '/s/1/log.txt');
+    // those that have them all, and those that run again
+    expect(screen.queryByText('ok.raw')).not.toBeInTheDocument();
+    expect(screen.queryByText('again.raw')).not.toBeInTheDocument();
+  });
+
+  it('says nothing when there are none', () => {
+    render([finished(1, 'a.raw', null), run(2, 'b.raw', { is_failed: false })]);
+    expect(screen.queryByText(/files/)).not.toBeInTheDocument();
+  });
+
+  it("is on the run's card", () => {
+    renderWithProviders(<OutputTags output={finished(1, 'a.raw', 3)}/>);
+    expect(screen.getByText('3 files missing')).toBeInTheDocument();
+  });
+});
+
+
 describe('the failed runs filters', () => {
   it('adds and removes status:failed', () => {
     expect(only_failed_filter('')).toBe('status:failed');
@@ -80,6 +107,19 @@ describe('the failed runs filters', () => {
 
   it('keeps one run', () => {
     expect(only_run_filter('night id:4', 12)).toBe('night id:12');
+    // by its public id (backend/public_ids.py), replacing either kind of id
+    expect(only_run_filter('night id:4$', 'abcdefghijklmnop')).toBe('night id:abcdefghijklmnop');
+    expect(only_run_filter('id:abcdefghijklmnop night', 12)).toBe('night id:12');
+  });
+
+  it('finds a run by either of its ids', () => {
+    // the text searched has the public id, then the integer id: links from before public ids keep working
+    const batch = { outputs: { 12: { test_input_path: 'a.raw', public_id: 'abcdefghijklmnop', configurations_str: '', params: {}, data: {} },
+                               13: { test_input_path: 'b.raw', configurations_str: '', params: {}, data: {} } } };
+    const found = filter => filter_batch(batch, filter).outputs;
+    expect(found('id:abcdefghijklmnop')).toEqual(['12']);
+    expect(found('id:12$')).toEqual(['12']);
+    expect(found('id:13')).toEqual(['13']);
   });
 
   it('matches run ids exactly', () => {

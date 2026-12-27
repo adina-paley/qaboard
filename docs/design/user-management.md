@@ -50,12 +50,12 @@ missing is the model around them:
 - **Identity**: `users` has `user_name` (unique), `email`, `password`, `login_type` (one per user) and raw
   LDAP/SAML attributes in `data` (models/User.py:13-53). There are no admins, roles, groups or status. One login type per
   server (`QABOARD_LOGIN_TYPE`). Accounts are matched by user name, so a local signup can take an LDAP user's name
-  (docs/warts.md:50).
+  (docs/todo/security.md).
 - **Sessions**: flask-login with a 180-day remember cookie (api/auth.py:143). No cookie flags (`Secure`, `SameSite`).
   `CORS(app)` is open (backend/\_\_init\_\_.py:81). No server-side sessions, so sessions can't be revoked.
-- **Authorization**: `QABOARD_LOGIN_REQUIRED` is only enforced by the web app (docs/warts.md:40). Project rules come
+- **Authorization**: `QABOARD_LOGIN_REQUIRED` is only enforced by the web app (docs/todo/security.md). Project rules come
   from a YAML file read at startup (`login:`, `projects:` by id prefix, `paths:`; api/auth.py:34-43, 315-380). They're
-  checked on some reads only (docs/warts.md:48). Every signed-in user can do everything else (redo, delete batches...).
+  checked on some reads only (docs/todo/security.md). Every signed-in user can do everything else (redo, delete batches...).
 - **Tokens**: stored in clear, accepted in `?token=`, never expire, no scopes. A token request also opens a session
   (models/User.py:56-91, api/auth.py:248-264).
 - **Ingest** (`POST /output`, `/batch`, `/commit`) is anonymous. The CLI sends `user = $QA_USER or getpass.getuser()`
@@ -119,7 +119,9 @@ missing is the model around them:
   `identities.claims`, not top-level `users.data`). It's a password provider, like `local`.
 - **Local passwords**: kept for small installs and break-glass admins. Self-signup is **off by default as soon as
   another provider is enabled** (fixes squatting). Hashes move to scrypt (werkzeug's default) and are upgraded on login.
-  Email verification, password reset and MFA (TOTP, passkeys) are for the cloud milestone (M6): they need outbound email.
+  Email verification (`auth.signup_verify_email`) and password reset by email (`auth.password_reset`,
+  `backend/sign_in/password_reset.py`: signed links that work once, for an hour, no table) are done; MFA (TOTP,
+  passkeys) is for M6.
 
 ### 4.2 Identities and account linking
 - `user_identities(user_id, provider_id, subject, …)`, unique on (provider_id, subject). For OIDC the subject is
@@ -141,7 +143,7 @@ missing is the model around them:
 - **Auto-redirect** (setting): with sign-in required and a single SSO provider, `/login` goes straight to the IdP.
   `/login?local=1` is the break-glass escape hatch.
 - **Return to where you were**: `?next=` is validated against our own origin, which fixes the SAML open redirects
-  (docs/warts.md:53).
+  (docs/todo/security.md).
 - **Errors are codes plus sentences**, shown on the page:
   - `invalid_credentials`: "Wrong user name or password." Don't say which: on the internet that reveals user names.
     The `QABOARD_LOGIN_HINT` stays.
@@ -149,7 +151,7 @@ missing is the model around them:
   - `not_allowed`: "Your account can't use this server." The page offers *Request access*.
   - `disabled`, `provider_unavailable` ("SSO is down, sign in with your password"), `sso_expired` ("try again").
   - `sso_misconfigured`: "Ask an admin, reference 7f3a2c." The details go to the logs and the audit, under the same
-    reference. Users never see claims or attributes (docs/warts.md:55).
+    reference. Users never see claims or attributes (docs/todo/security.md).
 
 ### 4.4 Who can get an account
 An instance-wide `access.policy` setting, which each provider can override:
@@ -224,6 +226,9 @@ The permissions live in code, in one table, so a reviewer reads them in one plac
   - LDAP can also re-sync on a schedule, to remove people who left. A failed lookup never removes anything.
   - IdP group claims are recorded in the sign-in audit event, so admins see what they could map.
 - **Groups make revocation lag**: until the next sign-in or sync, a user keeps the memberships of their last sign-in.
+  Grants lag the other way too: a user just added to a directory group is refused until then. So a refused user's
+  groups are read again first (theirs only, at most every 5 minutes, `backend/access/refresh.py`), and users can ask
+  from their profile. Removals still wait for the daily sync: we only read again on refusals.
   So SSO sessions are re-validated after `auth.reauthenticate_after` (default 7 days, sliding), and disabling a user
   is immediate.
 
@@ -237,7 +242,7 @@ The permissions live in code, in one table, so a reviewer reads them in one plac
   403 body carries along with the owners, so the web app can offer a request:
   `{"error": "...", "reason": "missing_role", "required": "developer", "owners": [...], "can_request": true}`.
 - **Every route declares a policy**: `@requires("runs.act", project=from_batch)`, `@signed_in`, or `@public`.
-  `tests/test_security.py` today only sees `app.route` (docs/warts.md:40). It will check every
+  `tests/test_security.py` today only sees `app.route` (docs/todo/security.md). It will check every
   `app.route/get/post/put/delete` for a declared policy.
 - `login_required`, `require_project_access` and `is_authorized_user` stay as thin wrappers over `authorize` during
   the transition, so endpoints move one file at a time.
@@ -527,7 +532,7 @@ All additive. They keep the conventions: one alembic revision per milestone step
 | **M1** | **Foundations**: actor and default-deny, tokens, audit, settings, admins, preferences, admin panel v1, `qa auth` | Tokens page, `qa auth login`, verified runs, sign-in really required when configured, users list for admins, preferences that follow you | 3-4 intense sessions |
 | **M2** | **Sign-in**: providers in the database, OIDC, several at once, identities, server-side sessions, access policy and instance access requests | SSO with Entra/Keycloak next to LDAP, a clear sign-in page, "request access", admins notified | 3 sessions |
 | **M3** | **Authorization**: roles, grants, groups and rules (LDAP and SSO), visibility with inheritance, `authorize()` on every endpoint, Access tab, YAML import, project access requests | Owners manage who can see or upload, from the web app | 3-4 sessions |
-| **M4** | **Namespaces and organizations**: personal namespaces, orgs, service accounts, project creation policy, repository links | "Create an organization", your first runs land under your name, org CI tokens | 2-3 sessions |
+| **M4** | **Namespaces and organizations**: personal namespaces, orgs, service accounts, project creation policy, repository links | "Create an organization", your first runs land under your name, org CI tokens | 2-3 sessions. First slice built: Appendix G |
 | **M5** | **CI and ingest trust**: `QABOARD_INGEST_AUTH` per project, OIDC token exchange for GitHub and GitLab, token expiry emails, rate limits | CI uploads with no secret, owners can require verified runs | 2 sessions |
 | **M6** | **Enterprise and cloud**: SCIM, MFA/passkeys and email verification for local accounts, audit streaming and retention, admin "act as", git member import, account deletion and export | Ready for a public instance | ongoing |
 
@@ -550,7 +555,7 @@ and nothing above assumes one tenant per server.
   - Bearer tokens (hash lookup, expiry, idle expiry, revoked, user disabled).
   - Token requests no longer open a session.
   - `?token=` only for GET.
-- **Sign-in required for real**: the `/api/` allow-list (docs/warts.md:40). Cookie flags, the `Origin` check on
+- **Sign-in required for real**: the `/api/` allow-list (docs/todo/security.md). Cookie flags, the `Origin` check on
   writes, CORS limited to known origins.
 - **`settings` with env overrides**; `QABOARD_ADMINS`; `qaboard-admin create-admin`.
 - **`test_security.py`** sees every route decorator and requires a declared policy.
@@ -701,6 +706,8 @@ created_date, last_login_at, active_tokens}`.
 - `POST /api/v1/admin/users/<id>` `{status?: active|disabled, is_admin?: bool}` → `User`. You can't disable yourself
   or remove your own admin role, and admins from `QABOARD_ADMINS` can't be demoted (400 with a sentence).
 - `POST /api/v1/admin/users/<id>/revoke-tokens` → `{revoked: n}`.
+- `POST /api/v1/admin/users/delete-pending` `{status: pending|unverified, search?}` → `{deleted, remaining}`: deletes
+  accounts that never got in (not admins, nor service accounts), 500 per request, audited `user.delete_pending`.
 - `GET /api/v1/admin/tokens?user=<id>&status=active&limit=&offset=` → `{tokens: [Token + user: {id, user_name}], total}`.
 - `DELETE /api/v1/admin/tokens/<id>` → `Token`.
 - `GET /api/v1/admin/audit?action=&actor=<user_name>&target_type=&target_id=&before_id=&limit=100` →
@@ -811,8 +818,9 @@ the sign-in audit event, never used for access (M3 decides with group rules).
 - **`access_requests(id, user_id, kind, message, status, decided_by, decided_at, created_at)`**, kind `instance` in M2.
   Approving or denying a user, from the panel or the API, decides their request. The requester gets an email, if
   email is set up.
-- **Notifications**: admins get an email (`notifications/mail.py`, when SMTP is configured), and a POST to
-  `auth.access_request_webhook` (Slack/Teams/Mattermost incoming webhooks: `{"text": ...}`). The admin panel shows a
+- **Notifications**: through the notification rules (`notifications/events.py`, `notifications.rules`): the event
+  `access_request.to_admins`, emailed to the admins by the default rule (`auth.access_request_webhook` became a
+  webhook rule). The admin panel shows a
   badge with the pending count.
 
 ### C.5 Sign-in page and errors
@@ -859,7 +867,7 @@ the sign-in audit event, never used for access (M3 decides with group rules).
   LDAP and SAML stayed in `api/auth.py`: moving them was churn without a user-visible gain.
 - **Not done, moved to the start of M3**: the single `check_access(actor, scope, project)`. M3's project roles are what
   it's for, and they'll shape its signature.
-- **OIDC**: authlib's dependency joserfc checks the ID token (signature from the JWKS, `alg` from an asymmetric
+- **OIDC**: joserfc checks the ID token (signature from the JWKS, `alg` from an asymmetric
   allow-list, `iss`, `aud`/`azp`, `exp` with 60 s of leeway, `nonce`); the HTTP calls are plain `requests`. Discovery
   and JWKS are cached for an hour, the JWKS refetched once on an unknown key (rotation). Userinfo fills missing claims,
   only when its `sub` is the ID token's.
@@ -869,7 +877,7 @@ the sign-in audit event, never used for access (M3 decides with group rules).
   `QABOARD_TRUSTED_PROXY_HOPS` defaults to 0 (the address nginx sees). Set 1 behind an ingress.
 - **TLS to the IdP**: the backend image sets `REQUESTS_CA_BUNDLE` to the system bundle, which has the CA of
   `CA_CERT_URL`: certifi's doesn't.
-- **Docs**: [Sign-in and single sign-on](/docs/backend-admin/sign-in) on the website, `deployments/sirc/runbooks/sso.md`
+- **Docs**: [Sign-in and single sign-on](/docs/backend-admin/sign-in) on the website, SIRC's `sirc/runbooks/sso.md` (its site repository)
   for SIRC's Keycloak.
 
 ## Appendix D: M3, authorization (plan and API)
@@ -1045,3 +1053,76 @@ Audit: `grant.create|update|delete`, `visibility.update`, `group.*`, `group_memb
   prints one warning and sends no token.
 - **Not done**: replay protection (an ID token can be exchanged several times until it expires: GitHub's last
   minutes), purging expired `ci` tokens (one row per job), per-project policies once namespaces exist (M4).
+
+## Appendix G: M4, first slice: as built (2026-11)
+Projects get a lifecycle: created explicitly or by their first results, in a namespace, with owners, by the people
+the server lets; archived by their owners. A subset of §6, nothing to throw away for a hosted version.
+
+**Data** (migration `e2f4a6c8b0d1`, also in the models for new databases):
+- `namespaces(id, path unique, kind user|org, display_name, user_id, created_by_id, created_at, legacy, data)`.
+  The migration creates one `legacy` org per first segment of the existing ids, **without members**: the grants on
+  those prefixes keep working as before, nobody gets a role. `data` is where entitlements and quotas will go (§14).
+- `projects` + `namespace_id`, `created_at`, `created_by_id`, `created_via` (api, ingest, webhook), `archived_at`,
+  `archived_by_id`. Ids never change, and stay `group/repo` for existing projects.
+- `project_repos(project_id, git_host, repo_path, subdir)`, backfilled from `data.git.path_with_namespace` (when it's a
+  prefix of the id: the rest is the sub-project's folder) and `data.git.host`, else from the id's first two segments.
+- **No second permission system**: a namespace's members are role grants on its path, as before (D.2). Developers of
+  `ns` create `ns/...`, its owners manage it. The owners of a personal namespace are its user, by a grant too.
+
+**Policy**, one function, `backend/projects.py` `check_create(actor, id)`, for every way projects are created:
+- `projects.create`: `anywhere` (default) | `namespace-members` (§6's `own-namespaces`, renamed: it's also about orgs) |
+  `admins`. `namespaces.create`: `anyone` (default) | `admins`. Admins create anything.
+- Your personal namespace is your user name (people only, not service accounts). A first segment that is a legacy
+  org named like a user stays the org's (§6's collision rule): the admin decides. Names that only admins claim
+  (`projects.unclaimable`, added 2027-03 for servers open to public sign-in): reserved ones (`RESERVED_NAMES`: admin,
+  support...; the setting `namespaces.reserved`: organizations') and those that differ only in case from an
+  existing namespace. Reserved names are also refused as user names at local sign-up and from public providers.
+- Under `namespace-members`, membership is the grant-based role only (`member_role`): `projects.signed_in_role:
+  developer` would otherwise make everyone a member of every public namespace. A grant on a deeper prefix (`ns/repo`)
+  lets its developers create sub-projects there. One-segment ids (`isp`) are refused there, with `alice/isp` offered.
+- Refusals: `project_create_denied` (`qaboard/conventions.py` `Reason`), 403, with `hint` (whom to ask: the
+  namespace's owners, else up to 3 admins; or set `project.name` to the one in your namespace), `suggestion`, `ask`.
+  `qa` prints the hint as is (`SERVER_HINTED_REFUSALS`), also at the end of CI jobs. Anonymous senders get
+  `sign_in_required` under a strict policy, whatever `ingest.auth` says: unverified results don't create projects.
+- **Who owns**: the creator of a project (a person, signed in) gets an owner grant on it, unless they own it through
+  its namespace already; claiming a new namespace makes you its owner. Under `anywhere` too: on existing servers new
+  projects now get an owner, nothing else changes. Service accounts and anonymous senders create without owners.
+
+**Fresh installs vs upgrades**: the defaults are today's behaviour, so an upgrade (and an install with
+`QABOARD_ADMIN_PASSWORD`, or Helm) changes nothing. The first admin's setup page (`POST /api/v1/setup`, `defaults:
+recommended`, ticked by default) saves `first_admin.RECOMMENDED_SETTINGS`: `namespace-members`, `anyone`,
+`internal`, `viewer`, audited as `setting.update` from setup. *Departs from the plan*, which had the migration write
+today's values and new defaults in code: the migration also runs on databases created before this version that are
+still empty, changing code defaults would have changed every test and the CI's e2e jobs (anonymous project lists),
+and the owner asked for stricter behaviour "only when an admin turns it on". The setup page is that moment.
+
+**Creation paths**:
+- `POST /api/v1/projects` `{project, display_name?, visibility?, members?, repository?: {url} | {git_host, repo_path, subdir}}`
+  (a person, or a token with `ingest` or `act`), audited `project.create` (+ `namespace.create`). `GET
+  /api/v1/projects/check?project=` says what creating it would do (the New project dialog, `qa init`).
+- The first results (`ingest_access`, before the role check): the project is created in the request's transaction,
+  with its repository from `qaboard_config.project.url`; a refusal stops the results.
+- Push webhooks resolve projects through `project_repos` (any host when a link has none), and create projects only
+  under `anywhere` (no one to check). Under a strict policy they update existing projects only.
+- `GET /api/v1/projects` lists projects created with `api` before their first commit (others still need one: commitless
+  projects created by old webhooks stay hidden, as before).
+
+**Archive**: `POST /api/v1/project/archive {project, archived}` (owners, `project.access`), audited
+`project.archive|unarchive`: hidden from `/api/v1/projects` (unless `?archived=true`), new results refused
+(`project_archived`). Reads keep working. The exact id only: sub-projects aren't archived with their parent.
+
+**CLI**: `qa project create|check|archive|unarchive`; `qa init`, when signed in, says what the first run will do.
+`project.namespace` (else `$QABOARD_NAMESPACE`) prefixes a `name` without namespace; the signed-in-user fallback of
+§6 is left out: it would change the id of existing one-segment projects. The refusals offer it instead.
+
+**Web app**: **New project** (home page's Your projects, Explore), checked as you type; the Access page's
+**Project** section (creator, namespace, repositories, Archive), and owners shown to managers too; the setup page's
+**Recommended access defaults**.
+
+**Left for M4**: organization pages and member management on the namespace itself (today: a grant on the prefix
+from any of its projects' Access tab, or Admin), "Create an organization" as an access request when
+`namespaces.create: admins`, namespace visibility, service accounts owned by namespaces and org CI tokens, the
+collision list in the admin panel, decoupled ids for new projects by default (the signed-in user fallback), several
+repositories per project in the UI, admin delete through the hard-delete job, project renames (`project_redirects`).
+**For a hosted version**: `namespaces.data` entitlements and quotas, per-namespace `projects.create`, and
+creation rate limits.

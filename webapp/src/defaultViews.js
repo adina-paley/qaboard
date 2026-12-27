@@ -3,13 +3,10 @@
 // else the files the runs created. When every run failed, their logs.
 import { config_visualizations } from "./viewers/controls";
 import { started_from_code } from "./viewers/runView";
+import { automatic_metrics } from "./keyMetrics";
+import { normalize_views } from "./views";
 
-// The views of the metrics: one entry in the sidebar, switched from the page
-export const metrics_views = ['summary', 'table-kpi', 'table-compare'];
-export const is_metrics_view = view => metrics_views.includes(view);
-
-// Every run has them: they say nothing about its results
-export const automatic_metrics = new Set(['is_failed', 'compute_time']);
+export { metrics_views, is_metrics_view } from "./views";
 
 // Whether runs have metrics about their results, not only those every run has
 export const has_result_metrics = used_metrics => [...(used_metrics ?? [])]
@@ -33,12 +30,11 @@ export const batch_facts = ({ config_outputs, outputs }) => {
 
 export const automatic_default_view = ({ has_visualizations, has_metrics, all_failed }) => {
   if (all_failed) return 'logs';
-  if (has_visualizations) return 'output-list';
+  if (has_visualizations) return 'visualizations';
   if (has_metrics) return 'summary';
-  return 'bit-accuracy';
+  return 'output-files';
 };
 
-// qaboard.yaml's choice, e.g. `default_tab_details: output_list` or a list of views, else the automatic one
-export const default_views_of = (configured, automatic_view) => configured
-  ? [].concat(configured).map(view => view.replace('_', '-'))
-  : [automatic_view];
+// qaboard.yaml's choice, e.g. `default_tab_details: visualizations` (or an older id: output_list) or a list of views,
+// else, or when it names no view, the automatic one
+export const default_views_of = (configured, automatic_view) => normalize_views(configured) ?? [automatic_view];

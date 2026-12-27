@@ -9,6 +9,11 @@ import { useLayoutEffect, useRef, useState } from "react";
 import styled from "styled-components";
 
 
+// As wide as where it is, whatever the width of the table and of its rail: they scroll here instead of widening the page
+const Box = styled.div`
+  container-type: inline-size;
+`;
+
 const Frame = styled.div`
   position: relative;
   /* "there are more columns": a fade on the right edge */
@@ -26,6 +31,12 @@ const Frame = styled.div`
   }
   &[data-more-right]::after {
     opacity: 1;
+  }
+  /* narrow boxes: each column counts */
+  @container (max-width: 640px) {
+    &::after {
+      width: 12px;
+    }
   }
 `;
 
@@ -50,9 +61,20 @@ const Rail = styled.div`
   z-index: 4;
   overflow-x: auto;
   overflow-y: hidden;
-  scrollbar-width: thin;
-  scrollbar-color: var(--qa-text-muted) transparent;
   background: var(--qa-table-surface);
+  /* always there, also where the system hides scrollbars until people scroll (macOS): styled this way, browsers draw it */
+  &::-webkit-scrollbar {
+    height: 10px;
+  }
+  &::-webkit-scrollbar-thumb {
+    border: 2px solid transparent;
+    border-radius: 5px;
+    background: var(--qa-text-muted) content-box;
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    scrollbar-width: thin;
+    scrollbar-color: var(--qa-text-muted) transparent;
+  }
   & > div {
     height: 1px;
   }
@@ -137,7 +159,7 @@ export const TableScroller = ({ stickyTop, label, children }) => {
     frame.current.toggleAttribute('data-more-right', overflow !== null && scroll.current.scrollLeft + scroll.current.clientWidth < overflow - 1);
   }, [overflow]);
 
-  return <div>
+  return <Box>
     <Frame ref={frame}>
       <Scroll
         ref={scroll}
@@ -160,5 +182,5 @@ export const TableScroller = ({ stickyTop, label, children }) => {
     >
       <div style={{ width: overflow }}/>
     </Rail>}
-  </div>;
+  </Box>;
 };

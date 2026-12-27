@@ -85,10 +85,11 @@ def test_who_manages_service_accounts(team, make_client):
   assert response.status_code == 403 and response.get_json()["reason"] == "not_admin"
   assert alice.get('/api/v1/service-accounts').status_code == 403
   account = create(alice, project=PROJECT, role='developer').get_json()
-  for client in (bob, dave):
-    assert client.get(f'/api/v1/service-accounts/{account["id"]}').status_code == 403
-    assert client.post(f'/api/v1/service-accounts/{account["id"]}/tokens', json={"name": "x", "scopes": ["read"]}).status_code == 403
-    assert client.delete(f'/api/v1/service-accounts/{account["id"]}').status_code == 403
+  # found by their sequential id, those who can't see the project are told what they're told for ids that don't exist
+  for client, status in ((bob, 403), (dave, 404)):
+    assert client.get(f'/api/v1/service-accounts/{account["id"]}').status_code == status
+    assert client.post(f'/api/v1/service-accounts/{account["id"]}/tokens', json={"name": "x", "scopes": ["read"]}).status_code == status
+    assert client.delete(f'/api/v1/service-accounts/{account["id"]}').status_code == status
   # admins manage every service account
   assert root.get(f'/api/v1/service-accounts/{account["id"]}').status_code == 200
   # tokens can't create service accounts, nor tokens
@@ -122,6 +123,11 @@ def test_instance_service_accounts(team, make_client):
   assert response.status_code == 201
   assert bot.post('/api/v1/batch/rename/', json={"id": batch_id, "label": "x"}, headers=bearer(secret)).status_code == 200
   assert root.post(f'/api/v1/service-accounts/{account["id"]}', json={"role": None}).get_json()["role"] is None
+  # each change is in the account's own history, with what it was. Not creating it, nor saving the same role
+  assert root.post(f'/api/v1/service-accounts/{account["id"]}', json={"role": None}).status_code == 200
+  from backend.models import AuditEvent
+  events = AuditEvent.query.filter(AuditEvent.action == 'service_account.update').order_by(AuditEvent.id).all()
+  assert [(e.target_label, e.changes["role"]) for e in events] == [("nightly[bot]", {"from": None, "to": "viewer"}), ("nightly[bot]", {"from": "viewer", "to": None})]
   assert [a["name"] for a in root.get('/api/v1/service-accounts').get_json()["service_accounts"]] == ["nightly"]
   # never the admin API
   response = root.post(f'/api/v1/service-accounts/{account["id"]}/tokens', json={"name": "x", "scopes": ["admin"]})

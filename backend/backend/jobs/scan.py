@@ -15,15 +15,17 @@ Runs, exports and artifacts aren't detailed: their size is all we need.
 
 What QA-Board knows is looked up as we find folders: commits by the <2 hex>/<14 hex> folders of QA-Board's layout,
 then their batches' and runs' folders, and runs with their own folder (output_dir_override) by their path.
-Entries smaller than `min_size_mb` are summed up in their parent. Hard links count once. It runs on several threads:
+Entries smaller than `min_size_mb` are summed up in their parent, but for what admins can delete: untracked runs, what
+deleted runs left, exports... have their own entry whatever their size. Hard links count once. It runs on several threads:
 the storage (NFS...) answers slowly, but in parallel. An interrupted scan resumes with the root folders it didn't finish.
 Cancelling stops the threads at the next folder they read, even deep in a huge folder: only a folder whose storage
 doesn't answer at all (a hung mount) can't be stopped, admins then force the job to stop (api/admin_jobs.py).
 """
+import logging
 import os
 import re
 import glob
-import datetime
+from backend import clock
 import threading
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
@@ -33,6 +35,7 @@ from sqlalchemy import text
 
 from ..database import db_session, engine, make_engine
 from .. import locations, uploads
+from ..commit_ids import starts_with
 from ..models import Project, CiCommit, Batch, Output, Export, StorageScan
 from ..storage import check_storage_path, UnsafePathError
 from ..exports import MARKERS, owner_name, found
@@ -41,11 +44,16 @@ from . import params as p
 from .common import matching_projects
 from .report import Reporter, utcnow
 
+logger = logging.getLogger(__name__)
+
 
 PARAMS = ('roots', 'projects', 'exclude_projects', 'exclude_paths', 'min_size_mb', 'threads')
 LEAVES = {'run', 'deleted_run', 'untracked_run', 'artifacts', 'deleted_artifacts', 'export', 'untracked_export'}
 # what admins can delete from a scan: never what QA-Board tracks and uses
 DELETABLE = {'deleted_run', 'untracked_run', 'deleted_artifacts', 'untracked_export', 'export', 'untracked_files', 'file', 'folder'}
+# QA-Board uses them, admins can't delete them from a scan. Small ones have no entry: with one per run of the server, each
+# scan added millions of rows to the database
+TRACKED_LEAVES = {'run', 'artifacts'}
 UNTRACKED = {'deleted_run', 'untracked_run', 'deleted_artifacts', 'untracked_export', 'untracked_files'}
 FLUSH_EVERY = 2000
 PROGRESS_EVERY = 2  # seconds: how often the folders explored are reported, and cancelling is checked
@@ -85,7 +93,7 @@ def validate(params: dict) -> dict:
 def describe(params: dict) -> str:
   what = []
   if params['projects']:
-    what.append(f"the storage of {', '.join(params['projects'])}{' except ' + ', '.join(params['exclude_projects']) if params['exclude_projects'] else ''}")
+    what.append(f"the storage of {p.in_words(params['projects'])}{' except ' + p.in_words(params['exclude_projects']) if params['exclude_projects'] else ''}")
   if params['roots']:
     what.append(', '.join(params['roots']))
   return f"Scan {' and '.join(what)}"
@@ -207,18 +215,16 @@ class Known:
     self.batch_overrides = batch_overrides  # path => batch id (shared, read-only)
     self.commits = {}                       # 16-char prefix => {batch_dirs, artifacts_dirs}
     self.batch_runs = {}                    # batch id => {run dir: (output id, deleted)}
+    self.real_runs = {}                     # 16-char prefix of a commit => {real run dir: (output id, deleted)}
 
   def commit_info(self, prefix: str) -> dict:
     if prefix not in self.commits:
       info = {"batch_dirs": {}, "artifacts_dirs": {}, "commits": []}
-      commits = (self.session.query(CiCommit).filter(CiCommit.hexsha >= prefix, CiCommit.hexsha < prefix + 'g').all())
-      for commit in commits:
-        if not commit.hexsha.startswith(prefix):
-          continue
+      for commit in self.session.query(CiCommit).filter(starts_with(CiCommit.hexsha, prefix)).all():
         info["commits"].append(commit.id)
         # no `except`: if QA-Board can't tell where a commit's files are, the folder fails (an error of the scan)
         # rather than its runs and artifacts looking untracked, and deletable
-        info["artifacts_dirs"][str(commit.artifacts_dir)] = (commit.id, commit.project_id, bool(commit.deleted))
+        info["artifacts_dirs"][str(commit.artifacts_dir)] = (commit.id, commit.project_id, bool(commit.artifacts_deleted))
         for batch in commit.batches:
           info["batch_dirs"][str(batch.batch_dir)] = (batch.id, commit.project_id)
       self.session.rollback()
@@ -271,7 +277,53 @@ class Known:
     row = self.session.execute(text("SELECT id, deleted FROM outputs WHERE output_dir_override IN (:path, :location) LIMIT 1"),
                                {"path": path, "location": locations.location_of(path)}).first()
     self.session.rollback()
-    return (row[0], bool(row[1])) if row else None
+    return (row[0], bool(row[1])) if row else self.run_under_another_path(path)
+
+  def run_under_another_path(self, path: str):
+    """
+    Like `run`, when the run saved another path to the same folder (symlinks, a storage mounted twice under a link): a
+    scan would call it untracked, and offer to delete it. We compare the real folders of the runs of the commit whose
+    folder it's in. Runs saved outside of commits' folders aren't found.
+    """
+    matches = list(commit_dirs_re.finditer(path))
+    if not matches:
+      return None
+    prefix = matches[-1].group('a') + matches[-1].group('b')
+    if prefix not in self.real_runs:
+      runs = {}
+      rows = self.session.execute(text("""
+        SELECT o.id, o.deleted, o.output_dir_override FROM outputs o
+        JOIN batches b ON b.id = o.batch_id JOIN ci_commits c ON c.id = b.ci_commit_id
+        WHERE c.hexsha >= :prefix AND c.hexsha < :end AND o.output_dir_override IS NOT NULL
+      """), {"prefix": prefix, "end": prefix + 'g'}).all()
+      self.session.rollback()
+      for output_id, deleted, folder in rows:
+        real = os.path.realpath(locations.local_path(folder))
+        # when runs share a folder, those that weren't deleted count
+        if real not in runs or runs[real][1]:
+          runs[real] = (output_id, bool(deleted))
+      if len(self.real_runs) > 200:
+        self.real_runs.clear()
+      self.real_runs[prefix] = runs
+    return self.real_runs[prefix].get(os.path.realpath(path))
+
+
+def live_run_in(path: str) -> Optional[str]:
+  """
+  The folder of a run that wasn't deleted, in a folder or itself: asked before deleting what a scan found. Runs may have
+  been saved there since, and older scans didn't know those saved under another path. Reads the folders on disk.
+  """
+  from ..run_folders import other_runs_in
+  if others := other_runs_in(path):
+    return others[0].folder
+  known = Known(db_session, {}, {})
+  for folder, subfolders, files in os.walk(path):
+    subfolders[:] = [name for name in subfolders if name not in SNAPSHOTS]
+    if 'run.json' in files or 'manifest.outputs.json' in files:
+      run = known.run_under_another_path(folder)
+      if run and not run[1]:
+        return folder
+  return None
 
 
 class Stopped(Exception):
@@ -322,7 +374,7 @@ class Scanner:
     self.local.entries.append({
       "scan_id": self.scan_id, "path": path, "parent": parent, "name": os.path.basename(path) or path, "depth": depth,
       "is_dir": is_dir, "kind": kind, "bytes": totals.bytes, "files": totals.files,
-      "newest_mtime": datetime.datetime.utcfromtimestamp(totals.newest) if totals.newest else None,
+      "newest_mtime": clock.utcfromtimestamp(totals.newest) if totals.newest else None,
       "owners": owners, "owner": owner(owner_uid) if owner_uid is not None else (next(iter(owners), None)),
       "ref": ref or {}, "small": small or {}, "kinds": totals.kinds,
     })
@@ -389,7 +441,8 @@ class Scanner:
         if export_id is not None:
           totals.relabel('untracked_export', 'export')
           kind, ref = 'export', {"export_id": export_id}
-      self.entry(path, parent, depth, True, kind, totals, own.st_uid, ref)
+      if kind not in TRACKED_LEAVES or depth <= 1 or totals.bytes >= self.min_bytes:
+        self.entry(path, parent, depth, True, kind, totals, own.st_uid, ref)
       return totals
     if kind == 'batch':
       batch = (ref['batch_id'], ref['project_id'])
@@ -425,7 +478,7 @@ class Scanner:
     session = self.sessions
     try:
       export = found(path, session=session, owner=next(iter(totals.owners_by_name(limit=1)), None) or owner(folder_uid),
-                     bytes=totals.bytes, files=totals.files, changed_at=datetime.datetime.utcfromtimestamp(totals.newest) if totals.newest else None,
+                     bytes=totals.bytes, files=totals.files, changed_at=clock.utcfromtimestamp(totals.newest) if totals.newest else None,
                      scan_id=self.scan_id)
       export_id = export.id
       session.commit()
@@ -493,7 +546,12 @@ def run(params: dict, report: Reporter):
   scan_id = report.progress.get('scan_id')
   scan = db_session.get(StorageScan, scan_id) if scan_id else None
   if scan is None:
-    scan = StorageScan(job_id=getattr(report, 'job_id', None), roots=roots, status='running', created_at=utcnow(),
+    job_id = getattr(report, 'job_id', None)
+    if job_id is not None:
+      # the job died before it saved which scan was its own: that one is over, this one starts again
+      (StorageScan.query.filter(StorageScan.job_id == job_id, StorageScan.status == 'running')
+       .update({"status": 'failed', "finished_at": utcnow()}, synchronize_session=False))
+    scan = StorageScan(job_id=job_id, roots=roots, status='running', created_at=utcnow(),
                        totals={}, min_bytes=int(params['min_size_mb'] * 1000 * 1000))
     db_session.add(scan)
     db_session.commit()
@@ -505,7 +563,7 @@ def run(params: dict, report: Reporter):
     updated = accounts.refresh()
   except Exception as e:
     updated = False
-    print(f"[scan] could not update the accounts: {e}")
+    logger.warning("Could not update the accounts: %s", e)
   if not updated:
     report.log("Could not update the accounts (QABOARD_ACCOUNTS_COMMAND, see the backend's logs): we use the ones we have", level='warning')
   report.log(f"Scanning {len(roots)} folders: {', '.join(roots[:10])}{'…' if len(roots) > 10 else ''}")

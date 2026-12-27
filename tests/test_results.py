@@ -1,12 +1,14 @@
 """
 Tests for qaboard/results.py: the runs a web app page shows, as `Run` objects, from Python and `qa runs`.
 """
+import datetime
 import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path, PurePosixPath
@@ -120,6 +122,21 @@ class TestRuns(unittest.TestCase):
     self.assertEqual(kitchen.extra_parameters, {})
     self.assertEqual(kitchen.params, {'gain': 2, 'isp': {'awb': 'auto'}})
 
+  def test_how_a_run_went(self):
+    run = lambda **kwargs: Run(**{'project': 'g/repo', 'commit': None, 'batch': 'default', 'input': 'a.jpg', 'is_pending': False, **kwargs})
+    missed = [{'reason': 'no face found'}]
+    for kwargs, status, text in (
+      ({}, 'finished', '<Run a.jpg [] finished>'),
+      ({'missed': missed}, 'missed', '<Run a.jpg [] finished, misses its targets>'),
+      # it's failed, whatever it misses
+      ({'missed': missed, 'is_failed': True}, 'failed', '<Run a.jpg [] finished failed>'),
+      ({'is_pending': True}, 'pending', '<Run a.jpg [] pending>'),
+      ({'is_pending': True, 'is_running': True}, 'running', '<Run a.jpg [] running>'),
+    ):
+      with self.subTest(status=status):
+        self.assertEqual((run(**kwargs).status, repr(run(**kwargs))), (status, text))
+        self.assertEqual(run(**kwargs).to_dict()['status'], status)
+
   def test_effective_parameters_over_tuning_parameters(self):
     with mock_get(commit_response()):
       run, = runs('https://qaboard/g/repo/commit/abc?batch=ci&filter=id:4')
@@ -215,34 +232,49 @@ class TestRuns(unittest.TestCase):
       self.assertEqual(get.call_args[1]['headers'], {})
       runs('https://qaboard.example.com/g/repo/commit/abc?batch=ci')
       self.assertEqual(get.call_args[1]['headers'], {'Authorization': 'Bearer ci-token'})
-    self.assertIn('not sending QABOARD_TOKEN to https://evil.example.com', stderr.getvalue())
+    self.assertIn('Not sending QABOARD_TOKEN to https://evil.example.com', stderr.getvalue())
 
   def test_errors_say_what_to_do(self):
     with mock_get(commit_response(batches=('default', 'nightly'))), self.assertRaises(ResultsError) as e:
       runs('https://qaboard/g/repo/commit/abc?batch=ci')
     self.assertIn("no batch 'ci'", str(e.exception))
     self.assertIn('default, nightly', str(e.exception))
+    # the server answers with the batch asked for only: we ask which there are, and name the user's own
+    def answer(method, url, params=None, **kwargs):
+      r = mock.Mock(status_code=200)
+      r.json.return_value = commit_response(batches=() if params.get('batch') else ('@maya| default',))
+      r.text = json.dumps(r.json.return_value)
+      return r
+    with mock.patch('requests.Session.request', side_effect=answer), self.assertRaises(ResultsError) as e:
+      runs('https://qaboard/g/repo/commit/abc')
+    self.assertIn("Available: @maya| default. Use --batch '@maya| default'", str(e.exception))
+    self.assertEqual(e.exception.status, 404)
     with mock_get({'error': 'Sorry, we could not find any data on commit abc'}, status=404), self.assertRaises(ResultsError) as e:
       runs('https://qaboard/g/repo/commit/abc')
     self.assertIn('could not find any data', str(e.exception))
     with mock_get({'error': 'Sign in to see this project.', 'reason': 'login_required'}, status=401), self.assertRaises(ResultsError) as e:
       runs('https://qaboard/g/repo/commit/abc')
-    self.assertIn('qa auth login https://qaboard', str(e.exception))
+    self.assertIn('qa auth login --server https://qaboard', str(e.exception))
+    # the server says how to sign in already: said once, with which server
+    with mock_get({'error': 'Sign in to do this: run `qa auth login`, or send a token with the ingest scope.', 'reason': 'login_required'}, status=401), self.assertRaises(ResultsError) as e:
+      runs('https://qaboard/g/repo/commit/abc')
+    self.assertEqual(str(e.exception).count('qa auth login'), 1, str(e.exception))
+    self.assertIn('run `qa auth login --server https://qaboard`, or send a token', str(e.exception))
 
 
 class TestRunContract(unittest.TestCase):
   """
-  Runs read from the server and runs created from code (training loops, evals, once the SDK writes) are the same
-  object: `Run._new` is what `start_run()` will build. `to_dict()` is the JSON of `qa runs --json`: its keys are a
-  contract with scripts, pin them.
+  Runs read from the server and runs created from code (`start_run()`'s `ActiveRun.run`) are the same object.
+  `to_dict()` is the JSON of `qa runs --json`: its keys are a contract with scripts, pin them.
   """
   JSON_KEYS = {'project', 'commit', 'batch', 'input', 'database', 'platform', 'configs', 'extra_parameters', 'params',
-               'metrics', 'type', 'id', 'output_dir', 'is_pending', 'is_running', 'is_failed', 'deleted', 'input_metadata', 'data',
-               'created_at', 'finished_at', 'server', 'state', 'url'}
+               'metrics', 'type', 'id', 'public_id', 'output_dir', 'is_pending', 'is_running', 'is_failed', 'missed', 'deleted', 'input_metadata', 'data',
+               'created_at', 'finished_at', 'server', 'state', 'status', 'url'}
 
   def test_same_object_from_the_server_and_from_code(self):
     from_server = Run.from_api(FIXTURE['outputs']['1'], project='g/repo', commit=COMMIT, batch='ci', server='https://qaboard')
-    from_code = Run._new(project='g/repo', input='slices/indoor/kitchen.jpg', configs=['base', {'gain': 2}], extra_parameters={'lr': 0.1}, batch='exp-1')
+    from_code = Run(project='g/repo', commit=None, batch='exp-1', input='slices/indoor/kitchen.jpg', configs=['base', {'gain': 2}, {'lr': 0.1}],
+                    params={'gain': 2, 'lr': 0.1}, extra_parameters={'lr': 0.1})
     self.assertIs(type(from_server), type(from_code))
     self.assertEqual(set(from_server.to_dict()), self.JSON_KEYS)
     self.assertEqual(set(from_code.to_dict()), self.JSON_KEYS)
@@ -251,17 +283,13 @@ class TestRunContract(unittest.TestCase):
     self.assertEqual(from_server.state, 'finished')
     self.assertIsNone(from_code.id)
     self.assertIsNone(from_code.url)
-    # the same meaning of params everywhere: the configurations' objects and the tuning parameters
-    self.assertEqual(from_code.params, {'gain': 2, 'lr': 0.1})
-    self.assertEqual(from_code.extra_parameters, {'lr': 0.1})
-    # like context.configs: the tuning parameters are the last configuration
     self.assertEqual(from_code.configs, ('base', {'gain': 2}, {'lr': 0.1}))
     self.assertEqual(from_code.rel_input_path, Path('slices/indoor/kitchen.jpg'))
 
   def test_read_only(self):
     # changing a run read from the server would change nothing on the server: it is an error
     run = Run.from_api(FIXTURE['outputs']['2'], project='g/repo', commit=COMMIT, batch='ci', server='https://qaboard')
-    from_code = Run._new(project='g/repo', input='a.jpg', configs=['base'], extra_parameters={'lr': 0.1})
+    from_code = Run(project='g/repo', commit=None, batch='default', input='a.jpg', configs=['base', {'lr': 0.1}], extra_parameters={'lr': 0.1})
     for r in (run, from_code):
       for name in ('metrics', 'extra_parameters', 'params', 'input_metadata', 'data'):
         with self.subTest(name=name), self.assertRaises(TypeError):
@@ -273,7 +301,7 @@ class TestRunContract(unittest.TestCase):
     self.assertEqual(run.extra_parameters.get('gain'), 8)
     # runs don't share the dicts they were made from
     extra = {'lr': 0.1}
-    made = Run._new(project='g/repo', input='a.jpg', extra_parameters=extra)
+    made = Run(project='g/repo', commit=None, batch='default', input='a.jpg', extra_parameters=extra)
     extra['lr'] = 1
     self.assertEqual(made.extra_parameters, {'lr': 0.1})
     # to_dict gives plain data
@@ -292,7 +320,7 @@ class TestRunContract(unittest.TestCase):
     # parameters, and finishes (qaboard/active_run.py)
     for name in ('log', 'save_file', 'log_params', 'finish', 'fail'):
       self.assertFalse(hasattr(Run, name), name)
-    self.assertTrue(callable(Run.log_metrics) and callable(Run.log_artifact) and callable(Run.series))
+    self.assertTrue(callable(Run.log_metrics) and callable(Run.log_artifact) and callable(Run.series) and callable(Run.media))
     import qaboard
     self.assertTrue(callable(qaboard.start_run))
 
@@ -304,6 +332,68 @@ class TestRunContract(unittest.TestCase):
       self.assertEqual(run.series('loss')[1].step, 5)
       self.assertEqual(run.series('unknown'), [])
     self.assertEqual(Run(project='g/repo', commit=COMMIT, batch='ci', input='a.jpg').series('loss'), [])
+    # a run whose folder isn't here: its series are downloaded
+    from .test_active_run import FakeServer
+    server = FakeServer()
+    self.addCleanup(server.close)
+    server.served['/s/runs/1/series.jsonl'] = b'{"_step":0,"_time":10.0,"loss":1.0}\n{"_step":5,"_time":11.0,"loss":0.5}\n'
+    with tempfile.TemporaryDirectory() as cache, mock.patch.dict(os.environ, {'XDG_CACHE_HOME': cache}):
+      def run_at(url):
+        output = {**FIXTURE['outputs']['1'], 'output_dir_url': url, 'finished_at': 'today', 'is_pending': False, 'is_running': False}
+        run = Run.from_api(output, project='g/repo', commit=COMMIT, batch='ci', server=server.url)
+        run._token = 'secret'
+        return run
+      self.assertEqual(run_at('/s/runs/1').series('loss'), [(0, 1.0, 10.0), (5, 0.5, 11.0)])
+      self.assertEqual(run_at('/s/runs/1').series('unknown'), [])
+      self.assertEqual(run_at('/s/runs/other').series('loss'), [])
+
+  def test_media(self):
+    lines = [{'_step': 5, '_time': 11.0, 'key': 'val/samples', 'kind': 'image', 'index': 0, 'path': 'media/val/samples/5_0.png'},
+             {'_step': 0, '_time': 10.0, 'key': 'val/samples', 'kind': 'image', 'index': 0, 'path': 'media/val/samples/0_0.png'},
+             {'_step': 5, '_time': 11.0, 'key': 'text', 'kind': 'text', 'index': 0, 'path': 'media/text/5_0.txt'}]
+    index = '\n'.join(json.dumps(line) for line in lines).encode()
+    expected = [lines[2], lines[1], lines[0]]  # by key, step and index, like ActiveRun.media()
+    with tempfile.TemporaryDirectory() as tmp:
+      run = Run(project='g/repo', commit=COMMIT, batch='ci', input='a.jpg', output_dir=Path(tmp), server='https://qaboard')
+      self.assertEqual(run.media(), [])
+      (Path(tmp) / 'media.jsonl').write_bytes(index)
+      self.assertEqual(run.media(), expected)
+      self.assertEqual(run.media('text'), [lines[2]])
+    self.assertEqual(Run(project='g/repo', commit=COMMIT, batch='ci', input='a.jpg').media(), [])
+    # a run whose folder isn't here: its index is downloaded, then its files
+    from .test_active_run import FakeServer
+    server = FakeServer()
+    self.addCleanup(server.close)
+    server.served['/s/runs/1/media.jsonl'] = index
+    server.served['/s/runs/1/media/text/5_0.txt'] = b'hello'
+    with tempfile.TemporaryDirectory() as cache, mock.patch.dict(os.environ, {'XDG_CACHE_HOME': cache}):
+      def run_at(url):
+        output = {**FIXTURE['outputs']['1'], 'output_dir_url': url, 'finished_at': 'today', 'is_pending': False, 'is_running': False}
+        run = Run.from_api(output, project='g/repo', commit=COMMIT, batch='ci', server=server.url)
+        run._token = 'secret'
+        return run
+      run = run_at('/s/runs/1')
+      self.assertEqual(run.media(), expected)
+      self.assertEqual(run.local_path(run.media('text')[0]['path']).read_bytes(), b'hello')
+      self.assertEqual(run_at('/s/runs/other').media(), [])
+
+  def test_local_path(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      (Path(tmp) / 'model.pt').write_bytes(b'w')
+      run = Run(project='g/repo', commit=COMMIT, batch='ci', input='a.jpg', output_dir=Path(tmp))
+      self.assertEqual(run.local_path('model.pt'), Path(tmp) / 'model.pt')
+      # not here, and nowhere to fetch it from
+      with self.assertRaises(FileNotFoundError):
+        run.local_path('other.pt')
+    # runs from the server say where their files are served
+    output = {**FIXTURE['outputs']['1'], 'output_dir_url': '/s/runs/1', 'finished_at': 'today'}
+    run = Run.from_api(output, project='g/repo', commit=COMMIT, batch='ci', server='https://qaboard')
+    run._token = 'secret'
+    with mock.patch('qaboard.run_files.local_path', return_value=Path('/cache/model.pt')) as local_path:
+      self.assertEqual(run.local_path('model.pt'), Path('/cache/model.pt'))
+    (server, described, name), options = local_path.call_args
+    self.assertEqual((server, described['output_dir_url'], described['finished_at'], name), ('https://qaboard', '/s/runs/1', 'today', 'model.pt'))
+    self.assertEqual(options['token'], 'secret')
 
 
 class TestImport(unittest.TestCase):
@@ -335,6 +425,11 @@ class TestImport(unittest.TestCase):
       self.assertEqual(result.stderr, '')
       self.assertTrue(result.stdout.strip())
       self.assertFalse((Path(tmp) / 'qaboard').exists()) # no user config dir: the update check didn't run
+
+  def test_qatools_alias(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      result = self.python("from qatools.config import merge, is_ci, config\nimport qatools, qaboard\nassert qatools is qaboard and qatools.merge is merge", cwd=tmp)
+      self.assertEqual(result.returncode, 0, result.stderr)
 
   def test_legacy_names(self):
     # what wrapped code imports keeps working, and qaboard.qa / qaboard.config are the command and the configuration
@@ -443,21 +538,28 @@ class TestLog(unittest.TestCase):
     self.assertEqual([type(v) for v in body.values()], [float, int, float, bool])
 
   def test_log_refuses_bad_values(self):
-    run, patched = self.run_and_patch()
+    run, _ = self.run_and_patch()
     with self.assertRaises(ValueError):
       run.log_metrics({})
-    stderr = io.StringIO()
-    with mock.patch('requests.Session.request', return_value=patched) as request, redirect_stderr(stderr):
-      self.assertEqual(run.log_metrics({'x': float('nan'), 'y': float('inf')}), {})
-    request.assert_not_called()
-    self.assertIn('NaN', stderr.getvalue())
-    # nested values and other types can't be metrics
-    for bad in ({'x': {'nested': 1}}, {'x': [1, 2]}, {'': 1}, {3: 1}):
+    # lists and other types can't be metrics
+    for bad in ({'x': [1, 2]}, {'x': {'text': 'badge'}}, {'': 1}, {3: 1}):
       with self.assertRaises(ValueError):
         run.log_metrics(bad)
     # a run the server doesn't know
     with self.assertRaises(ResultsError):
-      Run._new(project='g/repo', input='a.jpg').log_metrics({'x': 1})
+      Run(project='g/repo', commit=None, batch='default', input='a.jpg').log_metrics({'x': 1})
+
+  def test_log_metrics_like_run_returns_them(self):
+    from qaboard import define_metric
+    from qaboard._testing import reset_process_state
+    self.addCleanup(reset_process_state)
+    define_metric('ap/*', suffix='%', scale=100)
+    run, patched = self.run_and_patch()
+    with mock.patch('requests.Session.request', return_value=patched) as request:
+      run.log_metrics({'ap': {'cat': 0.5}, 'psnr': {'value': 31.2, 'suffix': ' dB'}, 'ratio': float('nan')})
+    sent = request.call_args.kwargs['json']
+    self.assertEqual(sent['metrics'], {'ap/cat': 0.5, 'psnr': 31.2, 'ratio': None})
+    self.assertEqual(sent['metrics_definitions'], {'ap/cat': {'suffix': '%', 'scale': 100}, 'psnr': {'suffix': ' dB'}})
 
   def test_log_errors_name_the_ingest_scope(self):
     run, _ = self.run_and_patch()
@@ -494,8 +596,7 @@ class TestLogArtifact(unittest.TestCase):
       self.assertEqual(target, folder / 'sharpness' / 'map.png')
       self.assertEqual(target.read_bytes(), b'PNG')
       method, url = request.call_args[0]
-      self.assertEqual((method, url), ('GET', 'https://qaboard/api/v1/output/1/manifest'))
-      self.assertEqual(request.call_args[1]['params'], {'refresh': '1'})
+      self.assertEqual((method, url), ('POST', 'https://qaboard/api/v1/output/1/manifest'))
       self.assertEqual(request.call_args[1]['headers'], {'Authorization': 'Bearer tok'})
       # bytes are written; nothing is overwritten unless asked
       with mock.patch('requests.Session.request', return_value=refreshed):
@@ -529,7 +630,7 @@ class TestLogArtifact(unittest.TestCase):
       self.assertEqual(list(Path(tmp).iterdir()), [])
 
   def test_a_run_without_a_folder(self):
-    run = Run._new(project='g/repo', input='a.jpg')
+    run = Run(project='g/repo', commit=None, batch='default', input='a.jpg')
     with self.assertRaises(ResultsError):
       run.log_artifact('x.txt', b'x')
 
@@ -557,6 +658,28 @@ class TestCli(unittest.TestCase):
     self.assertEqual(run['state'], 'finished')
     self.assertTrue(run['output_dir'].endswith('4'))
 
+  def test_table_of_what_went_wrong(self):
+    """On terminals: failed runs, those that worked and miss their targets, and why"""
+    response = commit_response()
+    outputs = {str(o['id']): o for o in response['batches']['ci']['outputs'].values()}
+    outputs['1']['missed'] = [{'reason': 'no face found'}, {'metric': 'psnr', 'value': 28.1, 'target': 30, 'smaller_is_better': False}]
+    outputs['2']['missed'] = [{'reason': 'it failed too'}]
+    with mock_get(response), mock.patch('qaboard.ui.rich_output', return_value=True), mock.patch('qaboard.ui.print_table') as table:
+      result = self.invoke('https://qaboard/g/repo/commit/abc?batch=ci')
+    self.assertEqual(result.exit_code, 0, result.output)
+    columns, rows = table.call_args.args
+    self.assertEqual(columns, ['input', 'configurations', 'status', 'misses its targets', 'folder'])
+    self.assertEqual([row[2:4] for row in rows], [['missed', 'no face found, psnr 28.1 (target ≥ 30)'], ['failed', ''], ['running', ''], ['missed', 'psnr 28.1 (target ≥ 30)']])
+    self.assertEqual(table.call_args.kwargs['styles'], ['yellow', 'red', None, 'yellow'])
+    # servers from before December 2026 don't say: as before
+    for output in outputs.values():
+      output.pop('missed', None)
+    with mock_get(response), mock.patch('qaboard.ui.rich_output', return_value=True), mock.patch('qaboard.ui.print_table') as table:
+      self.invoke('https://qaboard/g/repo/commit/abc?batch=ci')
+    columns, rows = table.call_args.args
+    self.assertEqual(columns, ['input', 'configurations', 'status', 'folder'])
+    self.assertEqual([row[2] for row in rows], ['ok', 'failed', 'running', 'ok'])
+
   def test_reference_side(self):
     with mock_get(commit_response(batches=('nightly',))) as get:
       result = self.invoke('https://qaboard/g/repo/commit/abc?batch=ci&reference=def&batch_ref=nightly', '--side', 'reference')
@@ -576,3 +699,192 @@ class TestCli(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+def project_runs_page(ids, experiment='backbone/lr-sweep'):
+  """GET /api/v1/runs: runs with their batch and commit"""
+  return [{
+    'id': id, 'test_input_path': 'train/coco-mini', 'test_input_database': '/data', 'platform': 'linux',
+    'configurations': [{'lr': id / 1000}], 'extra_parameters': {}, 'metrics': {'val/loss': 1 / id}, 'data': {'sdk': {}},
+    'is_pending': False, 'is_running': False, 'is_failed': False, 'deleted': id == 13,
+    'output_dir_url': f"/s/mnt/qaboard/{id}", 'created_date': '2026-11-01T10:00:00',
+    'batch': {'id': 1, 'label': f'@alice| {experiment}', 'experiment': experiment, 'origin': 'local', 'user_name': 'alice'},
+    'commit': {'id': f'{id:040d}', 'branch': 'main'},
+  } for id in ids]
+
+
+class TestRunsAcrossCommits(unittest.TestCase):
+  def setUp(self):
+    server = mock.patch('qaboard.results.default_server', return_value=('http://qaboard:5151', '$QABOARD_URL'))
+    server.start()
+    self.addCleanup(server.stop)
+
+  def test_an_experiment(self):
+    with mock_get(project_runs_page([11, 12, 13])) as get:
+      found = runs(project='kitefin/detector', experiment='backbone/lr-sweep/', since=7, status='running')
+    params = get.call_args.kwargs['params']
+    self.assertEqual(get.call_args.args[1], 'http://qaboard:5151/api/v1/runs')
+    self.assertEqual(params, {'project': 'kitefin/detector', 'experiment': 'backbone/lr-sweep', 'since_days': 7, 'status': 'running', 'origin': 'webapp,local', 'limit': 500, 'offset': 0})
+    # deleted runs are left out, like for a commit's
+    self.assertEqual([r.id for r in found], [11, 12])
+    run = found[0]
+    self.assertEqual((run.commit, run.batch, run.experiment), (f'{11:040d}', '@alice| backbone/lr-sweep', 'backbone/lr-sweep'))
+    self.assertEqual(run.params, {'lr': 0.011})
+
+  def test_runs_that_miss_their_targets(self):
+    with mock_get([]) as get:
+      runs(project='kitefin/detector', status=['failed', 'missed'])
+    self.assertEqual(get.call_args.kwargs['params']['status'], 'failed,missed')
+
+  def test_the_ci_is_left_out_unless_asked(self):
+    with mock_get([]) as get:
+      runs(project='kitefin/detector', scope='mine', status=['running', 'failed'], filter='lr=0.01')
+    params = get.call_args.kwargs['params']
+    self.assertEqual((params['origin'], params['scope'], params['status'], params['q']), ('webapp,local', 'mine', 'running,failed', 'lr=0.01'))
+    with mock_get([]) as get:
+      runs(project='kitefin/detector', since=3, include_ci=True)
+    self.assertNotIn('origin', get.call_args.kwargs['params'])
+
+  def test_pages(self):
+    pages = [project_runs_page(range(1, 501)), project_runs_page(range(501, 503))]
+    responses = []
+    for page in pages:
+      r = mock.Mock(status_code=200)
+      r.json.return_value = page
+      responses.append(r)
+    with mock.patch('requests.Session.request', side_effect=responses) as get:
+      found = runs(project='kitefin/detector', experiment='x', include_deleted=True)
+    self.assertEqual(len(found), 502)
+    self.assertEqual([c.kwargs['params']['offset'] for c in get.call_args_list], [0, 500])
+    with mock_get(project_runs_page(range(1, 4))) as get:
+      found = runs(project='kitefin/detector', experiment='x', limit=3)
+    self.assertEqual(get.call_args.kwargs['params']['limit'], 3)
+    self.assertEqual(len(found), 3)
+
+  def test_pages_stop_when_nothing_new_comes(self):
+    r = mock.Mock(status_code=200, headers={'X-Scanned': '5000'})
+    r.json.return_value = project_runs_page(range(1, 501))
+    stderr = io.StringIO()
+    with mock.patch('requests.Session.request', return_value=r) as get, redirect_stderr(stderr):
+      found = runs(project='kitefin/detector', experiment='x', filter='lr', include_deleted=True)
+    self.assertEqual((len(found), get.call_count), (500, 2))
+    self.assertIn('only looked at the 5000 latest runs', stderr.getvalue())
+
+  def test_since(self):
+    import datetime
+    with mock_get([]) as get:
+      runs(project='p', since=datetime.timedelta(hours=36))
+    self.assertEqual(get.call_args.kwargs['params']['since_days'], 2)
+    with mock_get([]) as get:
+      runs(project='p', since=datetime.date.today() - datetime.timedelta(days=10))
+    self.assertIn(get.call_args.kwargs['params']['since_days'], (10, 11))
+    with self.assertRaises(ValueError):
+      runs(project='p', since=datetime.datetime.now() + datetime.timedelta(days=1))
+    with self.assertRaises(TypeError):
+      runs(project='p', since='last week')
+
+  def test_mistakes(self):
+    with self.assertRaisesRegex(ValueError, 'across commits: without commit'):
+      runs(project='p', commit='abc', experiment='x')
+    with self.assertRaisesRegex(ValueError, 'Which project'):
+      runs(experiment='x')
+    with self.assertRaisesRegex(ValueError, 'scope'):
+      runs(project='p', scope='team')
+    with self.assertRaisesRegex(ValueError, 'status'):
+      runs(project='p', status='done')
+
+
+class TestRunsPageUrl(unittest.TestCase):
+  def test_the_runs_page(self):
+    url = "https://qaboard.example.com/kitefin/detector/runs/backbone/lr-sweep?scope=mine&days=7&status=running,failed&q=lr%3D0.01&ci=1&selected=11,12&run=11"
+    with mock_get(project_runs_page([11, 12, 14])) as get:
+      found = runs(url)
+    self.assertEqual(get.call_args.args[1], 'https://qaboard.example.com/api/v1/runs')
+    # ci=1: with the CI's runs
+    self.assertEqual(get.call_args.kwargs['params'], {
+      'project': 'kitefin/detector', 'experiment': 'backbone/lr-sweep', 'since_days': 7, 'scope': 'mine',
+      'status': 'running,failed', 'q': 'lr=0.01', 'limit': 500, 'offset': 0,
+      # a link's run is found when it is older than the page's time window
+      'ids': '11',
+    })
+    # the run open in the page: its link gives that run
+    self.assertEqual([r.id for r in found], [11])
+    # else the selected rows: what the page plots
+    with mock_get(project_runs_page([11, 12, 14])):
+      found = runs(url.replace('&run=11', ''))
+    self.assertEqual([r.id for r in found], [11, 12])
+
+  def test_public_ids(self):
+    # the web app names runs by their public id (webapp/src/runs/api.js), links from before by their integer id
+    page = [{**row, 'public_id': f"{'abcdefghijklmno'}{'pqr'[i]}"} for i, row in enumerate(project_runs_page([11, 12, 14]))]
+    with mock_get(page):
+      found = runs("https://qaboard/kitefin/detector/runs/x?run=abcdefghijklmnoq")
+    self.assertEqual([r.id for r in found], [12])
+    with mock_get(page):
+      found = runs("https://qaboard/kitefin/detector/runs/x?selected=abcdefghijklmnop,14,nope")
+    self.assertEqual([r.id for r in found], [11, 14])
+
+  def test_defaults_and_overrides(self):
+    with mock_get([]) as get:
+      runs("https://qaboard/kitefin/detector/runs?selected=11&days=99999", since=3)
+    params = get.call_args.kwargs['params']
+    # what the arguments narrow isn't asked by id: the server would ignore them
+    self.assertNotIn('ids', params)
+    self.assertEqual((params['project'], params['since_days'], params['scope'], params['origin']), ('kitefin/detector', 3, 'all', 'webapp,local'))
+    self.assertNotIn('experiment', params)
+    with self.assertRaisesRegex(ValueError, 'Runs page'):
+      runs("https://qaboard/kitefin/detector/runs", commit='abc')
+
+  def test_the_dates_of_a_page(self):
+    with mock_get([]) as get, mock.patch.dict(os.environ, {'TZ': 'UTC'}):
+      time.tzset()
+      self.addCleanup(time.tzset)
+      runs("https://qaboard/kitefin/detector/runs?from=2026-12-01&to=2026-12-05&days=7")
+      params = get.call_args.kwargs['params']
+      self.assertEqual((params['from'], params['to']), ('2026-12-01T00:00:00Z', '2026-12-06T00:00:00Z'))
+      # other dates replace both, and what isn't a date is ignored like in the page
+      runs("https://qaboard/kitefin/detector/runs?from=2026-12-01&to=2026-12-05", since=3)
+      self.assertEqual((get.call_args.kwargs['params'].get('from'), get.call_args.kwargs['params'].get('to')), (None, None))
+      runs("https://qaboard/kitefin/detector/runs?from=soon&days=7")
+      self.assertEqual((get.call_args.kwargs['params'].get('from'), get.call_args.kwargs['params']['since_days']), (None, 7))
+      runs(project='kitefin/detector', until=datetime.datetime(2026, 12, 5, 10, tzinfo=datetime.timezone.utc))
+      self.assertEqual(get.call_args.kwargs['params']['to'], '2026-12-05T10:00:00Z')
+    with self.assertRaisesRegex(TypeError, 'until'):
+      runs(project='kitefin/detector', until=7)
+
+  def test_the_longest_time_window(self):
+    with mock_get([]) as get:
+      runs("https://qaboard/kitefin/detector/runs/a//b/?days=99999")
+    params = get.call_args.kwargs['params']
+    self.assertEqual((params['since_days'], params['experiment']), (3650, 'a/b'))
+
+  def test_an_experiment_page_has_all_its_runs(self):
+    for url, days in (('runs', 30), ('runs/a/b', 3650), ('runs/a?ci=1', 90), ('runs/a?days=30', 30)):
+      with mock_get([]) as get:
+        runs(f"https://qaboard/kitefin/detector/{url}")
+      self.assertEqual(get.call_args.kwargs['params']['since_days'], days, url)
+
+  def test_commit_pages_stay_commit_pages(self):
+    with mock_get(commit_response()) as get:
+      runs("https://qaboard/ml/runs/commit/abc?batch=ci")
+    self.assertEqual(get.call_args.args[1], 'https://qaboard/api/v1/commit/abc')
+    # pages matched before the Runs page when they end the address (webapp/src/route_paths.js exact_route_names)
+    from qaboard.results import _runs_page
+    for url in ('https://q/ml/runs/x/access', 'https://q/ml/runs/x/inputs', 'https://q/ml/runs/x/admin/gate',
+                'https://q/ml/runs/x/collections/abcdefghijklmnop', 'https://q/ml/runs/x/trends/main'):
+      self.assertIsNone(_runs_page(url), url)
+    self.assertEqual(_runs_page('https://q/ml/runs/x/inputs/night')['experiment'], 'x/inputs/night')
+    self.assertEqual(get.call_args.kwargs['params']['project'], 'ml/runs')
+
+  def test_like_the_web_app(self):
+    with mock_get([]) as get:
+      runs("https://qaboard/p/runs?days=0&scope=others&status=done,failed")
+    params = get.call_args.kwargs['params']
+    self.assertEqual((params['since_days'], params['status']), (30, 'failed'))
+    self.assertNotIn('scope', {k: v for k, v in params.items() if v != 'all'})
+
+  def test_under_a_prefix(self):
+    with mock_get([]) as get:
+      runs("https://tools.example.com/qaboard/a/b/runs/x", server="https://tools.example.com/qaboard")
+    self.assertEqual(get.call_args.args[1], 'https://tools.example.com/qaboard/api/v1/runs')
+    self.assertEqual(get.call_args.kwargs['params']['project'], 'a/b')

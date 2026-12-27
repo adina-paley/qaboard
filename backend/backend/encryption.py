@@ -1,6 +1,6 @@
 """
 Encrypts the secrets QA-Board stores in its database: secret settings (Jenkins and git tokens, the SMTP password...),
-the client secrets of sign-in providers, and users' refresh tokens.
+the client secrets of sign-in providers, users' refresh tokens, and projects' secrets (project_secrets.py).
 
 The key is never stored in the database: a dump, a backup or a staging copy of it would hold both the secrets and
 what decrypts them. It comes from, in this order:
@@ -21,6 +21,7 @@ A generated key is never used to encrypt while the database holds secrets this s
 happens when a replica doesn't share the data folder and generated its own key, and its secrets would be unreadable
 by the others. Admins then set $QABOARD_ENCRYPTION_KEY everywhere, or clear the secrets that were lost.
 """
+import logging
 import os
 import time
 import base64
@@ -29,6 +30,8 @@ import secrets as secrets_lib
 import threading
 from pathlib import Path
 from typing import NamedTuple, Optional, Iterator, Callable
+
+logger = logging.getLogger(__name__)
 
 
 PREFIX = 'qb1'
@@ -121,7 +124,7 @@ def generate_key() -> Key:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as f:
       f.write(secrets_lib.token_urlsafe(32) + '\n')
-    print(f"[encryption] Generated an encryption key in {path}. Back it up: the secrets stored in the database can't be decrypted without it.")
+    logger.warning("Generated an encryption key in %s. Back it up: the secrets stored in the database can't be decrypted without it.", path)
   except FileExistsError:
     pass
   except OSError as e:
@@ -260,6 +263,12 @@ def stored_secrets() -> Iterator[StoredSecret]:
     def replace(value, identity=identity):
       identity.refresh_token_encrypted = value
     yield StoredSecret('refresh_token', f"Refresh token of a {identity.provider_id} account", identity.refresh_token_encrypted, replace)
+  from . import buckets
+  yield from buckets.stored_secrets()
+  from . import agent_dispatch
+  yield from agent_dispatch.stored_secrets()
+  from . import project_secrets
+  yield from project_secrets.stored_secrets()
 
 
 def describe_key(key: Optional[Key]) -> Optional[dict]:

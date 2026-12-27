@@ -1,5 +1,6 @@
 """What users manage about themselves: preferences, and their own audit log"""
 import datetime
+from backend import clock
 
 import pytest
 
@@ -168,7 +169,7 @@ def test_my_audit_token_events(logged_in, make_client):
   make_client().get('/api/v1/user/me/', headers=bearer(token["token"]), environ_base={"REMOTE_ADDR": "10.0.0.1"})
   from backend.database import db_session
   from backend.models import Token
-  Token.query.filter(Token.id == token["id"]).update({"last_used_at": datetime.datetime.utcnow() - datetime.timedelta(hours=1)})
+  Token.query.filter(Token.id == token["id"]).update({"last_used_at": clock.utcnow() - datetime.timedelta(hours=1)})
   db_session.commit()
   make_client().get('/api/v1/user/me/', headers=bearer(token["token"]), environ_base={"REMOTE_ADDR": "10.0.0.2"})
   event = my_events(alice)["events"][0]
@@ -184,6 +185,15 @@ def test_my_audit_pagination(logged_in):
   assert [e["target_label"] for e in page["events"]] == ["t4", "t3", "t2", "t1"]
   page = my_events(alice, f'?limit=4&before_id={page["next_before_id"]}')
   assert [e["action"] for e in page["events"]] == ["token.create", "auth.login"] and page["next_before_id"] is None
+
+
+def test_my_audit_with_tokens(logged_in, make_client):
+  alice = logged_in('alice')
+  def status(**token):
+    return make_client().get('/api/v1/user/audit', headers={"Authorization": f'Bearer {new_token(alice, **token)["token"]}'}).status_code
+  assert status(scopes=["read"]) == 200
+  # what they did in other projects isn't for a token limited to one
+  assert status(scopes=["read"], projects=["group/repo"]) == 403
 
 
 def test_my_audit_anonymous(client):

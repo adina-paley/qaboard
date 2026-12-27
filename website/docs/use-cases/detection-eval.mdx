@@ -11,7 +11,7 @@ off against accuracy.
 while the average moves less than what you lost on one kind of scene, or on the objects far away. QA-Board compares
 every candidate with the model you ship, slice by slice, class by class, down to the images where it went wrong.
 
-<Clip id="commit/compare-tour" caption="From the Summary to each slice's change: sorting by mAP brings the indoor slice, 35% worse, to the top." />
+<Clip id="commit/compare-tour" caption="From the Summary to each slice's change: the indoor slice, 41% worse, comes first. Click it to see its detections next to the table." />
 
 ## What it changes for your team
 - **The truth per slice, not an average.** Every metric for every slice of your test set, against the release model,
@@ -24,11 +24,14 @@ every candidate with the model you ship, slice by slice, class by class, down to
   (experimental) fails CI when a model regresses.
 - **Next to your training stack.** Each run links to the model it evaluated: its model card, its training run. See
   [deep learning](/docs/deep-learning).
+- **Trainings too, across commits.** Training code that logs with `qaboard.start_run()` gets the
+  project's [Runs page](/docs/user-guide/runs): experiments as a tree, every run's curves together, the best run and
+  its checkpoints one click away.
 
 ## See it in action
 The pictures come from a demo detector, at the moment its first int8 model is compared with the fp32 release.
 
-### The average hid a 35% drop indoors
+### The average hid a 41% drop indoors
 The model is 72% smaller on every slice. mAP and AP on small objects fall on the indoor slice.
 
 <Shot id="commit/metrics-diff" />
@@ -49,7 +52,7 @@ Your code writes any HTML: here AP per class and object size, and the images whe
 <Shot id="commit/html-report" />
 
 ### Win it back with tuning
-`qa optimize` searches the quantization and post-processing settings. **Tuning Analysis** shows how the search went,
+`qa optimize` searches the quantization and post-processing settings. **Tuning analysis** shows how the search went,
 the best parameters, and whether more evaluations would help.
 
 <Shot id="tuning/analysis" />
@@ -60,40 +63,68 @@ compared with it.
 
 <Shot id="commit/milestone" />
 
-## How it's set up {#the-configuration}
-`:image` in a path gives a slider over the slice's images, synced across runs. The plots set their traces' colors, so
-with `side_by_side: false` the web app draws the reference dashed and faded on the same axes.
+### Train the next one, and pick it on the Runs page {/* #trainings */}
+The next model starts with trainings. The training script logs each one with `qaboard.start_run()`:
+its loss and validation mAP at each step, its predictions on a few validation photos, its parameters, its
+checkpoints. The project's **Runs** page lists them by experiment, whoever ran them and whatever their commit, with
+their curves on the same plots.
+
+<Shot id="runs/experiments" />
+
+A learning rate sweep over three seeds, grouped by `lr` and drawn as mean and range: 0.001 ends highest, 0.003 learns
+faster then ends lower, and one of its seeds diverged.
+
+<Shot id="runs/mean-and-range" />
+
+Two backbones at that learning rate, one open against the other: the metrics' change, the curves overlaid, and the
+checkpoint to evaluate next, on the test set, as above ([evaluate a model](/docs/deep-learning#evaluate-a-model)).
+
+<Shot id="runs/compare" />
+
+The curves say how much better; the photos say where. Follow one photo over the training, the boxes each model found
+at each validation, its labels dashed:
+
+<Shot id="runs/media-evolution" />
+
+## How it's set up {/* #the-configuration */}
+`:image` in a path gives a slider over the slice's images, synced across runs. The web app draws the
+reference's curves on the same axes, dashed and faded.
 
 <RepoFile path="examples/detection-eval/qaboard.yaml" title="qaboard.yaml" section="inputs,outputs,gate" />
 
 The variants are configurations (`fp32`, `int8`, `size-320`...), so each run shows them as tags. To compare int8
-with fp32 on the same commit, select the commit as the reference too (**Also show in the bottom bar**), then filter each
-bar's runs by configuration. See [choose another reference](/docs/user-guide/comparing-results#picking-a-reference).
+with fp32 on the same commit, select the commit as the reference too (**Compare with these results**, in the new results' **Change** menu), then filter each
+row's runs by configuration. See [choose another reference](/docs/user-guide/comparing-results#picking-a-reference).
 
-## Try it on the demo {#run-this-example}
+## Try it on the demo {/* #run-this-example */}
 [`examples/detection-eval`](https://github.com/Samsung/qaboard/tree/master/examples/detection-eval) runs an
 off-the-shelf detector (torchvision's SSDlite) on CPU with ONNX Runtime, in fp32 and int8, at several input sizes, on
 four slices of images: indoor, outdoor, warehouse, and small objects. Each run measures COCO-style AP, AP per object
-size and per class, model size and latency.
+size and per class, model size and latency. Your evaluation writes COCO files?
+[`coco_metrics`](/docs/scoring#coco) turns them into these metrics.
 
 <details>
 <summary>The story the pictures tell, and how the demo is built</summary>
 
-1. The first int8 model is 3.5 times smaller, which is what the robot's accelerator needs. It loses 35% of its mAP
+1. The first int8 model is 3.5 times smaller, which is what the robot's accelerator needs. It loses 41% of its mAP
    on the indoor slice, and some of the small objects.
 2. Per-channel weights and percentile calibration bring the indoor slice back.
 3. `qa optimize` searches the quantization and post-processing settings. With what it finds, the int8 model finds
    small objects as well as the last fp32 release.
 4. The tuned model ships as a milestone, the next reference.
 
-The photos are public domain, and no detection dataset is: their labels come from a much larger model (Faster R-CNN),
-not from people. The int8 model is scored with its reference arithmetic (quantization in float, as its graph says)
-rather than with ONNX Runtime's int8 kernels, which round differently from one CPU to another, so its metrics don't
-move from one CI runner to the next.
+The photos are public domain. No detection dataset is, so their labels come from a much larger model (Faster R-CNN),
+not from people. The int8 model is scored with its reference arithmetic (quantization in float, as its graph says),
+because ONNX Runtime's int8 kernels round differently from one CPU to another. This way, its metrics don't move from one
+CI runner to the next.
+
+The trainings on the Runs page are the exception: they are simulated. Training the detector takes hours of GPU per run,
+so their curves come from a model of how a training goes, not from training it. They are real `start_run()` runs
+sent to the server, like a training script sends them.
 
 </details>
 
-You need Python 3.10 or later and [uv](https://docs.astral.sh/uv/). The first run downloads the photos (about 20 MB)
+You need Python 3.11 or later and [uv](https://docs.astral.sh/uv/). The first run downloads the photos (about 20 MB)
 and the model's weights, and exports the model to ONNX with PyTorch for CPU, which uv installs in its cache (about
 200 MB).
 
@@ -106,13 +137,13 @@ qa batch ci                     # 4 slices, fp32 and int8: about 30 s
 
 `qa batch ci` shows the results in the web app. With the
 [quickstart](/docs/get-started/quickstart#save-results-from-your-computer)'s server, first
-`export QABOARD_URL=http://localhost:5151 QA_STORAGE=/tmp/qaboard`. See the example's
+[connect `qa` to it](/docs/get-started/quickstart#save-results-from-your-computer). See the example's
 [README](https://github.com/Samsung/qaboard/tree/master/examples/detection-eval#readme) for the other batches and the
 tuning.
 
 ## Where next
 <Cards>
   <Card title="Deep learning and MLOps" to="/docs/deep-learning" eyebrow="Project integration">Evaluate models next to the training tracker you already use, and gate releases in CI.</Card>
-  <Card title="Reading metrics" to="/docs/user-guide/metrics" eyebrow="User guide">The Summary, the Metrics Table and the Metrics Diff, and what their colors mean.</Card>
+  <Card title="Reading metrics" to="/docs/user-guide/metrics" eyebrow="User guide">The Summary, the Metrics table and the Metrics diff, and what their colors mean.</Card>
   <Card title="Automated tuning" to="/docs/user-guide/automated-tuning" eyebrow="User guide">Find the best parameters, then read what the search found.</Card>
 </Cards>

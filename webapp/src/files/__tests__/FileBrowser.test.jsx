@@ -33,14 +33,23 @@ const LISTINGS = {
   ],
 }
 
+// The files nginx sends to pages' requests (users' HTML opened in a tab gets this page: QABOARD_FRAME_HTML)
+const FILES = {
+  '/algo/project/outputs/report.html': ['text/html', '<html><head><title>Report</title></head><body><h1>PSNR</h1><script>draw()</script></body></html>'],
+  '/algo/project/outputs/drawing.svg': ['image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"></svg>'],
+  '/algo/project/outputs/results.xml': ['application/xml; charset=utf-8', '<testsuite name="unit"><testcase name="a"/></testsuite>'],
+  '/algo/project/outputs/log.txt': ['text/plain', 'done'],
+}
+
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
 
 let server
 const makeServer = () => {
-  const state = { user: { is_authenticated: false }, restricted: new Set(), run: null, actions: [], config: { login_type: 'LOCAL', path_mappings: [], docs_root: '/' } }
+  const state = { user: { is_authenticated: false }, restricted: new Set(), run: null, actions: [], files: [], config: { login_type: 'LOCAL', path_mappings: [], docs_root: '/' } }
   state.fetch = vi.fn(async (url, options = {}) => {
     if (url === '/api/v1/config') return json(state.config)
     if (url === '/api/v1/user/me/') return json(state.user)
+    if (url.startsWith('/api/v1/agents')) return state.agents ? json(state.agents) : json({ error: 'no' }, 500)
     if (url === '/api/v1/user/auth/') {
       state.user = { is_authenticated: true, user_name: 'alice', full_name: 'Alice' }
       return json({ login_success: true })
@@ -69,6 +78,13 @@ const makeServer = () => {
       }
       if (!LISTINGS[path]) return json({ error: `${path} is not a folder`, reason: 'not-found' }, 404)
       return json({ path, entries: LISTINGS[path], truncated: false })
+    }
+    if (url.startsWith('/s/')) {
+      const path = decodeURIComponent(url.slice(2))
+      if (state.restricted.has(path) && !state.user.is_authenticated)
+        return new Response('<html></html>', { status: 401, headers: { 'Content-Type': 'text/html' } })
+      state.files.push({ path, options })
+      if (FILES[path]) return new Response(FILES[path][1], { headers: { 'Content-Type': FILES[path][0] } })
     }
     return new Response('Not Found', { status: 404 })
   })
@@ -133,6 +149,43 @@ describe('FileBrowser', () => {
     expect(screen.getByRole('columnheader', { name: /Size/ })).toHaveAttribute('aria-sort', 'descending')
   })
 
+  it('resizes the columns, and remembers their widths', async () => {
+    const { unmount } = renderAt('/s/algo/project/')
+    await screen.findByText('frame2.png')
+    const width = name => document.querySelector(`col.fb-col-${name}`).style.width
+    const handle = name => screen.getByRole('separator', { name: `Width of the column ${name}` })
+    // jsdom has no layout: the names are 500px wide, the other columns 100px
+    const rects = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function () {
+      return { width: this.matches('.fb-col-name') ? 500 : 100, top: 0, left: 0, right: 0, bottom: 0, height: 0 }
+    })
+    const drag = (name, dx) => {
+      fireEvent.pointerDown(handle(name), { button: 0, clientX: 300 })
+      fireEvent.pointerMove(handle(name), { clientX: 300 + dx })
+      fireEvent.pointerUp(handle(name))
+    }
+    drag('Size', -50)
+    expect(width('size')).toBe('150px')
+    // the names keep some room, and columns can't disappear
+    drag('Modified', -1000)
+    expect(width('mtime')).toBe('504px')
+    drag('Owner', 1000)
+    expect(width('owner')).toBe('32px')
+    // nor sorted, nor moved to the parent folder
+    fireEvent.keyDown(handle('Size'), { key: 'ArrowLeft' })
+    expect(width('size')).toBe('112px')
+    expect(screen.getByRole('columnheader', { name: /Name/ })).toHaveAttribute('aria-sort', 'ascending')
+    expect(screen.getByText('frame2.png')).toBeInTheDocument()
+
+    unmount()
+    renderAt('/s/algo/project/')
+    await screen.findByText('frame2.png')
+    expect(width('mtime')).toBe('504px')
+    fireEvent.doubleClick(handle('Modified'))
+    expect(width('mtime')).toBe('')
+    expect(width('size')).toBe('112px')
+    rects.mockRestore()
+  });
+
   it('navigates without reloading the page, and back', async () => {
     renderAt('/s/algo/project/')
     fireEvent.click(await screen.findByRole('link', { name: 'outputs/' }))
@@ -188,6 +241,38 @@ describe('FileBrowser', () => {
     expect(screen.queryByRole('button', { name: /Copy the Windows path/ })).not.toBeInTheDocument()
   })
 
+  it("copies links, not paths, where people don't open the server's folders", async () => {
+    server.config.storage = { shared_folders: false, shared_paths: false }
+    server.config.path_mappings = [['\\\\netapp\\algo', '/algo']]
+    renderAt('/s/algo/project/')
+    await screen.findByText('frame2.png')
+    await screen.findByRole('button', { name: 'Copy link' })
+    expect(screen.queryByRole('button', { name: /Copy the (Windows )?path/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Copy path' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Windows' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy the link to frame2.png' }))
+    expect(copy).toHaveBeenLastCalledWith(`${window.location.origin}/s/algo/project/frame2.png`, expect.anything())
+    fireEvent.click(screen.getByRole('button', { name: 'Copy link' }))
+    expect(copy).toHaveBeenLastCalledWith(`${window.location.origin}/s/algo/project/`, expect.anything())
+    // "c" copies the selected folder's link, "w" nothing
+    fireEvent.keyDown(document.body, { key: 'j' })
+    fireEvent.keyDown(document.body, { key: 'c' })
+    expect(copy).toHaveBeenLastCalledWith(`${window.location.origin}/s/algo/project/latest/`, expect.anything())
+    copy.mockClear()
+    fireEvent.keyDown(document.body, { key: 'w' })
+    expect(copy).not.toHaveBeenCalled()
+
+    // the path editor speaks of links, and goes to them
+    fireEvent.click(screen.getByRole('button', { name: 'Paste a link' }))
+    const input = screen.getByLabelText('Go to a path')
+    expect(input).toHaveValue(`${window.location.origin}/s/algo/project/`)
+    expect(input.getAttribute('placeholder')).not.toMatch(/mnt|\\/)
+    fireEvent.change(input, { target: { value: `${window.location.origin}/s/algo/` } })
+    fireEvent.submit(input.closest('form'))
+    await screen.findByText('other/')
+    expect(window.location.pathname).toBe('/s/algo/')
+  })
+
   it('goes to pasted paths', async () => {
     server.config.path_mappings = [['\\\\netapp\\algo', '/algo']]
     renderAt('/s/algo/project/outputs/')
@@ -203,10 +288,21 @@ describe('FileBrowser', () => {
 
   it('explains missing folders', async () => {
     renderAt('/s/algo/missing/')
-    expect(await screen.findByText('Not found')).toBeInTheDocument()
+    expect(await screen.findByText('Could not find this folder')).toBeInTheDocument()
+    // servers that hide private projects answer the same for their folders: signed out, it may be one
+    expect(screen.getByText("If it belongs to a private project, sign in to see it.")).toBeInTheDocument()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Sign in' }).at(-1))
+    expect(navigateTo).toHaveBeenLastCalledWith('/login?next=%2Fs%2Falgo%2Fmissing%2F')
     // the toolbar has the same button
     fireEvent.click(screen.getAllByRole('button', { name: 'Parent folder' }).at(-1))
     await screen.findByText('other/')
+  })
+
+  it('explains missing folders to signed-in users', async () => {
+    server.user = { is_authenticated: true, user_name: 'alice' }
+    renderAt('/s/algo/missing/')
+    expect(await screen.findByText('Could not find this folder')).toBeInTheDocument()
+    expect(screen.queryByText("If it belongs to a private project, sign in to see it.")).not.toBeInTheDocument()
   })
 
   it('asks users to log in for restricted folders', async () => {
@@ -263,6 +359,14 @@ describe('runs', () => {
     expect(within(bar).getByText('Results').closest('a').getAttribute('href')).toBe(RUN.url)
   })
 
+  it("says when the run misses its targets", async () => {
+    server.run = { ...RUN, is_failed: false, missed: [{ reason: 'too dark' }] }
+    renderAt('/s/algo/project/outputs/')
+    const bar = await screen.findByRole('region', { name: 'Run' })
+    expect(within(bar).getByText('Misses its targets')).toBeTruthy()
+    expect(within(bar).queryByText('Done')).toBeNull()
+  })
+
   it("doesn't show a run for other folders", async () => {
     server.run = RUN
     renderAt('/s/algo/project/')
@@ -279,6 +383,55 @@ describe('runs', () => {
     fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Redo' }))
     await waitFor(() => expect(server.actions).toEqual(['POST /api/v1/output/redo/42/']))
     await waitFor(() => expect(within(bar).getByText('Pending')).toBeTruthy())
+  })
+
+  describe('when the server starts no batches', () => {
+    const no_runner = { start: 'no_runner', redo: 'no_runner' }
+    const agent = { name: 'bench', online: true }
+    const redo = async () => within(await screen.findByRole('region', { name: 'Run' })).getByRole('button', { name: /Redo/ })
+    const asked = () => server.fetch.mock.calls.map(([url]) => url).filter(url => url.startsWith('/api/v1/agents'))
+    beforeEach(() => {
+      server.run = RUN
+      server.config = { ...server.config, batches: no_runner }
+      signedIn()
+    })
+
+    it("grays out Redo and says why, without agents of the project", async () => {
+      server.agents = { enabled: true, exclusive: true, agents: [] }
+      renderAt('/s/algo/project/outputs/')
+      await waitFor(async () => expect(await redo()).toHaveAttribute('aria-disabled', 'true'))
+      fireEvent.mouseEnter((await redo()).parentElement)
+      expect(await screen.findByText("This QA-Board server doesn't redo runs itself, and no agent runs this project's.")).toBeInTheDocument()
+      fireEvent.click(await redo())
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      expect(asked()).toEqual(['/api/v1/agents?project=group%2Fproject'])
+      // what else people do with the run stays
+      expect(screen.getByRole('button', { name: /Delete/ })).toBeEnabled()
+    })
+
+    it("follows the project's agents when people refresh", async () => {
+      server.agents = { enabled: true, exclusive: true, agents: [{ ...agent, online: false }] }
+      renderAt('/s/algo/project/outputs/')
+      await waitFor(async () => expect(await redo()).toHaveAttribute('aria-disabled', 'true'))
+      server.agents = { enabled: true, exclusive: true, agents: [agent] }
+      fireEvent.click(screen.getByRole('button', { name: /Refresh/ }))
+      await waitFor(async () => expect(await redo()).not.toHaveAttribute('aria-disabled', 'true'))
+    })
+
+    it("leaves it to the server when the agents aren't known", async () => {
+      server.agents = null
+      renderAt('/s/algo/project/outputs/')
+      await waitFor(() => expect(asked()).toHaveLength(1))
+      expect(await redo()).toBeEnabled()
+      expect(await redo()).not.toHaveAttribute('aria-disabled', 'true')
+    })
+
+    it("grays it out for LSF without its bridge, without asking for agents", async () => {
+      server.config = { ...server.config, batches: { start: null, redo: 'no_lsf_bridge' } }
+      renderAt('/s/algo/project/outputs/')
+      await waitFor(async () => expect(await redo()).toHaveAttribute('aria-disabled', 'true'))
+      expect(asked()).toEqual([])
+    })
   })
 
   it('deletes only the files if asked', async () => {
@@ -299,5 +452,70 @@ describe('runs', () => {
     fireEvent.click(within(bar).getByRole('button', { name: /Redo/ }))
     await waitFor(() => expect(navigateTo).toHaveBeenCalledWith('/login?next=%2Fs%2Falgo%2Fproject%2Foutputs%2F'))
     expect(server.actions).toEqual([])
+  })
+})
+
+
+describe("users' HTML opened in a tab", () => {
+  const RUN = {
+    id: 42, folder: '/algo/project/outputs', is_failed: false, is_pending: false, is_running: false, deleted: false,
+    input: 'recordings/a.raw', batch: 'default', platform: 'linux', user: 'bob', sent_by: 'bob', configurations: ['base'],
+    project: 'group/project', commit: 'abc', url: '/group/project/commit/abc?filter=recordings%2Fa.raw&selected_views=logs',
+  }
+
+  it('shows the file in a sandboxed frame, under a header that says whose it is', async () => {
+    server.run = RUN
+    renderAt('/s/algo/project/outputs/report.html')
+    const header = await screen.findByRole('region', { name: 'About this file' })
+    expect(within(header).getByRole('note').textContent).toBe(
+      "A file uploaded to group/project by bob, hosted by QA-Board. QA-Board didn't write it: don't type passwords or personal details in it.")
+    expect(within(header).getByText('Results').closest('a').getAttribute('href')).toBe(RUN.url)
+    expect(within(header).getByText('Folder').closest('a').getAttribute('href')).toBe('/s/algo/project/outputs/')
+    expect(within(header).getByText('Download').closest('a').getAttribute('href')).toBe('/s/algo/project/outputs/report.html?download')
+    // no link to report it until admins say where
+    expect(within(header).queryByText('Report')).toBeNull()
+    const frame = screen.getByTitle('report.html')
+    // its scripts run in an origin of their own, like in the run cards
+    expect(frame.getAttribute('sandbox')).not.toContain('allow-same-origin')
+    expect(frame.getAttribute('sandbox')).toContain('allow-scripts')
+    expect(frame.getAttribute('srcdoc')).toContain('<base href="http://localhost:3000/s/algo/project/outputs/" target="_blank">')
+    expect(frame.getAttribute('srcdoc')).toContain('<h1>PSNR</h1>')
+    // the file, not this page from the browser's cache
+    expect(server.files.find(f => f.path === '/algo/project/outputs/report.html').options.cache).toBe('no-store')
+    // the last crumb is the file: not a link to a folder of its name
+    expect(within(screen.getByRole('navigation', { name: 'Path' })).getByText('report.html').closest('a')).toBeNull()
+  })
+
+  it('says when the run was sent without a token, and offers to report the file', async () => {
+    server.run = { ...RUN, sent_by: null }
+    server.config = { ...server.config, report_url: 'mailto:admins@example.com' }
+    renderAt('/s/algo/project/outputs/report.html')
+    const header = await screen.findByRole('region', { name: 'About this file' })
+    await within(header).findByText('Report')
+    expect(within(header).getByRole('note').textContent).toContain('by bob (unverified)')
+    const report = new URL(within(header).getByText('Report').closest('a').getAttribute('href'))
+    expect(report.pathname).toBe('admins@example.com')
+    expect(report.searchParams.get('body')).toContain('http://localhost:3000/s/algo/project/outputs/report.html')
+  })
+
+  it('shows SVG files as images, and XML files as text', async () => {
+    renderAt('/s/algo/project/outputs/drawing.svg')
+    const image = await screen.findByAltText('drawing.svg')
+    expect(image.getAttribute('src')).toBe('/s/algo/project/outputs/drawing.svg')
+    // files outside a run
+    expect(screen.getByRole('note').textContent).toContain("A file one of QA-Board's users stored on it.")
+    renderAt('/s/algo/project/outputs/results.xml')
+    expect(await screen.findByText('<testsuite name="unit"><testcase name="a"/></testsuite>')).toBeInTheDocument()
+  })
+
+  it('explains files it can\'t show', async () => {
+    renderAt('/s/algo/project/outputs/missing.html')
+    expect(await screen.findByText('Could not find missing.html')).toBeInTheDocument()
+  })
+
+  it('downloads files rather than opening them', async () => {
+    renderAt('/s/algo/project/outputs/')
+    await screen.findByText('log.txt')
+    expect(screen.getByLabelText('Download log.txt').getAttribute('href')).toBe('/s/algo/project/outputs/log.txt?download')
   })
 })

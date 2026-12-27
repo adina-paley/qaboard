@@ -4,7 +4,7 @@
  */
 import { screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 
-import { TuningForm, combinations_info, eval_combinations, branch_matches } from '../forms';
+import { TuningForm, branch_matches, suggest_label, unused_label } from '../forms';
 import { renderWithProviders } from '../../../test-utils';
 import { usePrefsStore } from '../../../stores/prefs';
 import { userQuery } from '../../../api/queries';
@@ -16,13 +16,7 @@ vi.mock('../../MonacoEditor', () => ({
 
 const json = (data, status = 200) => Promise.resolve(new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } }));
 
-describe('tuning combinations', () => {
-  it('counts the combinations of JSON tuning sets', () => {
-    expect(combinations_info('{"a": [1, 2], "b": [1, 2, 3]}', { n_iter: 50 }, 'grid')).toEqual({ combinations: 6, language: 'yaml' });
-    expect(combinations_info('[{"a": 1}, {"a": [1, 2]}]', { n_iter: 50 }, 'grid')).toEqual({ combinations: 3, language: 'yaml' });
-    expect(combinations_info('{"a": [1, 2, 3]}', { n_iter: 2 }, 'sampler').combinations).toBe(2);
-  });
-
+describe('tuning form helpers', () => {
   it('matches branches with globs and the subproject', () => {
     expect(branch_matches('develop', ['develop', '*/*{subproject.name}*'], 'isp/denoise')).toBe(true);
     expect(branch_matches('alice/denoise-v2', ['develop', '*/*{subproject.name}*'], 'isp/denoise')).toBe(true);
@@ -33,11 +27,6 @@ describe('tuning combinations', () => {
     expect(branch_matches('v1x2', ['v1.2'])).toBe(false);
     expect(branch_matches('v1.2', ['v?.?'])).toBe(true);
   });
-
-  it('runs functions', () => {
-    expect(eval_combinations('return {a: [1, 2]}')).toEqual({ combinations: { a: [1, 2] }, language: 'javascript' });
-    expect(combinations_info('not valid', { n_iter: 50 }, 'grid').combinations).toBe('invalid');
-  });
 });
 
 
@@ -46,11 +35,48 @@ const metrics = { default_metric: 'loss', main_metrics: ['loss'], available_metr
 const commit = { id: 'abcdef12', branch: 'master' };
 
 describe('TuningForm', () => {
-  beforeEach(() => usePrefsStore.setState({ tuning: {} }));
   afterEach(() => vi.restoreAllMocks());
 
+  it('lets people send a batch to an agent where the server runs batches too', async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', parameter_search: '{"a": [1, 2]}', values_mode: 'text' });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/agents?'))
+        return json({ enabled: true, exclusive: false, agents: [{ name: 'korea', online: true }, { name: 'india', online: false }], requests: [] });
+      if (url.startsWith('/api/v1/tests/group?'))
+        return json(url.includes('run_on=') ? { tests: [], unlisted: true } : { tests: [{ input_path: 'a.jpg', configurations: [] }] });
+      return json({});
+    });
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{ usr: 'usr.yaml' }}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    const select = await screen.findByLabelText('Run on');
+    expect([...select.options].map(option => option.textContent)).toEqual(["QA-Board's runner", 'Any agent of the project', 'Agent korea', 'Agent india (not running)']);
+    // by default the server runs it: nothing is sent about who
+    expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/v1/tests/group?project=proj&name=nightly&commit=abcdef12');
+    fireEvent.change(select, { target: { value: 'agent:korea' } });
+    expect(usePrefsStore.getState().tuning.proj.run_on).toBe('agent:korea');
+    await waitFor(() => expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/v1/tests/group?project=proj&name=nightly&commit=abcdef12&run_on=agent%3Akorea'));
+    await waitFor(() => expect(fetch.mock.calls.some(([url, init]) => url.startsWith('/api/v1/commit/abcdef12/batch/check') && JSON.parse(init.body).run_on === 'agent:korea')).toBe(true));
+  });
+
+  it("says which artifacts the runs will use, unless an agent runs its own checkout", async () => {
+    usePrefsStore.getState().updateTuning('proj', { run_on: undefined });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/agents?')) return json({ enabled: true, exclusive: false, agents: [{ name: 'korea', online: true }], requests: [] });
+      return json(url.startsWith('/api/v1/commit/abcdef12/artifacts/groups') ? { files: { 'build/app': { st_size: 2000, sha256: '1', groups: ['build'] } }, groups: ['build'], problems: [] } : {});
+    });
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    expect(await screen.findByTestId('artifacts-line')).toHaveTextContent("Uses this commit's artifacts: 1 file, 2.0 kB");
+    fireEvent.change(await screen.findByLabelText('Run on'), { target: { value: 'agent:korea' } });
+    await waitFor(() => expect(screen.queryByTestId('artifacts-line')).not.toBeInTheDocument());
+  });
+
   it('remembers the form, counts runs and starts experiments', async () => {
-    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', parameter_search: '{"a": [1, 2]}' });
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', parameter_search: '{"a": [1, 2]}', values_mode: 'text' });
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(url => url.startsWith('/api/v1/tests/group?')
       ? json({ tests: [{ input_path: 'a.jpg', configurations: ['base'] }, { input_path: 'b.jpg', configurations: ['base'] }] })
       : json({}));
@@ -59,13 +85,13 @@ describe('TuningForm', () => {
       { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
     );
     expect(screen.getByDisplayValue('exp')).toBeInTheDocument();
-    expect(await screen.findByText(/4 total runs/)).toBeInTheDocument();
-    expect(fetch.mock.calls[0][0]).toBe('/api/v1/tests/group?project=proj&name=nightly&commit=abcdef12');
+    expect(await screen.findByText(/^4 runs$/)).toBeInTheDocument();
+    expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/v1/tests/group?project=proj&name=nightly&commit=abcdef12');
 
     fireEvent.change(screen.getByPlaceholderText('my-tuning-experiment'), { target: { value: 'my exp' } });
     expect(usePrefsStore.getState().tuning.proj.experiment_name).toBe('my-exp');
     fireEvent.change(screen.getByTestId('editor-tuning-set'), { target: { value: '{"a": [1, 2, 3]}' } });
-    expect(await screen.findByText(/6 total runs/)).toBeInTheDocument();
+    expect(await screen.findByText(/^6 runs$/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByText('Start 6 runs'));
     await waitFor(() => expect(fetch.mock.calls.some(([url]) => url === '/api/v1/commit/abcdef12/batch?project=proj')).toBe(true));
@@ -134,10 +160,10 @@ describe('TuningForm', () => {
       <TuningForm project="proj" config={local_config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
       { user: { is_logged: false, user_name: null }, siteConfig: {} },
     );
-    expect(screen.getByText('Please provide a user in the input below')).toBeInTheDocument();
+    expect(screen.getByText('Sign in first')).toBeInTheDocument();
     act(() => queryClient.setQueryData(userQuery.queryKey, { is_logged: true, user_name: 'arjun' }));
-    await waitFor(() => expect(screen.queryByText('Please provide a user in the input below')).not.toBeInTheDocument());
-    expect(screen.getByText(/Please give the batch a label/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('Sign in first')).not.toBeInTheDocument());
+    expect(screen.getByText(/Choose the tests to run/)).toBeInTheDocument();
   });
 
   it('says why the batch has no tests, with the name sent encoded', async () => {
@@ -158,8 +184,34 @@ describe('TuningForm', () => {
     expect(JSON.parse(init.body)).toEqual({ groups: ['extra-batches', 'arjun'] });
   });
 
+  it("doesn't count or start the previous selection's runs while the new one's tests load", async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', parameter_search: '{"a": [1, 2]}', values_mode: 'text' });
+    let answer_smoke;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/tests/group?') && url.includes('name=smoke'))
+        return new Promise(resolve => { answer_smoke = resolve; });
+      return url.startsWith('/api/v1/tests/group?')
+        ? json({ tests: [{ input_path: 'a.jpg', configurations: ['base'] }, { input_path: 'b.jpg', configurations: ['base'] }] })
+        : json({});
+    });
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    expect(await screen.findByText('Start 4 runs')).toBeEnabled();
+
+    act(() => usePrefsStore.getState().updateTuning('proj', { selected_group: 'smoke' }));
+    expect(await screen.findByText('Counting the runs…')).toBeInTheDocument();
+    expect(screen.getByText('Counting the tests…')).toBeInTheDocument();
+    expect(screen.getByTestId('tuning-start')).toHaveTextContent('Start runs');
+    expect(screen.getByTestId('tuning-start')).toBeDisabled();
+
+    await act(async () => answer_smoke(new Response(JSON.stringify({ tests: [{ input_path: 'a.jpg', configurations: ['base'] }] }), { headers: { 'Content-Type': 'application/json' } })));
+    expect(await screen.findByText('Start 2 runs')).toBeEnabled();
+  });
+
   it("lets users start batches whose tests the server can't list without running the project's code", async () => {
-    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', parameter_search: '{"a": [1, 2]}' });
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', parameter_search: '{"a": [1, 2]}', values_mode: 'text' });
     vi.spyOn(globalThis, 'fetch').mockImplementation(url => url.startsWith('/api/v1/tests/group?')
       ? json({ tests: [], unlisted: true, definitions: [], warnings: ['This project lists its inputs with its own `iter_inputs`'] })
       : json({}));
@@ -175,18 +227,243 @@ describe('TuningForm', () => {
     await waitFor(() => expect(screen.getByTestId('tuning-start')).toBeDisabled());
   });
 
+  it('runs code that returns the values to try: its result, its errors, and its result in the table', async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly', values_mode: 'text' });
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(url => url.startsWith('/api/v1/tests/group?')
+      ? json({ tests: [{ input_path: 'a.jpg', configurations: ['base'] }] })
+      : json({}));
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    // the example is kept as written (it used to be converted like pasted registers)
+    fireEvent.click(screen.getByText('A function'));
+    const editor = screen.getByTestId('editor-tuning-set');
+    expect(editor.value).toContain('linspace(0, 1, 5)');
+    expect(await screen.findByTestId('tuning-code-result')).toHaveTextContent('The code returns 30 combinations.');
+    expect(screen.getByTestId('tuning-code-preview')).toHaveTextContent('"my_block.strength": [0, 0.25, 0.5, 0.75, 1]');
+    expect(await screen.findByText('Start 30 runs')).toBeInTheDocument();
+
+    // a list of parameter sets
+    fireEvent.change(editor, { target: { value: 'return range(1, 4).map(i => ({low: i, high: [i * 10, i * 20]}))' } });
+    expect(await screen.findByTestId('tuning-code-result')).toHaveTextContent('The code returns 3 parameter sets, 6 combinations.');
+
+    // an error: where, and why Start can't
+    fireEvent.change(editor, { target: { value: 'const a = 1\nreturn {x: [a, missing]}' } });
+    expect(await screen.findByTestId('tuning-code-error')).toHaveTextContent('Line 2: ReferenceError: missing is not defined');
+    expect(screen.getByTestId('tuning-start')).toBeDisabled();
+    expect(screen.getByText(/Fix the values to try first: ReferenceError/)).toBeInTheDocument();
+
+    // what it returns, sent as the parameters, with the code to start from this batch again
+    const code = 'return {threshold: linspace(0.1, 0.2, 3)}';
+    fireEvent.change(editor, { target: { value: code } });
+    fireEvent.click(await screen.findByText('Start 3 runs'));
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => url === '/api/v1/commit/abcdef12/batch?project=proj')).toBe(true));
+    const [, init] = fetch.mock.calls.find(([url]) => url === '/api/v1/commit/abcdef12/batch?project=proj');
+    expect(JSON.parse(init.body)).toMatchObject({ parameter_search_text: code, tuning_search: { parameter_search: { threshold: [0.1, 0.15, 0.2] } } });
+
+    // its result in the table, and back
+    fireEvent.click(screen.getByText('Edit the result in the table'));
+    expect(usePrefsStore.getState().tuning.proj.parameter_search).toBe('{\n  "threshold": [0.1, 0.15, 0.2]\n}');
+    expect(screen.getByTestId('parameters-table')).toBeInTheDocument();
+    const toast = toaster.show.mock.calls.find(([, key]) => key === 'tuning-code-to-table')[0];
+    act(() => toast.action.onClick());
+    expect(usePrefsStore.getState().tuning.proj.parameter_search).toBe(code);
+  });
+
   it('links to the docs of the site', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ tests: [] }));
     renderWithProviders(<TuningForm project="proj" config={{ inputs: {} }} metrics={metrics} commit={commit} available_tests_files={{}}/>, { siteConfig: { docs_root: '/qa/' } });
     expect(screen.getByText('Choose where runs execute').closest('a')).toHaveAttribute('href', '/qa/docs/runners');
   });
 
-  it('opens the list of tests', async () => {
+  it('lists the batches to choose from, and runs several together', async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp' });
+    const batches = [
+      { name: 'smoke', kind: 'batch', files: ['qa/batches.yaml'], sources: ['commit'], inputs: 2 },
+      { name: 'mine', kind: 'batch', files: ['alice.yml'], sources: ['qaboard'], inputs: 1 },
+      { name: 'nightly', kind: 'alias', batches: ['night-1', 'night-2'] },
+    ];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/tests/batches?')) return json({ batches, files: [], warnings: [] });
+      if (url.startsWith('/api/v1/tests/group?')) {
+        const names = new URL(url, 'http://qa').searchParams;
+        const n = [...names.getAll('name'), ...names.getAll('name[]')].length;
+        return json({ tests: Array.from({ length: n }, (_, i) => ({ input_path: `${i}.jpg`, configurations: ['base'] })) });
+      }
+      return json({});
+    });
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{ gr: 'extra-batches', usr: 'alice' }}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    // the field lists them when people look for a batch: grouped by who can change them, with what they hold
+    const search = screen.getByLabelText('Find a batch, or type a name');
+    fireEvent.focus(search);
+    const smoke = await screen.findByTestId('batch-smoke');
+    expect(smoke).toHaveTextContent('2 inputs');
+    expect(screen.getByTestId('batch-nightly')).toHaveTextContent('2 batches');
+    expect(screen.getByText('Yours')).toBeInTheDocument();
+    expect(screen.getByText('From the code')).toBeInTheDocument();
+    expect(fetch.mock.calls.find(([url]) => url.startsWith('/api/v1/tests/batches?'))[0]).toBe('/api/v1/tests/batches?project=proj&commit=abcdef12');
+
+    fireEvent.click(smoke);
+    expect(usePrefsStore.getState().tuning.proj.selected_group).toBe('smoke');
+    expect(await screen.findByText('1 test')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('batch-nightly'));
+    expect(usePrefsStore.getState().tuning.proj.selected_group).toBe('smoke, nightly');
+    expect(await screen.findByText('2 tests')).toBeInTheDocument();
+    expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/v1/tests/group?project=proj&name%5B%5D=smoke&name%5B%5D=nightly&commit=abcdef12');
+
+    // a pattern, or a name the list doesn't have
+    fireEvent.change(search, { target: { value: 'night-*' } });
+    expect(screen.getByTestId('batch-use-typed')).toHaveTextContent('0 batches match');
+    fireEvent.keyDown(search, { key: 'Enter' });
+    expect(usePrefsStore.getState().tuning.proj.selected_group).toBe('smoke, nightly, night-*');
+    expect(screen.getByTestId('batch-chip-night-*')).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByText('Start 3 runs'));
+    await waitFor(() => expect(fetch.mock.calls.some(([url]) => url === '/api/v1/commit/abcdef12/batch?project=proj')).toBe(true));
+    const [, init] = fetch.mock.calls.find(([url]) => url === '/api/v1/commit/abcdef12/batch?project=proj');
+    // several batches: a list, like `qa batch a b`
+    expect(JSON.parse(init.body)).toMatchObject({ selected_group: ['smoke', 'nightly', 'night-*'] });
+  });
+
+  it('edits the values to try in a table, over the text', async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly' });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(url => url.startsWith('/api/v1/tests/group?')
+      ? json({ tests: [{ input_path: 'a.jpg', configurations: ['base'] }, { input_path: 'b.jpg', configurations: ['base'] }] })
+      : json({}));
+    const known = { ...commit, batches: { default: { outputs: { 1: { extra_parameters: { threshold: 1 } } } } } };
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={known} available_tests_files={{}}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    expect(await screen.findByText('2 runs')).toBeInTheDocument();
+    expect(screen.getByTestId('parameters-summary')).toHaveTextContent('No tuning');
+
+    fireEvent.click(screen.getByTestId('parameters-add-0'));
+    const row = screen.getByTestId('parameters-row-0-0');
+    // a row being written is not counted
+    expect(row).toHaveTextContent('Not counted until it has a name');
+    expect(usePrefsStore.getState().tuning.proj.parameter_search ?? '').toBe('');
+    // names the commit's runs were tuned with are suggested
+    expect(document.querySelector('datalist option[value="threshold"]')).not.toBeNull();
+    fireEvent.change(within(row).getByLabelText('Parameter name'), { target: { value: 'threshold' } });
+    const values = within(row).getByLabelText('Values to try for threshold');
+    fireEvent.change(values, { target: { value: '0.1, 0.2, [1, 2], on' } });
+    fireEvent.keyDown(values, { key: 'Enter' });
+    expect(usePrefsStore.getState().tuning.proj.parameter_search).toBe('{\n  "threshold": [0.1, 0.2, [1, 2], "on"]\n}');
+    expect(row).toHaveTextContent('4 values');
+    expect(await screen.findByText('8 runs')).toBeInTheDocument();
+    expect(screen.getByText('= 2 tests × 4 combinations')).toBeInTheDocument();
+    expect(screen.getByText('Start 8 runs')).toBeInTheDocument();
+
+    // evenly spaced values, between the lowest and highest it has
+    fireEvent.click(within(row).getByLabelText('Evenly spaced values for threshold'));
+    expect(await screen.findByTestId('parameters-range-preview')).toHaveTextContent('0.1, 0.125, 0.15, 0.175, 0.2');
+    fireEvent.change(screen.getByLabelText('From'), { target: { value: '0' } });
+    fireEvent.change(screen.getByLabelText('To'), { target: { value: '1' } });
+    expect(screen.getByTestId('parameters-range-preview')).toHaveTextContent('0, 0.25, 0.5, 0.75, 1');
+    fireEvent.click(screen.getByText('Replace its values'));
+    expect(usePrefsStore.getState().tuning.proj.parameter_search).toBe('{\n  "threshold": [0, 0.25, 0.5, 0.75, 1]\n}');
+
+    // the text is one click away, and what it says shows in the table
+    fireEvent.click(screen.getByText('Text'));
+    const editor = screen.getByTestId('editor-tuning-set');
+    expect(editor).toHaveValue('{\n  "threshold": [0, 0.25, 0.5, 0.75, 1]\n}');
+    fireEvent.change(editor, { target: { value: '[{"low": 1, "high": 2}, {"low": 3, "high": [4, 5]}]' } });
+    fireEvent.click(screen.getByText('Table'));
+    expect(screen.getByTestId('parameters-set-1')).toHaveTextContent('2 combinations');
+    expect(screen.getByTestId('parameters-summary')).toHaveTextContent('2 parameters, 3 combinations in 2 sets');
+
+    // code stays text
+    act(() => usePrefsStore.getState().updateTuning('proj', { parameter_search: 'return {a: [1, 2]}' }));
+    expect(screen.getByTestId('tuning-text-only')).toHaveTextContent('This is code');
+    expect(screen.queryByTestId('parameters-table')).not.toBeInTheDocument();
+    expect(await screen.findByText('4 runs')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('start over with the table'));
+    expect(screen.getByTestId('parameters-table')).toBeInTheDocument();
+  });
+
+  it('starts from a previous batch, and undoes it', async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'draft', selected_group: 'smoke' });
+    const history = [
+      {
+        id: 's2', created_at: '2026-11-10T09:00:00Z', user: 'alice', status: 'done', batch_label: 'sharpen-sweep', commit_id: 'ffff0000', branch: 'feature/sharpen', message: 'Sharpen more',
+        request: { batch_label: 'sharpen-sweep', selected_group: 'low-light, hdr', batches: ['low-light', 'hdr'], overwrite: false, tuning_search: { search_type: 'sampler', search_options: { n_iter: 4 }, parameter_search: { radius: [1, 2, 3], amount: [0.5, 1] } } },
+      },
+      {
+        id: 's1', created_at: '2026-11-01T09:00:00Z', user: 'alice', status: 'failed', batch_label: 'big', commit_id: 'abcdef12', branch: 'master',
+        request: { batch_label: 'big', selected_group: 'all', overwrite: true, truncated: true, tuning_search: { search_type: 'grid', search_options: {}, parameter_search: null } },
+      },
+    ];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(url => url.startsWith('/api/v1/tuning/history?') ? json({ history }) : json({ tests: [] }));
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    // asked when the list opens
+    expect(fetch.mock.calls.some(([url]) => url.startsWith('/api/v1/tuning/history'))).toBe(false);
+    fireEvent.click(screen.getByTestId('tuning-start-from'));
+    const entry = await screen.findByTestId('history-s2');
+    expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/v1/tuning/history?project=proj&scope=mine');
+    expect(entry).toHaveTextContent('low-light, hdr');
+    expect(entry).toHaveTextContent('radius, amount: 4 combinations of 6');
+    expect(entry).toHaveTextContent('feature/sharpen');
+    expect(screen.getByTestId('history-s1')).toHaveTextContent('failed to start');
+    expect(screen.getByTestId('history-s1')).toHaveTextContent('this commit');
+
+    fireEvent.click(entry);
+    expect(usePrefsStore.getState().tuning.proj).toMatchObject({
+      experiment_name: 'sharpen-sweep',
+      selected_group: 'low-light, hdr',
+      overwrite: false,
+      search_type: 'sampler',
+      search_options: { n_iter: 4 },
+      parameter_search: '{\n  "radius": [1, 2, 3],\n  "amount": [0.5, 1]\n}',
+    });
+    expect(screen.getByDisplayValue('sharpen-sweep')).toBeInTheDocument();
+    const toast = toaster.show.mock.calls.find(([, key]) => key === 'tuning-start-from')[0];
+    expect(toast.message).toBe('Filled like sharpen-sweep. Change what you want, then start.');
+    act(() => toast.action.onClick());
+    expect(usePrefsStore.getState().tuning.proj).toMatchObject({ experiment_name: 'draft', selected_group: 'smoke' });
+    expect(usePrefsStore.getState().tuning.proj.parameter_search).toBeUndefined();
+
+    // everyone's batches
+    fireEvent.click(screen.getByTestId('tuning-start-from'));
+    fireEvent.click(await screen.findByText('Everyone’s'));
+    await waitFor(() => expect(fetch.mock.calls.map(([url]) => url)).toContain('/api/v1/tuning/history?project=proj&scope=all'));
+  });
+
+  it('says when the label is a batch of the commit, and what happens to its runs', async () => {
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'sweep', selected_group: 'smoke' });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ tests: [{ input_path: 'a.jpg', configurations: [] }] }));
+    const with_batches = { ...commit, batches: { sweep: { label: 'sweep', valid_outputs: 10, failed_outputs: 2, outputs: {} }, 'sweep-2': { label: 'sweep-2', outputs: {} } } };
+    renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={with_batches} available_tests_files={{}}/>,
+      { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
+    );
+    const callout = screen.getByTestId('tuning-existing-batch');
+    expect(callout).toHaveTextContent('sweep already exists on this commit, with 12 runs: the new runs are added to it. Runs it already has run again');
+    fireEvent.click(within(callout).getByText("Keep its runs, only start what's missing"));
+    expect(usePrefsStore.getState().tuning.proj.overwrite).toBe(false);
+    expect(screen.getByTestId('tuning-existing-batch')).toHaveTextContent('Runs it already has are kept: only the missing ones start.');
+    fireEvent.click(within(screen.getByTestId('tuning-existing-batch')).getByText(/instead/));
+    expect(usePrefsStore.getState().tuning.proj.experiment_name).toBe('sweep-3');
+    expect(screen.queryByTestId('tuning-existing-batch')).not.toBeInTheDocument();
+  });
+
+  it('suggests a label from what runs', async () => {
+    usePrefsStore.getState().updateTuning('proj', { selected_group: 'low light, hdr', parameter_search: '{"denoise.strength": [1, 2]}' });
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ tests: [] }));
-    window.history.pushState({}, '', '/proj/commit/abcdef12');
-    renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>);
-    await act(async () => fireEvent.click(screen.getByText('Available Tests')));
-    expect(window.location.search).toBe('?selected_views=groups');
+    renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>, { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} });
+    fireEvent.click(screen.getByTestId('tuning-suggest-label'));
+    expect(usePrefsStore.getState().tuning.proj.experiment_name).toBe('tune-strength');
+    expect(suggest_label({ selection: ['night-*'], sets: [[]], search_type: 'grid' })).toBe('run-night');
+    expect(suggest_label({ selection: ['hdr'], sets: [[]], search_type: 'optimize' })).toBe('auto-tuning-hdr');
+    expect(suggest_label({ selection: [], sets: [[]], search_type: 'grid' })).toBe('');
+    expect(unused_label('sweep-2', { 'sweep-2': {}, 'sweep-3': {} })).toBe('sweep-4');
   });
 
   it("warns when the CI doesn't save artifacts for the commit's branch (qaboard.yaml's tuning.branches)", () => {
@@ -235,7 +512,7 @@ describe('TuningForm', () => {
     unmount();
     // sites without a support page (QABOARD_SUPPORT_URL=""): no feedback link
     renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>, { siteConfig: { support_url: '' } });
-    expect(screen.getByTestId('optimize-summary')).toBeInTheDocument();
+    expect(screen.getByTestId('optimize-after')).toBeInTheDocument();
     expect(screen.queryByText('feedback')).not.toBeInTheDocument();
   });
 
@@ -256,7 +533,7 @@ describe('TuningForm', () => {
     expect(form.parameter_search_auto).toContain('loss: min');
     expect(form.parameter_search_auto).toContain('mode: a');
     expect(screen.getByRole('radio', { name: /Search automatically/ })).toHaveAttribute('aria-checked', 'true');
-    expect(screen.getByTestId('optimize-summary')).toBeInTheDocument();
+    expect(screen.getByTestId('optimize-setup')).toBeInTheDocument();
     // back to the values they listed
     await act(async () => fireEvent.click(screen.getByTestId('tuning-mode-manual')));
     expect(usePrefsStore.getState().tuning.proj.search_type).toBe('grid');
@@ -269,14 +546,17 @@ describe('TuningForm', () => {
     expect(screen.getByTestId('optimize-no-metrics')).toHaveTextContent("This commit's runs return no metrics yet");
   });
 
-  it('asks before starting the automated tuning over', async () => {
+  it('starts the automated tuning over, with an Undo', async () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ tests: [] }));
     usePrefsStore.getState().updateTuning('proj', { search_type: 'optimize', optimize_mode: 'yaml', parameter_search_auto: 'my: edits' });
-    renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>, { siteConfig: {} });
+    const { unmount } = renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>, { siteConfig: {} });
     fireEvent.click(screen.getByText('Start over'));
-    expect(screen.getByTestId('editor-tuning-auto')).toHaveValue('my: edits');
-    await act(async () => fireEvent.click(within(screen.getByRole('alertdialog')).getByText('Start over')));
-    expect(usePrefsStore.getState().tuning.proj.parameter_search_auto).not.toBe('my: edits');
+    expect(screen.getByTestId('editor-tuning-auto').value).toContain('search_space: []');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    // also once people left the form
+    unmount();
+    vi.mocked(toaster.show).mock.lastCall[0].action.onClick();
+    expect(usePrefsStore.getState().tuning.proj.parameter_search_auto).toBe('my: edits');
   });
 
   it('builds the automated tuning step by step, and starts it once it is complete', async () => {
@@ -288,15 +568,19 @@ describe('TuningForm', () => {
       <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
       { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
     );
-    // the template improves the default metric, and needs parameters
-    expect(screen.getByText('Add the parameters to tune')).toBeInTheDocument();
+    // the template improves the default metric, and needs parameters: each step's letter turns into a tick once done
+    const step = letter => screen.getByTestId(`optimize-step-${letter}`);
+    expect(step('a')).toHaveAttribute('data-done', 'false');
+    expect(step('b')).toHaveAttribute('data-done', 'true');
+    expect(step('c')).toHaveAttribute('data-done', 'true');
     expect(screen.getByTestId('tuning-start')).toBeDisabled();
     fireEvent.click(screen.getByTestId('add-parameter'));
     fireEvent.change(screen.getByLabelText('Parameter name'), { target: { value: 'threshold' } });
     fireEvent.change(screen.getByLabelText('To'), { target: { value: '0.5' } });
-    expect(await screen.findByText('Ready to start')).toBeInTheDocument();
-    // two tests per evaluation
-    expect(await screen.findByText(/up to 60 runs/)).toBeInTheDocument();
+    expect(step('a')).toHaveAttribute('data-done', 'true');
+    // two tests per evaluation, counted in the budget and in the bar, like a grid's runs
+    await waitFor(() => expect(screen.getByTestId('optimize-runs')).toHaveTextContent('That is 60 runs: 30 evaluations × 2 tests.'));
+    expect(screen.getByTestId('tuning-total')).toHaveTextContent('Up to 60 runs = 30 evaluations × 2 tests');
     const start = screen.getByTestId('tuning-start');
     expect(start).toHaveTextContent('Start automated tuning');
     expect(start).toBeEnabled();
@@ -341,16 +625,53 @@ describe('TuningForm', () => {
     expect(screen.getByTestId('tuning-start')).toBeDisabled();
     fireEvent.click(screen.getByText('Use 30'));
     expect(usePrefsStore.getState().tuning.proj.parameter_search_auto).toContain('evaluations: 30');
-    expect(screen.getByText('10 more evaluations')).toBeInTheDocument();
+    expect(screen.getByTestId('optimize-continuing')).toHaveTextContent('It runs 10 more evaluations');
+  });
+
+  it("offers the parameters the commit's runs were tuned with, with the range they tried", () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ tests: [] }));
+    const tuned = { ...commit, batches: { sweep: { label: 'sweep', outputs: {
+      1: { extra_parameters: { strength: 0.2, mode: 'fast' } },
+      2: { extra_parameters: { strength: 0.8, mode: 'slow' } },
+    } } } };
+    usePrefsStore.getState().updateTuning('proj', { search_type: 'optimize' });
+    renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={tuned} available_tests_files={{}}/>, { siteConfig: {} });
+    const suggestions = screen.getByTestId('optimize-suggestions');
+    fireEvent.click(within(suggestions).getByRole('button', { name: 'strength' }));
+    const yaml = usePrefsStore.getState().tuning.proj.parameter_search_auto;
+    expect(yaml).toContain('name: strength');
+    expect(yaml).toContain('low: 0.2');
+    expect(yaml).toContain('high: 0.8');
+    // once added, it's no longer offered
+    expect(within(screen.getByTestId('optimize-suggestions')).queryByRole('button', { name: 'strength' })).toBeNull();
+    expect(screen.getByTestId('optimize-step-a')).toHaveAttribute('data-done', 'true');
+  });
+
+  it('asks for the weights of the metrics only when there are several', () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ tests: [] }));
+    usePrefsStore.getState().updateTuning('proj', { search_type: 'optimize', parameter_search_auto: 'evaluations: 20\nobjective:\n  loss: min\nsearch_space:\n  - Real: {name: x, low: 0, high: 1}\n' });
+    renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>, { siteConfig: {} });
+    expect(screen.queryByLabelText('Weight of loss')).toBeNull();
+    act(() => usePrefsStore.getState().updateTuning('proj', { parameter_search_auto: 'evaluations: 20\nobjective:\n  loss: min\n  runtime: min\nsearch_space:\n  - Real: {name: x, low: 0, high: 1}\n' }));
+    expect(screen.getByLabelText('Weight of loss')).toBeInTheDocument();
+    expect(screen.getByLabelText('Weight of runtime')).toBeInTheDocument();
+  });
+
+  it("doesn't start an automated tuning without tests", () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({ errors: [], warnings: [] }));
+    usePrefsStore.getState().updateTuning('proj', { experiment_name: 'tune', search_type: 'optimize', parameter_search_auto: 'evaluations: 20\nobjective:\n  loss: min\nsearch_space:\n  - Real: {name: x, low: 0, high: 1}\n' });
+    renderWithProviders(<TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>, { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} });
+    expect(screen.getByTestId('tuning-start')).toBeDisabled();
+    expect(screen.getByTestId('tuning-bar')).toHaveTextContent('Choose the tests to run, in step 1');
   });
 });
 
 
 describe('TuningForm checks', () => {
-  beforeEach(() => usePrefsStore.setState({ tuning: {} }));
   afterEach(() => vi.restoreAllMocks());
 
   it('asks logged-out users to log in, without requests that need a login', async () => {
+    vi.useFakeTimers();
     usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly' });
     const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(() => json({}));
     renderWithProviders(
@@ -359,7 +680,8 @@ describe('TuningForm checks', () => {
     );
     expect(screen.getByTestId('tuning-login')).toBeInTheDocument();
     expect(screen.getByTestId('tuning-start')).toBeDisabled();
-    await new Promise(resolve => setTimeout(resolve, 700));
+    // the checks wait for users to stop typing
+    await act(() => vi.advanceTimersByTimeAsync(5000));
     expect(fetch.mock.calls.filter(([url]) => url.includes('/tests/group') || url.includes('/batch/check'))).toEqual([]);
   });
 
@@ -374,8 +696,71 @@ describe('TuningForm checks', () => {
       <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
       { user: { is_logged: true, user_name: 'alice' }, siteConfig: {} },
     );
-    expect(await screen.findByText('Unknown batch: nightly.', {}, { timeout: 2000 })).toBeInTheDocument();
+    expect(await screen.findByText('Unknown batch: nightly.')).toBeInTheDocument();
     expect(screen.getByText('The artifacts are missing.')).toBeInTheDocument();
     expect(screen.getByTestId('tuning-start')).toBeDisabled();
+  });
+
+  describe('where nothing runs batches from here', () => {
+    const refusal = "This QA-Board server doesn't start batches itself. A machine of your team can...";
+    const server = (agents, checked = { errors: [refusal], warnings: [], runner_problems: [refusal] }) => vi.spyOn(globalThis, 'fetch').mockImplementation(url => {
+      if (url.startsWith('/api/v1/agents?')) return json({ enabled: true, exclusive: true, agents, requests: [] });
+      if (url.startsWith('/api/v1/project?')) return json({ git: { web_url: 'https://github.com/acme/app', default_branch: 'master' } });
+      if (url.startsWith('/api/v1/tests/group?')) return json({ tests: [], unlisted: true });
+      if (url.startsWith('/api/v1/commit/abcdef12/batch/check')) return json(checked);
+      return json({});
+    });
+    const show = (user = { is_logged: true, user_name: 'alice' }) => renderWithProviders(
+      <TuningForm project="proj" config={config} metrics={metrics} commit={commit} available_tests_files={{}}/>,
+      { user, siteConfig: { batches: { start: 'no_runner', redo: 'no_runner' }, server_actions: { batches: false } } },
+    );
+    beforeEach(() => usePrefsStore.getState().updateTuning('proj', { experiment_name: 'exp', selected_group: 'nightly' }));
+
+    it('says why, what to do and how servers run batches, and keeps the form to prepare one', async () => {
+      server([]);
+      show();
+      const callout = await screen.findByTestId('batches-unavailable');
+      expect(callout).toHaveTextContent("This QA-Board server doesn't start batches itself, and no agent runs this project's.");
+      expect(within(callout).getByTestId('agent-command')).toHaveTextContent("qa agent run --repos 'github.com/acme/app'");
+      expect(within(callout).getByText('Access page')).toHaveAttribute('href', '/proj/access');
+      expect(within(callout).getByText('How to set up an agent')).toHaveAttribute('href', '/docs/backend-admin/agents');
+      expect(within(callout).getByText('Runners')).toHaveAttribute('href', '/docs/backend-admin/runners');
+      expect(callout).toHaveTextContent("Ask the server's administrators to choose where it runs batches.");
+      // only admins get their setting
+      expect(within(callout).queryByText(/Admin → Settings/)).toBeNull();
+      expect(screen.getByTestId('tuning-start')).toBeDisabled();
+      expect(screen.getByTestId('tuning-bar')).toHaveTextContent("doesn't start batches itself");
+      // the server's refusal isn't said twice
+      await waitFor(() => expect(fetch.mock.calls.some(([url]) => url.startsWith('/api/v1/commit/abcdef12/batch/check'))).toBe(true));
+      expect(screen.queryByTestId('tuning-check-errors')).toBeNull();
+      // the form still works, to prepare the batch
+      fireEvent.change(screen.getByPlaceholderText('my-tuning-experiment'), { target: { value: 'other' } });
+      expect(usePrefsStore.getState().tuning.proj.experiment_name).toBe('other');
+    });
+
+    it("links admins to the server's setting", async () => {
+      server([]);
+      show({ is_logged: true, user_name: 'root', is_admin: true });
+      const callout = await screen.findByTestId('batches-unavailable');
+      expect(within(callout).getByText(/QABOARD_TUNING_RUNNER in Admin/)).toHaveAttribute('href', '/admin/settings?q=QABOARD_TUNING_RUNNER');
+    });
+
+    it("waits for the project's agent to run", async () => {
+      server([{ name: 'runner', online: false, seen_at: null }]);
+      show();
+      const callout = await screen.findByTestId('batches-unavailable');
+      expect(callout).toHaveTextContent("The project's agents run its batches, and none is running now (runner).");
+      expect(callout).toHaveTextContent('Start the agent where it runs');
+      expect(screen.getByTestId('tuning-start')).toBeDisabled();
+    });
+
+    it('lets people start what an agent runs, and says when it may refuse the branch', async () => {
+      server([{ name: 'runner', online: true, refs: ['release/*'] }], { errors: [], warnings: ['An agent of the project runs it (runner).'], runner_problems: [] });
+      show();
+      expect(await screen.findByTestId('batches-branch-note')).toHaveTextContent('This commit is on master');
+      expect(screen.queryByTestId('batches-unavailable')).toBeNull();
+      expect(await screen.findByText('An agent of the project runs it (runner).')).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByTestId('tuning-start')).toBeEnabled());
+    });
   });
 });

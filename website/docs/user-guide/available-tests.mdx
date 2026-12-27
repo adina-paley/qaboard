@@ -8,14 +8,14 @@ Before you run a commit on more tests, check which tests a batch runs, or write 
 
 A **batch** of tests is a named list of inputs, each with its configurations: `quant-search` is the detector's outdoor
 and small-objects slices, with the int8 model at 320 px. Batches are defined in YAML files: the commit's own, from its
-repository, and two files you edit in the web app. The **Available Tests** view, in the sidebar of the commit page
-under **Tuning**, shows which tests each batch runs, and lets you write your own.
+repository, and two files you edit in the web app. The **Test lists** view, in the sidebar of the commit page
+under **Run**, shows which tests each batch runs, and lets you write your own.
 
-## Check which tests a batch runs {#which-tests-run}
-1. Open **Available Tests**. The **Batches** panel, on the right, lists the batches of the file you're looking at.
+## Check which tests a batch runs {/* #which-tests-run */}
+1. Open **Test lists**. The **Batches** panel, on the right, lists the batches of the file you're looking at.
 2. Hover a batch and click its eye icon (**List its tests**). For another batch, like the commit's `ci`, or a pattern like `nightly-*`, click **Check any batch or pattern…** and type its name.
 3. **Which tests run?** opens: the tests the batch resolves to on this commit, with all the batch files, and the file that defines it.
-4. Click **Run…** to open **Run Tests / Tuning** with this batch filled in: see
+4. Click **Run…** to open **Run tests / tuning** with this batch filled in: see
    [Run tests or a tuning experiment](/docs/user-guide/running-from-the-webapp#running-tests-and-tuning).
 
 <Shot
@@ -23,7 +23,7 @@ under **Tuning**, shows which tests each batch runs, and lets you write your own
   caption="Before you run it: on this commit, the ci batch is 8 tests, the 4 slices with the fp32 and the int8 model at 320 px."
 />
 
-## Write your own batch {#write-your-own-batch}
+## Write your own batch {/* #write-your-own-batch */}
 1. Pick the file: **Private** (only you can see and edit it) or **Shared** (every QA-Board user can).
 2. Click **New** in the **Batches** panel. It adds an example batch at the end of the file, with its name selected.
 3. Edit its name, its `inputs` and their `configs`. Mistakes are underlined as you type, and listed below the editor: click one to go to its line. For the syntax, see [Batches of inputs](/docs/batches-running-on-multiple-inputs).
@@ -35,7 +35,7 @@ under **Tuning**, shows which tests each batch runs, and lets you write your own
   caption="One space too many before configs: the editor underlines it and lists the error below, before anything is saved."
 />
 
-## More details {#more-details}
+## More details {/* #more-details */}
 
 <details>
 <summary>Where batches come from, and which definition wins</summary>
@@ -47,7 +47,15 @@ The **Where batches come from** panel lists the three places, in order:
 
 When a batch is defined in several places, the first one in this list wins: Private, then Shared, then the commit's files. Among the commit's files, the last one wins, like for `qa batch`. Below, **Relative input paths start from** gives the folder that input paths are relative to, with a button to copy it.
 
-In the **Batches** panel, each entry says what it is: a batch with its number of inputs, an alias (with the batches it stands for), a pipeline, a file setting, a value *reused* with a YAML anchor (like `lab-db: &lab-db {linux: /mnt/data, windows: //data}`, then `database: *lab-db`), or a batch *replaced* by a later definition, struck through. With many entries, a box filters them.
+In the **Batches** panel, each entry says what it is:
+- a batch, with its number of inputs;
+- an alias, with the batches it stands for;
+- a pipeline, or a file setting;
+- a value *reused* with a YAML anchor, like `lab-db: &lab-db {linux: /mnt/data, windows: //data}`, then
+  `database: *lab-db`;
+- a batch *replaced* by a later definition, struck through.
+
+With many entries, a box filters them.
 
 </details>
 

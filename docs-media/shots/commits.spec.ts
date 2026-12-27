@@ -1,5 +1,6 @@
 // A project's commits (docs-media/shots.yaml: commits/*), on the inference gateway (examples/serving-latency): the
-// commits of every branch grouped by day, main's with the chart of its metrics above them, and the filter box.
+// commits of every branch grouped by day, main's with the chart of its metrics above them, and the filter box. The
+// Trends card above a branch's commits, closed and open, on the fleet SDK's tests (examples/software-quality).
 import { shot, type Demo, type Locator, type Page, type Ui } from './lib';
 import { stableBox } from './imageViewer';
 
@@ -15,16 +16,17 @@ const at = (d: Demo, days: number, time: string) => `${day(d, days)}T${time}:00Z
 const days = (page: Page) => page.locator('.bp6-card', { has: page.getByText(/ — \d+ commits?$/) });
 const filterBox = (page: Page) => page.locator('.bp6-navbar input[placeholder^="Search commits"]').first();
 
-// Hovers the point of the first line of a Plotly chart at that date (CommitsEvolution draws a point per commit)
+// Hovers the point of the first line of a Plotly chart at that date (CommitsEvolution draws a point per commit: x is
+// the commit's position, its date is in customdata)
 async function hoverPoint(ui: Ui, plot: Locator, date: string) {
   await ui.plots();
   const position = await plot.evaluate((gd, date) => {
     const { data, _fullLayout: layout } = gd as unknown as {
-      data: Array<{ x: string[]; y: number[] }>;
-      _fullLayout: { xaxis: { _offset: number; d2p(v: string): number }; yaxis: { _offset: number; d2p(v: number): number } };
+      data: Array<{ x: number[]; y: number[]; customdata: string[] }>;
+      _fullLayout: { xaxis: { _offset: number; d2p(v: number): number }; yaxis: { _offset: number; d2p(v: number): number } };
     };
-    const { x, y } = data[0];
-    const i = x.findIndex(v => Math.abs(new Date(v).getTime() - new Date(date).getTime()) < 60_000);
+    const { x, y, customdata: dates } = data[0];
+    const i = dates.findIndex(v => Math.abs(new Date(v).getTime() - new Date(date).getTime()) < 60_000);
     if (i < 0) throw new Error(`no point at ${date}`);
     return { x: layout.xaxis._offset + layout.xaxis.d2p(x[i]), y: layout.yaxis._offset + layout.yaxis.d2p(y[i]) };
   }, date);
@@ -34,40 +36,89 @@ async function hoverPoint(ui: Ui, plot: Locator, date: string) {
 shot('commits/feed', {
   project: SL,
   // the week of the batcher's crash: main, the queue-policy branch, and the coding agent's cache
-  url: d => d.url(SL, 'commits', { from: day(d, -28), to: day(d, -20) }),
+  // everyone's, the CI's included: "Hide the CI" is on by default in a project where people also start batches
+  url: d => d.url(SL, 'commits', { from: day(d, -28), to: day(d, -20), scope: 'all', hide_ci: '0', view: 'commits' }),
   alt: 'The inference gateway\'s commits from all branches, grouped by day: each with its message, author, branch, the '
-    + 'median and p99 of its CI batch, and "1 crashed" in red on the batcher change that panics under bursts.',
+    + 'median p99 of its CI batch, and "1 failed" in red on the batcher change that panics under bursts.',
   caption: 'The commits of every branch, grouped by day, with their CI batch\'s results: here a commit that crashed '
     + 'some runs.',
   actions: async ui => {
-    await ui.cursor.moveTo({ x: 1300, y: 880 });
+    await ui.cursor.moveTo({ x: 1430, y: 890 });
     await ui.settle();
   },
 });
 
+// The Trends card above a branch's commits (webapp/src/CommitsTrends.jsx: BranchTrends), closed until people open it,
+// then as they left it: a preference of their account, which the shots that open it set in the API's answer only
+// (withPreferences, below).
+const trendsCard = (page: Page) => page.locator('.qa-branch-trends').first();
+
 shot('commits/branch-evolution', {
   project: SL,
   url: d => d.url(SL, 'commits/main', { from: day(d, -42), to: day(d, 0) }),
-  alt: 'Above main\'s commits, a chart of the median p99 of each commit\'s CI batch over six weeks, falling from over '
-    + '10 ms to a few. The point of the int8 commit is hovered: below the chart, it shows as New, the commit before it as Reference.',
+  alt: 'The Trends card above main\'s commits, open: a chart of the median p99 of each commit\'s CI batch over six weeks, '
+    + 'falling steeply, then flat at a few milliseconds. The point of the int8 commit is hovered: below the chart, its commit, compared '
+    + 'with the one before it.',
   // a click keeps the point's commit as the reference (CommitsEvolution.jsx: onClick), for the points hovered next
-  caption: 'A branch\'s page charts a metric over its commits. Hover a point: its commit and the one before show below '
-    + 'the chart; click one to keep it as the reference while you hover others.',
+  caption: 'Open the Trends card of a branch to chart a metric over its commits. Hover a point: its commit and the one '
+    + 'before show below the chart; click one to keep it as the reference while you hover others.',
   actions: async ui => {
-    const plot = ui.page.locator('.js-plotly-plot').first();
+    // the gateway's metrics say nothing of how they group: the open card shows the chart
+    await withPreferences(ui, { branchTrendsOpen: true });
+    const plot = trendsCard(ui.page).locator('.js-plotly-plot').first();
     // int8 (story.yaml: -38d 02:40), a one-line message: the hover label shows the whole message, over the chart
     await hoverPoint(ui, plot, at(ui.demo, -38, '02:40'));
     await ui.settle();
   },
-  target: page => page.locator('.bp6-card', { has: page.locator('.js-plotly-plot') }).first(),
+  target: page => trendsCard(page),
   // flush: the card starts right after the sidebar
+  padding: 0,
+});
+
+// The fleet SDK's tests (examples/software-quality): its runs' metrics say how they group (Tests, Benchmarks), so the
+// open card shows the headline numbers. Six weeks of main, without the batch still running at T0 (cold-batteries, -0d).
+const SQ = 'software-quality';
+const sdkMain = (d: Demo) => d.url(SQ, 'commits/main', { from: day(d, -43), to: day(d, -1) });
+
+shot('commits/trends-closed', {
+  project: SQ,
+  url: sdkMain,
+  alt: 'Main\'s commits of the fleet SDK: above them, a closed card titled Trends, "Tests, benchmarks and metrics over '
+    + 'these commits", with a Trends page link and a button to open it on its right; below, the first day of commits.',
+  caption: 'A branch\'s trends wait in a closed card above its commits: click it to open it, or Trends page for the '
+    + 'whole page.',
+  actions: async ui => {
+    await trendsCard(ui.page).waitFor();
+    await ui.cursor.moveTo({ x: 1430, y: 890 });
+    await ui.settle();
+  },
+  target: page => [trendsCard(page), days(page).first()],
+  padding: 0,
+});
+
+shot('commits/trends-open', {
+  project: SQ,
+  url: sdkMain,
+  alt: 'The Trends card of the fleet SDK\'s main branch, open: tiles with a sparkline each. Tests: 1,218, up from 262 '
+    + 'over 20 commits (the 609 tests run in two modes); Tests failing: 0, in 3 commits of 20; Test time; and '
+    + 'Benchmarks: how many got better since the CRC lookup table.',
+  caption: 'Open, the card has the headline numbers of the branch\'s tests and benchmarks: click one to open its section '
+    + 'on the Trends page.',
+  actions: async ui => {
+    await withPreferences(ui, { branchTrendsOpen: true });
+    await trendsCard(ui.page).locator('.qa-trends-tile').first().waitFor();
+    await ui.cursor.moveTo({ x: 1430, y: 890 });
+    await ui.settle();
+  },
+  target: page => trendsCard(page),
   padding: 0,
 });
 
 shot('commits/filter', {
   project: SL,
   // the coding agent's shared cache, then its sharded fix (story.yaml: -20d to -14d)
-  url: d => d.url(SL, 'commits', { from: day(d, -21), to: day(d, -13) }),
+  // everyone's commits, as in commits/feed
+  url: d => d.url(SL, 'commits', { from: day(d, -21), to: day(d, -13), scope: 'all', hide_ci: '0', view: 'commits' }),
   alt: 'The filter box of the commits page with "cache" typed in: it suggests the agent/result-cache and '
     + 'perf/sharded-cache branches, and "Go to commit: cache"; below, only the commits that mention the cache.',
   caption: 'The filter box narrows down the commits, suggests branches, and goes straight to a commit from its hash.',
@@ -129,7 +180,7 @@ async function withEntropyTry(ui: Ui) {
 // The sidebar's Milestones menu
 const milestonesMenu = (page: Page) => page.getByRole('menu', { name: 'Milestones' });
 async function openMilestonesMenu(ui: Ui) {
-  await ui.click(ui.page.getByRole('menuitem', { name: /^Milestones/ }).first());
+  await ui.click(ui.page.getByRole('navigation', { name: 'Navigation' }).getByRole('button', { name: /^Milestones/ }).first());
   await milestonesMenu(ui.page).getByText('entropy-try').waitFor();
 }
 
@@ -145,9 +196,9 @@ shot('commits/milestones-menu', {
     await openMilestonesMenu(ui);
     await ui.settle();
   },
-  // the sidebar's menu item and the menu
+  // the sidebar's entry and the menu
   target: page => [
-    page.getByRole('menuitem', { name: /^Milestones/ }).first(),
+    page.getByRole('navigation', { name: 'Navigation' }).getByRole('button', { name: /^Milestones/ }).first(),
     page.getByRole('menu', { name: 'Milestones' }),
   ],
   padding: 8,
@@ -159,7 +210,7 @@ shot('commits/manage-milestones', {
   url: d => d.commitUrl(DE, 'kd-1-3', { reference: 'kd-1-2', view: 'table-kpi' }),
   alt: 'The Milestones table, from Manage milestones…: entropy-try in its group, kd-1.3, a favorite, and kd-1.2, each '
     + 'with its notes under its name, its number of runs and datasets, batch, commit and branch, date and owner, and As '
-    + 'reference and Stack; the releases selected, the footer offers to compare them.',
+    + 'reference and Stack; the releases selected, the footer offers to compare.',
   caption: 'Manage milestones… lists all the project\'s milestones: sort and search them, open one, use it as the '
     + 'reference or stack it, or select several to compare them.',
   actions: async ui => {
@@ -207,9 +258,9 @@ async function withPreferences(ui: Ui, preferences: Record<string, unknown>) {
 shot('commits/compact', {
   project: SL,
   // two weeks of everyone's commits: the allocators, the queue policies, the batcher's crash and the agent's cache
-  url: d => d.url(SL, 'commits', { from: day(d, -31), to: day(d, -20), scope: 'all', view: 'commits' }),
+  url: d => d.url(SL, 'commits', { from: day(d, -31), to: day(d, -20), scope: 'all', hide_ci: '0', view: 'commits' }),
   alt: 'The inference gateway\'s commits in the compact list: one line each, grouped by day, in aligned columns: a '
-    + 'status icon, hash, message, branch, committer, date, the CI batch\'s average p99 and its runs; the batcher change '
+    + 'status icon, hash, message, branch, committer, date, the default batch\'s average p99 and its runs; the batcher change '
     + 'that crashed shows a red icon and "1 failed".',
   caption: 'Compact puts each commit on one line, in columns that line up from one day to the next: hover a cell for '
     + 'what doesn\'t fit.',
@@ -226,8 +277,8 @@ shot('commits/compact', {
 shot('commits/yours', {
   project: IQ,
   url: d => d.url(IQ),
-  alt: 'The camera ISP project signed in as Ines, Yours selected: the latest commit on main, its CI batch still '
-    + 'running, then her tune-denoise and ines-halo batches, both ticked, and "Compare tune-denoise with ines-halo".',
+  alt: 'The camera ISP project signed in as Ines, Yours selected: the latest commit on main, its batch still '
+    + 'running, then her batches, each led by its commit\'s message, tune-denoise and ines-halo both ticked, and "Compare tune-denoise with ines-halo".',
   caption: 'Signed in, a project\'s page starts with the batches you started. Tick two of them to compare them.',
   actions: async ui => {
     const { page } = ui;
@@ -241,7 +292,7 @@ shot('commits/yours', {
   },
   // from the Yours / Everyone switches to the batches' card
   target: page => [
-    page.getByText(/in these dates/).first(),
+    page.getByText('Everyone', { exact: true }).first(),
     page.locator('.bp6-card', { hasText: 'Latest on main' }).first(),
     page.locator('.bp6-card', { has: page.getByRole('list', { name: 'Batches' }) }).first(),
   ],

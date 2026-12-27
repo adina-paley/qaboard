@@ -130,11 +130,35 @@ def test_my_commits(make_user, make_client, client):
   assert set(commits(alice, scope='mine')) == set('abde')
 
   counts = alice.get('/api/v1/commit-counts', query_string={"project": PROJECT, **WINDOW}).get_json()
-  assert counts == {"all": 5, "mine": 4, "without_ci": 1}
+  assert counts == {"all": 5, "mine": 4, "without_ci": 1, "mine_without_ci": 1}
 
   batches = alice.get('/api/v1/batches', query_string={"scope": "mine"}).get_json()
   assert [(b['label'], b['project'], b['commit']['id'][:1], b['origin']) for b in batches] == [('@alice| try', PROJECT, 'b', 'local')]
   assert batches[0]['valid_outputs'] == 1
+
+
+def test_batches_between_two_dates(client):
+  """By their latest run: what the list is sorted by. Deleted batches too"""
+  import datetime
+  from backend.database import db_session
+  from backend.models import Batch
+  for letter, day in [('a', 1), ('b', 5), ('c', 9)]:
+    commit(client, letter * 40)
+    db_session.remove()
+    batch = Batch.query.filter(Batch.ci_commit.has(hexsha=letter * 40)).one()
+    batch.latest_output_datetime = datetime.datetime(2026, 11, day, 12)
+    db_session.commit()
+
+  def listed(**params):
+    response = client.get('/api/v1/batches', query_string={"project": PROJECT, "with_deleted": "true", **params})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    return ''.join(b['commit']['id'][:1] for b in response.get_json())
+  assert listed() == 'cba'
+  assert listed(**{"from": "2026-11-05"}) == 'cb'
+  assert listed(to="2026-11-05") == 'ba'  # the last day is included
+  assert listed(**{"from": "2026-11-02", "to": "2026-11-08"}) == 'b'
+  assert listed(**{"from": "2026-11-05T14:00:00+01:00"}) == 'c'
+  assert client.get('/api/v1/batches', query_string={"project": PROJECT, "from": "soon"}).status_code == 400
 
 
 def test_scope_mine_needs_users(client):
@@ -169,3 +193,49 @@ def test_ci_batches_link_to_their_pipeline(client):
   response = client.post('/api/v1/batch/', json={**batch_payload(), 'job_type': 'ci', 'run_context': context, 'data': {'run_context': {'job_url': 'javascript:alert(2)'}}})
   assert response.status_code == 200, response.get_data(as_text=True)
   assert batch().data['run_context'] == {"origin": "ci", "provider": "gitlab", "pipeline_url": "https://gitlab.example.com/p/-/pipelines/1"}
+
+
+def test_someone_elses_batches(make_user, make_client, logged_in, client, monkeypatch):
+  """?user= with scope=mine: a colleague's work, still only in the projects the caller can read"""
+  make_user('alice', email='Alice@Example.com')
+  commit(client, 'a' * 40, label='@alice| try', user='alice')
+  commit(client, 'b' * 40, committer='Bob', label='@bob| try', user='bob')
+  commit(client, 'c' * 40, committer='Alice', email='alice@example.com', job_type='ci', user='qaboard')
+  monkeypatch.setenv('QABOARD_ADMINS', 'root')
+  root, carol = logged_in('root'), logged_in('carol')
+
+  def labels(who, **params):
+    response = carol.get('/api/v1/batches', query_string={"scope": "mine", "user": who, **params})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    return [b['label'] for b in response.get_json()]
+  assert labels('alice') == ['@alice| try']
+  assert labels('ALICE@example.com') == ['@alice| try']
+  # without an account: the batches `qa` sent as that user name
+  assert labels('bob') == ['@bob| try']
+  assert labels('nobody') == []
+  assert set(commits(carol, scope='mine', user='alice')) == {'a', 'c'}
+  assert carol.get('/api/v1/batches', query_string={"user": "alice", "project": PROJECT}).status_code == 400
+  # signed out: no
+  assert client.get('/api/v1/batches', query_string={"scope": "mine", "user": "alice"}).status_code == 401
+
+  assert root.post('/api/v1/project/access/visibility', json={"project": PROJECT, "visibility": "private"}).status_code == 200
+  assert labels('alice') == []
+  assert carol.get('/api/v1/batches', query_string={"scope": "mine", "user": "alice", "project": PROJECT}).status_code in (403, 404)
+
+
+def test_an_experiments_batches(client):
+  """What a commit's page compares an experiment with: its previous runs, whoever ran them"""
+  labels = {'a': '@alice| loss/focal', 'b': '@bob| /loss//focal', 'c': 'loss/focal', 'd': '@alice| loss/focal/gamma', 'e': '@alice| loss', 'f': 'default'}
+  for sha, label in labels.items():
+    run(client, git_commit_sha=sha * 40, commit_sha=sha * 40, batch_label=label, run_context={"origin": "local"})
+  def found(**params):
+    response = client.get('/api/v1/batches', query_string={'project': PROJECT, **params})
+    assert response.status_code == 200, response.get_data(as_text=True)
+    return [batch['label'] for batch in response.get_json()]
+  assert found(experiment='loss/focal') == ['loss/focal', '@bob| /loss//focal', '@alice| loss/focal']
+  assert found(experiment='/loss/focal/') == found(experiment='loss/focal')
+  assert found(experiment='loss/%') == []
+  assert set(found()) == set(labels.values())
+  # before one of them
+  latest = client.get('/api/v1/batches', query_string={'project': PROJECT, 'experiment': 'loss/focal'}).get_json()[0]
+  assert found(experiment='loss/focal', to=latest['latest_output_datetime']) == ['@bob| /loss//focal', '@alice| loss/focal']

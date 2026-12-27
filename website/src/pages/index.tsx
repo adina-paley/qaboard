@@ -4,8 +4,10 @@
 // load and play when in view, and in the loop and the viewers' tabs, only the selected tab's media is in the page.
 // Positioning (website/STYLE.md, "Positioning"): quality tracking for anything teams measure, reviewed by people and
 // coding agents alike, proven in production at Samsung.
-// Order: who it's for and what they see (hero), proof, the problem, the loop, people and agents, the viewers, the
-// details, use cases, production, the stack, the roadmap, then how to start and how to reach the maintainers.
+// Order: who it's for and what they see (hero), proof, where to start (one entry point per docs section), the problem,
+// the loop, how to set it up, people and agents, the viewers, your inputs, the details, use cases, production, the stack, then how to
+// reach the maintainers, the roadmap and the release notes.
+import CodeBlock from '@theme/CodeBlock';
 import React, {type ReactNode} from 'react';
 import clsx from 'clsx';
 import Layout from '@theme/Layout';
@@ -40,6 +42,9 @@ function GitHubIcon() {
     </svg>
   );
 }
+
+// One line to paste to a coding agent: the skill says what to ask the person (which server, which inputs, which targets)
+const AGENT_PROMPT = 'Read https://raw.githubusercontent.com/Samsung/qaboard/master/skills/qaboard-integration/SKILL.md and integrate this project with QA-Board.'
 
 function SectionHeader({eyebrow, title, children}: {eyebrow?: string; title: string; children?: ReactNode}) {
   return (
@@ -94,9 +99,10 @@ function Hero() {
             <Link className="button button--primary button--lg" to="/docs/get-started/quickstart">
               Run it locally
             </Link>
-            <Link className="button button--secondary button--lg" to="/docs/get-started/tutorial">
-              Get started
-            </Link>
+            {/* The entry points by job, right below: a plain anchor, the docs' link checker only knows headings */}
+            <a className="button button--secondary button--lg" href="#start-here">
+              Where to start
+            </a>
             <Link className={styles.githubLink} href={GITHUB}>
               <GitHubIcon />
               Star on GitHub
@@ -136,6 +142,77 @@ function ProofStrip() {
           </li>
         ))}
       </ul>
+    </section>
+  );
+}
+
+type EntryPoint = {audience: string; title: string; text: ReactNode; to: string; linkLabel: string};
+
+// One per docs section (sidebars.ts), in the reader's words: the same jobs as docs/get-started/overview.mdx
+const ENTRY_POINTS: EntryPoint[] = [
+  {
+    audience: 'Look at results',
+    title: 'Review what your team produced',
+    text: 'Open a commit, compare it with the reference, zoom into its images in sync, find the commit that changed a metric. Nothing to install.',
+    to: '/docs/user-guide/overview',
+    linkLabel: 'The user guide',
+  },
+  {
+    audience: 'Integrate a project',
+    title: 'Send your project’s results',
+    text: (
+      <>
+        Wrap your code with <code>qa</code>, step by step, or log from your training loop. Your integration decides
+        what the web app shows: your metrics and targets, the viewer each output needs, batches on your cluster and in
+        CI, tuning, a quality gate (experimental).
+      </>
+    ),
+    to: '/docs/introduction',
+    linkLabel: 'Project integration',
+  },
+  {
+    audience: 'Coding agents',
+    title: 'Let an agent integrate it',
+    text: 'Give a coding agent such as Claude Code the integration skill: it wraps your code, declares metrics and visualizations, sets up CI, and checks its work. You review the change.',
+    to: '/docs/agents',
+    linkLabel: 'Integrate with a coding agent',
+  },
+  {
+    audience: 'Run a server',
+    title: 'Set it up for your team',
+    text: 'Docker Compose or the Helm chart, on your machines. Add single sign-on, project roles, backups and monitoring when you need them.',
+    to: '/docs/deploy',
+    linkLabel: 'Admin',
+  },
+];
+
+function StartHere() {
+  // The hero links to it: tell the build's link checker it exists
+  useBrokenLinks().collectAnchor('start-here');
+  return (
+    <section id="start-here" className={styles.section}>
+      <div className="container">
+        <SectionHeader eyebrow="Where to start" title="What do you want to do?">
+          The docs have a section for each job. Trying it first? <Link to="/docs/get-started/quickstart">Run it on
+          your computer</Link> with demo projects.
+        </SectionHeader>
+        <ul className={clsx(styles.cards, styles.cardsFour)}>
+          {ENTRY_POINTS.map(({audience, title, text, to, linkLabel}) => (
+            <li key={title} className={styles.card}>
+              <span className={styles.cardAudience}>{audience}</span>
+              <h3 className={styles.cardTitle}>
+                <Link to={to} className={styles.cardLink}>
+                  {title}
+                </Link>
+              </h3>
+              <p className={styles.cardText}>{text}</p>
+              <span className={styles.entryMore} aria-hidden="true">
+                {linkLabel} →
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
     </section>
   );
 }
@@ -206,9 +283,9 @@ const STEPS: Step[] = [
   {
     name: 'Find',
     title: 'Find the commit that changed it',
-    text: 'History follows a metric across commits, input by input. Hover along the line to see each commit’s outputs.',
-    link: '/docs/user-guide/history-and-dashboards',
-    linkLabel: 'History',
+    text: 'Trends follows a metric across commits, input by input. Hover along the line to see each commit’s outputs.',
+    link: '/docs/user-guide/trends',
+    linkLabel: 'Trends',
     media: <Clip id="history/find-regression" caption="" />,
   },
   {
@@ -343,12 +420,14 @@ function StartSmall() {
             Give it the integration skill to add your project: it wraps your code, declares metrics and
             visualizations, sets up CI, and checks its work.
           </p>
+          <p>Paste this to your agent, in your project:</p>
+          <CodeBlock language="text">{AGENT_PROMPT}</CodeBlock>
           <Link to="/docs/agents">Set up QA-Board with a coding agent →</Link>
         </div>
         <p className={styles.rampNeeds}>
-          What it needs: Docker or Kubernetes for the server. Runs save their files in a folder the server reads: a
-          local folder on one computer, a shared one (NFS, SMB...) for a team. Where it isn&apos;t mounted, like on CI
-          runners hosted by GitHub, runs send their files to the server over HTTP instead (experimental).
+          What it needs: Docker or Kubernetes for the server, and a disk for the results. Runs send it their files
+          over HTTP (experimental), from any machine that reaches it. For big outputs, they can also save them in a
+          folder shared with the server (NFS, SMB...), with no copy.
         </p>
       </div>
     </section>
@@ -361,7 +440,7 @@ const COLLABORATION: Collaborator[] = [
   {
     audience: 'People',
     title: 'Review in the web app',
-    text: 'Every commit’s outputs next to the reference’s, behind a link you can share. Milestones, History and tuning, from the browser.',
+    text: 'Every commit’s outputs next to the reference’s, behind a link you can share. Milestones, Trends and tuning, from the browser.',
     to: '/docs/user-guide/overview',
   },
   {
@@ -387,7 +466,7 @@ const COLLABORATION: Collaborator[] = [
     text: (
       <>
         <code>qa gate</code> fails a change that regresses, whoever wrote it. Its comment on the pull request has the
-        table and links to the Metrics Diff that shows why.
+        table and links to the Metrics diff that shows why.
       </>
     ),
     to: '/docs/quality-gate-pull-requests',
@@ -419,7 +498,7 @@ function PeopleAndAgents() {
         </ul>
         {/* The evidence a reviewer reads: the gate's comment */}
         <div className={clsx(styles.evidence, styles.evidenceOne)}>
-          <Shot id="ci/pr-comment" caption="The gate’s comment on a coding agent’s pull request: p99 is far over its limit, with the link to the Metrics Diff. Experimental." />
+          <Shot id="ci/pr-comment" caption="The gate’s comment on a coding agent’s pull request: p99 is far over its limit, with the link to the Metrics diff. Experimental." />
         </div>
       </div>
     </section>
@@ -448,7 +527,7 @@ const USE_CASES = [
   {
     audience: 'Performance engineering',
     title: 'Latency and benchmarks',
-    text: 'A shared cache saves CPU and takes p99 from milliseconds to seconds: latency tails, flame graph diffs from your profiler’s files, your benchmark harness’s results, History.',
+    text: 'A shared cache saves CPU and takes p99 from milliseconds to seconds: latency tails, flame graph diffs from your profiler’s files, your benchmark harness’s results, Trends.',
     to: '/docs/use-cases/serving-latency',
   },
   {
@@ -529,6 +608,22 @@ const DETAILS: Detail[] = [
     fit: 'left',
   },
   {
+    title: 'Which parameter does it',
+    text: 'Color a sweep’s parameter sets by one metric, here the halos’ edge overshoot, and follow the worst lines to the values they share.',
+    media: <Shot id="tuning/parallel-coordinates" caption="" />,
+  },
+  {
+    title: 'Trainings next to the commits',
+    text: 'Runs you start from your training code, with what they logged on the same plots: hover one to bring its curves forward.',
+    media: <Shot id="runs/hover-curves" caption="" />,
+  },
+  {
+    title: 'Seeds as one line',
+    text: 'Group a sweep’s runs by learning rate: each value’s mean, with the range its seeds span around it.',
+    media: <Shot id="runs/mean-and-range" caption="" />,
+    fit: 'top',
+  },
+  {
     title: 'The file’s own values',
     text: 'Hover a pixel: its values in both images as your code saved them, 16-bit or float included, not only the colors on screen.',
     media: <Shot id="landing/pixel-values" caption="" />,
@@ -557,7 +652,8 @@ function Details() {
     <section className={styles.section}>
       <div className="container">
         <SectionHeader eyebrow="The details" title="Polish you'd never build in-house">
-          Years of daily use on dozens of projects, in the web app you get on day one.
+          Years of daily use on dozens of projects, in the web app you get on day one. Your coding agent can write{' '}
+          <Link to="/docs/alternatives#build-your-own">what only your team knows</Link>, on top of it.
         </SectionHeader>
         <ul className={styles.polishGrid}>
           {DETAILS.map(({title, text, media, fit}) => (
@@ -582,6 +678,27 @@ function ViewersSection() {
           differ: images and videos down to the pixel, 3D maps, flame graphs, plots and reports.
         </SectionHeader>
         <Viewers />
+      </div>
+    </section>
+  );
+}
+
+// The Inputs page: what runs used, without registering anything first (docs/user-guide/inputs-and-collections.mdx)
+function YourInputs() {
+  return (
+    <section id="inputs" className={styles.section}>
+      <div className="container">
+        <SectionHeader eyebrow="Your data" title="Every input your runs used, ready to explore">
+          Nothing to register first: run on your files, and they show up with the runs that used them. Filter them by
+          their metadata, find images by what they show, open audio, text and folders in their viewers, and save the
+          ones that matter as a versioned collection your whole team runs on.
+        </SectionHeader>
+        <div className={clsx(styles.evidence, styles.evidenceOne)}>
+          <Shot id="inputs/metadata-filters" caption="The camera ISP’s photos, test charts left out: values to tick or leave out, the scenes’ lux on a log scale." />
+        </div>
+        <p className={styles.sectionMore}>
+          <Link to="/docs/user-guide/inputs-and-collections">Inputs and collections →</Link>
+        </p>
       </div>
     </section>
   );
@@ -630,7 +747,7 @@ const STACK = [
   {title: 'Runners', items: ['Local processes', 'LSF', 'Dask', 'Celery', 'Kubernetes'], to: '/docs/runners'},
   {title: 'Servers', items: ['Docker Compose', 'Kubernetes (Helm)', 'Air-gapped installs'], to: '/docs/deploy'},
   {title: 'Sign-in', items: ['Single sign-on (OpenID Connect)', 'LDAP, SAML', 'Local accounts'], to: '/docs/backend-admin/sign-in'},
-  {title: 'Storage', items: ['A shared folder (NFS, SMB...)', 'Or files sent over HTTP (experimental)'], to: '/docs/storage/where-is-the-data'},
+  {title: 'Storage', items: ['Files sent over HTTP (experimental)', 'Or a shared folder (NFS, SMB...)'], to: '/docs/storage/where-is-the-data'},
 ];
 
 function FitsYourStack() {
@@ -803,11 +920,13 @@ export default function Home() {
       <Hero />
       <main>
         <ProofStrip />
+        <StartHere />
         <InHouse />
         <Loop />
         <StartSmall />
         <PeopleAndAgents />
         <ViewersSection />
+        <YourInputs />
         <Details />
         <UseCases />
         <Production />

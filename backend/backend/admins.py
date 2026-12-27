@@ -13,7 +13,8 @@ def env_admins() -> set:
 def is_env_admin(user) -> bool:
   """
   User names must match exactly: local sign-up could create "ALICE" next to "alice" (and can't create listed names).
-  Emails only count when they're verified (directory accounts, OIDC's email_verified): local sign-up doesn't verify them.
+  Emails only count when they're verified (directory accounts, OIDC's email_verified, local accounts whose owner confirmed
+  their email: auth.signup_verify_email): local accounts don't verify them otherwise.
   Identities (<provider id>:<subject>) match what the IdP says is the user, whatever user name it lets them choose.
   OIDC can't create accounts with listed user names that way (sign_in/accounts.py, reserved_admin_name).
   """
@@ -53,10 +54,14 @@ def env_admin_candidates():
   names = [a for a in admins if ':' not in a]
   emails = [a.lower() for a in admins if '@' in a]
   subjects = env_admin_identities(admins)
+  # the identities listed, and those with a listed email (is_admin checks the IdP verified it): an admin whose only
+  # verified email is on a linked OIDC identity
+  identity_rules = [and_(UserIdentity.provider_id == p, UserIdentity.subject == s) for p, s in subjects]
+  if emails:
+    identity_rules.append(func.lower(UserIdentity.email).in_(emails))
   by_identity = (User.id.in_(
-    UserIdentity.query.with_entities(UserIdentity.user_id)
-    .filter(or_(*[and_(UserIdentity.provider_id == p, UserIdentity.subject == s) for p, s in subjects]))
-  ) if subjects else false())
+    UserIdentity.query.with_entities(UserIdentity.user_id).filter(or_(*identity_rules))
+  ) if identity_rules else false())
   return or_(User.user_name.in_(names), func.lower(User.email).in_(emails), by_identity)
 
 

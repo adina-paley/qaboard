@@ -1,0 +1,37 @@
+"""
+The environment of `qa` as people run it on their laptops, without the CI that runs the tests: tests that need a CI
+set its variables. Leftover CI variables change what `qa` does: GITLAB_CI colors stderr (qaboard/terminal.py) and
+makes GitLab the run's CI provider (qaboard/config.py), and FORCE_COLOR/NO_COLOR decide the colors.
+"""
+import os
+from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from importlib import import_module
+from unittest import mock
+
+from qaboard.config import ci_env_variables, ci_providers
+from qaboard.terminal import CI_VARIABLES
+
+CI_AND_COLORS = frozenset({*ci_env_variables, *CI_VARIABLES, *(name for _, name in ci_providers),
+                           'NO_COLOR', 'FORCE_COLOR', 'CLICOLOR_FORCE', 'QA_COLOR'})
+
+
+def outside_ci(prefixes: Iterable[str] = ('QA', 'CI_', 'GITHUB_'), keep: Iterable[str] = (),
+               environ: Mapping[str, str] | None = None) -> dict[str, str]:
+  """A copy of the environment without the CI's variables, the color settings, and the variables with these prefixes"""
+  environ = os.environ if environ is None else environ
+  prefixes, keep = tuple(prefixes), set(keep)
+  return {k: v for k, v in environ.items() if k in keep or not (k in CI_AND_COLORS or (prefixes and k.startswith(prefixes)))}
+
+
+@contextmanager
+def on_a_laptop(**env: str):
+  """
+  Outside a CI, with these variables, for tests that run `qa` in this process: qaboard.config and qaboard.qa read who
+  runs it (QA_USER) and whether it's a CI when they are imported
+  """
+  config, qa = import_module('qaboard.config'), import_module('qaboard.qa')
+  user = env.get('QA_USER', config.user)
+  with mock.patch.dict(os.environ, {**outside_ci(prefixes=()), **env}, clear=True), \
+       mock.patch.multiple(config, is_ci=False, user=user), mock.patch.multiple(qa, is_ci=False, user=user):
+    yield

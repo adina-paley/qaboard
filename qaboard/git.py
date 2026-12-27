@@ -1,15 +1,16 @@
 import os
+import re
 import json
 import subprocess
 from pathlib import Path
-from typing import Tuple, Optional, List
+from typing import NamedTuple
 
 import click
 
 from .compat import linux_to_windows
 
 
-def git_show(format: str, reference: Optional[str] = None) -> str:
+def git_show(format: str, reference: str | None = None) -> str:
   """
   Wrapper around git show --format={format} [reference]
 
@@ -26,8 +27,7 @@ def git_show(format: str, reference: Optional[str] = None) -> str:
   p = subprocess.run(
     command,
     encoding='utf8',
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
+    capture_output=True,
   )
   try:
     p.check_returncode()
@@ -38,51 +38,116 @@ def git_show(format: str, reference: Optional[str] = None) -> str:
   return p.stdout.strip()
 
 
-def git_parents(reference: str) -> List[str]:
+def files_in_git() -> set[str] | None:
+  """The files under the current folder that are the commit's own: tracked, and not modified since. None if git can't say"""
+  def paths(*args: str) -> set[str]:
+    out = subprocess.run(["git", *args], capture_output=True, check=True).stdout
+    return {os.fsdecode(path) for path in out.split(b'\0') if path}
+  try:
+    return paths('ls-files', '-z') - paths('diff', '--relative', '--no-renames', '--name-only', '-z', 'HEAD')
+  except (OSError, subprocess.CalledProcessError): # no git, not a repository, no commit yet
+    return None
+
+
+def git_parents(reference: str) -> list[str]:
   # returns a list of the parent hashes
   return git_show('%P', reference).split()
 
 
-def git_remotes() -> List[str]:
+def git_remotes(repo_root: Path | None = None) -> list[str]:
   # returns a list of the remote names
   p = subprocess.run(
     ["git", "remote", "show"],
+    cwd=repo_root,
     encoding='utf8',
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
+    capture_output=True,
     check=True,
   )
   return p.stdout.strip().splitlines()
 
 
-def latest_commit(reference: str) -> str:
-    """Returns the latest commit on a reference (commit, tag or branch)."""
+def _commit_of(revision: str) -> str | None:
+  """The commit of a revision this clone has: a tag's commit, not the tag's own object"""
+  if revision.startswith('-'):
+    return None
+  p = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"], encoding='utf8', capture_output=True)
+  return p.stdout.strip() or None if p.returncode == 0 else None
+
+
+class Reference(NamedTuple):
+  """What a branch, tag or commit is now (find_reference)"""
+  commit: str
+  # for branches of a git remote: the remote and the branch's name there. None for tags, commits, local branches...
+  remote: str | None = None
+  branch: str | None = None
+
+
+def find_reference(reference: str) -> Reference:
+    """
+    The latest commit of a branch, tag or commit, as the git remote knows it now: the clone's `origin/main` is from its
+    last fetch, and CI clones often don't have the other branches nor the tags. The reference itself if nobody knows it.
+    `origin/main` is the branch `main` of the remote `origin`. When a branch and a tag have the same name: the branch.
+    """
+    if re.fullmatch(r'[0-9a-f]{40}', reference):
+      return Reference(reference)
     remotes = git_remotes()
-    remote = remotes[-1] if remotes else None
-    if len(remotes) > 1:
-      click.secho(f"WARNING: Multiple remotes found, defaulting to {remote}", fg='yellow')
+    prefix, _, rest = reference.partition('/')
+    if rest and prefix in remotes:
+      remote, name = prefix, rest
+    else:
+      remote, name = ('origin' if 'origin' in remotes else remotes[-1] if remotes else None), reference
+      if remote and len(remotes) > 1:
+        from .ui import warning
+        warning(f"Several git remotes: qa uses {remote}.")
 
     if remote:
-      p = subprocess.run(
-        ["git", "ls-remote", remote, reference],
-        encoding='utf8',
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-      )
-      lines = p.stdout.strip().splitlines()
-      if lines:
-        return lines[0].split()[0]
+      refs = [f"refs/heads/{name}", f"refs/tags/{name}^{{}}", f"refs/tags/{name}"]
+      p = subprocess.run(["git", "ls-remote", remote, *refs], encoding='utf8', capture_output=True)
+      if p.returncode == 0:
+        found = {ref: hexsha for hexsha, _, ref in (line.partition('\t') for line in p.stdout.splitlines())}
+        if refs[0] in found:
+          return Reference(found[refs[0]], remote, name)
+        # `^{}`: the commit of an annotated tag
+        for ref in refs[1:]:
+          if ref in found:
+            return Reference(found[ref])
+      else:
+        known = _commit_of(f"refs/remotes/{remote}/{name}")
+        if known:
+          from .ui import warning
+          warning(f"Could not ask the git remote {remote} for {name}: qa uses its commit from your last `git fetch`, {known[:8]}.")
+          return Reference(known, remote, name)
+    # a short id, a branch that wasn't pushed, HEAD~2...
+    return Reference(_commit_of(name) or _commit_of(reference) or reference)
 
-    p = subprocess.run(
-        ["git", "show", "-s", f"--format=%H", reference],
-        encoding='utf8',
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    local_commit = p.stdout.strip()
-    if local_commit:
-      return local_commit
-    return reference
+
+def latest_commit(reference: str) -> str:
+    """The latest commit of a branch, tag or commit, as the git remote knows it now (find_reference)"""
+    return find_reference(reference).commit
+
+
+def is_shallow() -> bool:
+  """Whether the clone misses the history before some commits, like most CIs': git can't tell what is an ancestor of what"""
+  p = subprocess.run(["git", "rev-parse", "--git-path", "shallow"], encoding='utf8', capture_output=True)
+  return p.returncode == 0 and Path(p.stdout.strip()).exists()
+
+
+def merge_base(commit: str, reference: Reference) -> str | None:
+  """
+  The commit where `commit` left a branch: the latest commit both have. None when this clone can't tell: it's shallow, or
+  misses commits it can't fetch. Only fetches the branch's new commits, like `git fetch` does.
+  """
+  if is_shallow() or not _commit_of(commit):
+    return None
+  if not _commit_of(reference.commit):
+    if not reference.remote:
+      return None
+    # an older `origin/main` would give an older commit, after a merge of main in our branch
+    subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", reference.remote, f"refs/heads/{reference.branch}"], capture_output=True)
+    if not _commit_of(reference.commit):
+      return None
+  p = subprocess.run(["git", "merge-base", commit, reference.commit], encoding='utf8', capture_output=True)
+  return p.stdout.strip() or None if p.returncode == 0 else None
 
 
 def _safe_linux_to_windows(path: str) -> str:
@@ -92,7 +157,7 @@ def _safe_linux_to_windows(path: str) -> str:
   return linux_to_windows(path)
 
 
-def git_dirs(repo_root: Path) -> Tuple[Path, Path]:
+def git_dirs(repo_root: Path) -> tuple[Path, Path]:
   """
   Return the git directory (HEAD) and the common directory (refs/, packed-refs) of a checkout.
 
@@ -115,15 +180,14 @@ def git_dirs(repo_root: Path) -> Tuple[Path, Path]:
   return git_dir, common_dir
 
 
-def git_head(repo_root : Path) -> Tuple[str, str]:
-  """Return the git ref and sha for the HEAD"""
+def git_head(repo_root : Path) -> tuple[str, str]:
+  """The (branch, commit) of the HEAD. The branch is '' when the HEAD is detached, like in most CI checkouts"""
   git_dir, common_dir = git_dirs(repo_root)
   # branch names are UTF-8, whatever the locale
   with (git_dir / 'HEAD').open(encoding='utf-8') as f:
     head_data = f.read().strip()
   if not head_data.startswith('ref: refs/heads/'):
-    # detached HEAD
-    return head_data, head_data
+    return '', head_data
   commit_branch = head_data[16:]
 
   # We read the refs ourselves to avoid the overhead of calling git at import time
@@ -151,8 +215,7 @@ def git_head(repo_root : Path) -> Tuple[str, str]:
     ["git", "rev-parse", "--verify", "--quiet", "HEAD"],
     cwd=repo_root,
     encoding='utf8',
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
+    capture_output=True,
   )
   if p.returncode == 0 and p.stdout.strip():
     return commit_branch, p.stdout.strip()
@@ -171,7 +234,7 @@ class GitWrapperError(ValueError, AttributeError):
 
 
 # for backward compatibility only
-class _Repo(object):
+class _Repo:
   """Lazily wraps gitpython's Repo to avoid high import times and stay backward-compatible"""
   def __init__(self, repo_root):
     self.repo = None
@@ -196,7 +259,7 @@ class _Repo(object):
     return getattr(repo, name)
 
 # for backward compatibility only
-class _Commit(object):
+class _Commit:
   """Lazily wraps gitpython's Commit to avoid high import times and stay backward-compatible"""
   def __init__(self, repo, commit_id):
     self.commit = None
@@ -222,7 +285,7 @@ class _Commit(object):
     return getattr(commit, name)
 
 
-def default_branch(repo_root: Optional[Path], environ=os.environ) -> Optional[str]:
+def default_branch(repo_root: Path | None, environ=os.environ) -> str | None:
   """
   The repository's default branch: the CI's, else the branch the clone's origin points to. None when nothing says.
   Projects whose qaboard.yaml doesn't set project.reference_branch use it as their reference (backend/reference_branch.py).
@@ -246,3 +309,57 @@ def default_branch(repo_root: Optional[Path], environ=os.environ) -> Optional[st
     return None
   ref = p.stdout.decode('utf-8', errors='replace').strip() if p.returncode == 0 else ''
   return ref.split('/', 1)[1] if ref.startswith('origin/') else None
+
+
+# What `input_git_state` says of an input in the repository that its commit doesn't have as it is. The server keeps
+# only these (backend/backend/api/outputs.py update_run_data), the web app shows them (webapp/src/inputs/).
+INPUT_GIT_STATES = ('outside', 'ignored', 'untracked', 'modified')
+
+
+def input_git_state(path: Path, repo_root: Path, timeout: float = 10.0) -> str | None:
+  """
+  Whether a run can get its input back from its commit, for inputs whose database is relative (in the repository):
+  None when it can (committed, unchanged), or when we can't tell (no git, a timeout, a missing input: qa says it).
+  Else, of INPUT_GIT_STATES: 'outside' (not in the repository, e.g. `../data`), 'ignored' (.gitignore),
+  'untracked' (never committed, or added but not committed), 'modified' (changed since the commit). For a folder, the
+  first of these that one of its files is. QA-Board doesn't keep inputs: those runs can't be reproduced.
+  """
+  path, repo_root = Path(path), Path(repo_root)
+  try:
+    absolute, root = path.resolve(), repo_root.resolve()
+  except OSError:
+    return None
+  if not absolute.exists():
+    return None
+  if not absolute.is_relative_to(root):
+    return 'outside'
+  try:
+    status = subprocess.run(
+      ['git', 'status', '--porcelain', '--ignored=matching', '--untracked-files=all', '--', str(absolute)],
+      cwd=root, capture_output=True, timeout=timeout,
+    )
+  except (OSError, subprocess.TimeoutExpired):
+    return None
+  if status.returncode != 0:
+    return None
+  codes = {line[:2].decode(errors='replace') for line in status.stdout.splitlines() if line.strip()}
+  if '!!' in codes:
+    return 'ignored'
+  # `A `: added to the index, not committed: the commit doesn't have it either
+  if '??' in codes or any(code.startswith('A') for code in codes):
+    return 'untracked'
+  if codes:
+    return 'modified'
+  return None
+
+
+def input_git_warning(state: str, input_path: Path) -> str:
+  """What `qa run` says of a run whose input (in the repository) its commit doesn't have as it is"""
+  why = {
+    'outside': "isn't in the repository",
+    'ignored': "is ignored by git (.gitignore)",
+    'untracked': "isn't committed",
+    'modified': "has changes that aren't committed",
+  }[state]
+  return (f"The input {input_path} {why}: QA-Board doesn't keep inputs, so this run can't be reproduced from its commit. "
+          "Commit it, or keep your inputs in a database with an absolute path (inputs.database in qaboard.yaml).")

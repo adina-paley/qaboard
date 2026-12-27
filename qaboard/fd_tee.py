@@ -14,10 +14,11 @@ LSF, log.dask.txt...), a pipe read by a celery worker...: we don't need to know,
 - POSIX only. On Windows, subprocesses inherit the Win32 standard handles, not the C runtime's file descriptors.
 """
 import os
+import re
 import sys
 import threading
 from pathlib import Path
-from typing import BinaryIO, Dict, List, Optional, Tuple
+from typing import BinaryIO
 
 
 # How long we wait for the output still in the pipe when the block ends (a pipe holds 64kB at most). Background
@@ -44,7 +45,7 @@ def _same_file(fd1: int, fd2: int) -> bool:
   return (s1.st_dev, s1.st_ino, s1.st_rdev) == (s2.st_dev, s2.st_ino, s2.st_rdev)
 
 
-def _channel(original_fd: int) -> Tuple[int, int]:
+def _channel(original_fd: int) -> tuple[int, int]:
   """Returns (read end, write end) of what replaces original_fd: a pseudo-terminal if it was a terminal, else a pipe."""
   if os.isatty(original_fd):
     try:
@@ -68,6 +69,18 @@ def _channel(original_fd: int) -> Tuple[int, int]:
   return os.pipe()
 
 
+# ANSI colors and styles (SGR), and one that the end of what we read cut
+COLORS = re.compile(rb'\x1b\[[0-9;:]*m')
+CUT_COLOR = re.compile(rb'\x1b(\[[0-9;:]{0,64})?\Z')
+
+
+def _without_colors(data: bytes) -> tuple[bytes, bytes]:
+  """(data without its colors, its end if it may be the start of a color: to put before what is read next)"""
+  cut = CUT_COLOR.search(data)
+  end = cut.start() if cut else len(data)
+  return COLORS.sub(b'', data[:end]), data[end:]
+
+
 def _write_all(fd: int, data: bytes):
   view = memoryview(data)
   while view:
@@ -81,7 +94,7 @@ class _Log:
     self.lock = threading.Lock()
     self.users = users
     try:
-      self.file: Optional[BinaryIO] = open(path, 'ab', buffering=0)
+      self.file: BinaryIO | None = open(path, 'ab', buffering=0)
     except OSError: # e.g. full storage: users still see the output
       self.file = None
 
@@ -102,12 +115,13 @@ class _Log:
         self.file = None
 
 
-def _pump(read_fd: int, original_fd: Optional[int], log: _Log, whole_lines: bool):
+def _pump(read_fd: int, original_fd: int | None, log: _Log, whole_lines: bool, plain: bool = False):
   """
   Copies what comes out of read_fd to original_fd and the log, until every writer closed it. Owns and closes its file descriptors.
   `whole_lines`: when stdout and stderr have their own pipes, we write whole lines to the log (ending with \\n, or \\r for progress bars), else they could be mixed up.
+  `plain`: original_fd gets no colors, the log keeps them.
   """
-  pending = b''
+  pending = cut = b''
   try:
     while True:
       try:
@@ -120,7 +134,11 @@ def _pump(read_fd: int, original_fd: Optional[int], log: _Log, whole_lines: bool
         break
       if original_fd is not None:
         try:
-          _write_all(original_fd, data)
+          if plain:
+            copy, cut = _without_colors(cut + data)
+            _write_all(original_fd, copy)
+          else:
+            _write_all(original_fd, data)
         except OSError: # e.g. `qa run | head` stopped reading: we still save the log
           os.close(original_fd)
           original_fd = None
@@ -135,6 +153,11 @@ def _pump(read_fd: int, original_fd: Optional[int], log: _Log, whole_lines: bool
         data, pending = data[:end], data[end:]
       log.write(data)
   finally:
+    if cut and original_fd is not None:
+      try:
+        _write_all(original_fd, cut)
+      except OSError:
+        pass
     if pending:
       log.write(pending)
     log.release()
@@ -147,12 +170,16 @@ def _pump(read_fd: int, original_fd: Optional[int], log: _Log, whole_lines: bool
 
 
 class FdTee:
-  """Tees the file descriptors 1 and 2 to a log file, from start() to stop(). Used by utils.redirect_std_streams."""
-  def __init__(self, log_path: Path):
+  """
+  Tees the file descriptors 1 and 2 to a log file, from start() to stop(). Used by utils.redirect_std_streams.
+  `plain`: without colors where 1 or 2 isn't a terminal (terminal.PLAIN_OUTPUT). The log keeps them.
+  """
+  def __init__(self, log_path: Path, plain: bool = False):
     self.log_path = Path(log_path)
-    self.saved: Dict[int, int] = {}
-    self.threads: List[threading.Thread] = []
-    self.line_buffering: Dict[str, bool] = {}
+    self.plain = plain
+    self.saved: dict[int, int] = {}
+    self.threads: list[threading.Thread] = []
+    self.line_buffering: dict[str, bool] = {}
 
   def start(self):
     self._flush()
@@ -170,7 +197,7 @@ class FdTee:
           os.close(write_fd)
           raise
         try:
-          thread = threading.Thread(target=_pump, args=(read_fd, original_fd, log, len(groups) > 1), name=f'qa-log-{fds[0]}', daemon=True)
+          thread = threading.Thread(target=_pump, args=(read_fd, original_fd, log, len(groups) > 1, self.plain and not os.isatty(original_fd)), name=f'qa-log-{fds[0]}', daemon=True)
           thread.start()
           self.threads.append(thread)
           for fd in fds:
@@ -221,7 +248,7 @@ class FdTee:
         pass
 
   @staticmethod
-  def _faulthandler_to(fd: Optional[int]):
+  def _faulthandler_to(fd: int | None):
     """If enabled, faulthandler writes Python's tracebacks when the process crashes: no thread would copy them then, so they go straight where stderr did."""
     import faulthandler
     if not faulthandler.is_enabled():

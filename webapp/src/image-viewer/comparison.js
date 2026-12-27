@@ -29,6 +29,10 @@ const OSD_OPTIONS = {
   // we want to see the pixels
   imageSmoothingEnabled: false,
   smoothTileEdgesMinZoom: Infinity,
+  // PNG tiles go on whole pixels: OpenSeadragon clears a tile's place before it draws it, and at a fraction of a pixel
+  // it also clears a part of its neighbors' edges, which showed as thin lines across the images. It rounds the tiles to
+  // overlap, without gaps. 2: OpenSeadragon.SUBPIXEL_ROUNDING_OCCURRENCES.ALWAYS
+  subPixelRoundingForTransparency: 2,
   // to read the pixels, images from another origin need CORS headers
   crossOriginPolicy: 'Anonymous',
   ajaxWithCredentials: false,
@@ -39,6 +43,11 @@ const OSD_OPTIONS = {
   // large raw images can take a while to be tiled
   timeout: 120000,
 };
+
+// Phones and tablets: images fill their width, they'd trap the page's scroll. There, one finger scrolls the page and
+// two fingers move and zoom the images (OpenSeadragon's cooperative gestures, like maps embedded in pages)
+export const touchFirst = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+  && window.matchMedia('(hover: none) and (pointer: coarse)').matches;
 
 const same_aspect = (a, b) => !!a?.width && !!b?.width && Math.abs(a.height / a.width - b.height / b.width) < 1e-3;
 // The viewport shows the whole image, as large as it fits
@@ -150,10 +159,18 @@ export class Comparison {
 
   // --- Viewers ---
 
+  // On touch screens, one finger scrolls the page and two move the images (touchFirst); not in full screen, where
+  // there's no page to scroll
+  cooperative = false;
+  setCooperativeGestures(enabled) {
+    this.cooperative = enabled;
+    for (const viewer of Object.values(this.viewers)) viewer?.setCooperativeGestures?.(enabled);
+  }
+
   attach(name, element) {
     if (this.viewers[name]?.element === element) return;
     this.detach(name);
-    const viewer = OpenSeadragon({ ...OSD_OPTIONS, element });
+    const viewer = OpenSeadragon({ ...OSD_OPTIONS, cooperativeGestures: this.cooperative, element });
     this.viewers[name] = viewer;
     viewer.addHandler('viewport-change', () => this.onViewportChange(name));
     // The whole image stays in view when the pane resizes, e.g. once the image's proportions are known, or when the
@@ -171,6 +188,11 @@ export class Comparison {
     // Users lead with gestures, not by moving the mouse over another pane: it would stop the zoom of the other halfway
     for (const event of ['canvas-press', 'canvas-scroll', 'canvas-pinch', 'canvas-drag'])
       viewer.addHandler(event, () => this.lead(name));
+    // On touch screens, one finger scrolls the page: say two move the image, but not to people scrolling past it whole
+    viewer.addHandler('canvas-cooperative-gesture', event => {
+      if (showsWholeImage(viewport)) event.preventDefaultAction = true;
+      else event.message = 'Use two fingers to move the image';
+    });
     viewer.addHandler('canvas-click', event => {
       if (event.quick) this.onClick?.(name, event.originalEvent);
     });
@@ -587,6 +609,18 @@ export class Comparison {
     return () => tracker.destroy();
   }
 
+  // The wheel over an element above a pane (e.g. the regions being edited) zooms like over the image: scroll is +1 to
+  // zoom in, -1 to zoom out, at the pointer
+  zoomAt(pane, clientX, clientY, scroll, element = null) {
+    const name = this.geometry(pane);
+    const viewer = this.viewers[name];
+    if (!viewer) return;
+    this.lead(name);
+    const point = this.pointAt(pane, clientX, clientY, element);
+    viewer.viewport.zoomBy(viewer.zoomPerScroll ** scroll, point ?? undefined);
+    viewer.viewport.applyConstraints();
+  }
+
   unhover() {
     this.hovered = null;
     if (this.pointer?.pinned) return;
@@ -653,6 +687,14 @@ export class Comparison {
     const iy = Math.floor(y);
     if (ix < 0 || iy < 0 || ix >= entry.width || iy >= entry.height) return null;
     return { x: ix, y: iy };
+  }
+
+  // The point of an image (in its pixels, fractional) at a viewport point, inside it or not
+  imageCoordinates(name, point) {
+    const item = this.images[name]?.item;
+    if (!item || !point) return null;
+    const { x, y } = item.viewportToImageCoordinates(point.x, point.y, true);
+    return { x, y };
   }
 
   // The displayed color at a viewport point: [r, g, b, a], or null

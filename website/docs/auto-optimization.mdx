@@ -14,14 +14,14 @@ see [Find the best parameters automatically](/docs/user-guide/automated-tuning).
 
 On the detector, the int8 model still lost AP on small objects against fp32, after a better calibration. An
 automated tuning searched the quantization and post-processing settings, 20 evaluations on the two slices where
-quantization hurts most, and the **Tuning Analysis** view showed what it found and which settings mattered:
+quantization hurts most, and the **Tuning analysis** view showed what it found and which settings mattered:
 
 <Shot
   id="tuning/analysis"
-  caption="The Tuning Analysis of an automated tuning: how it went and what to do next, the best parameters within the ranges searched, and the convergence."
+  caption="The Tuning analysis of an automated tuning: how it went and what to do next, the best parameters within the ranges searched, and the convergence."
 />
 
-## Run an automated tuning {#qa-optimize}
+## Run an automated tuning {/* #qa-optimize */}
 1. **Describe the search in a YAML file**: how many evaluations, the parameters and their ranges, and the
    objective, built from your metrics. The detector's:
 
@@ -40,9 +40,9 @@ quantization hurts most, and the **Tuning Analysis** view showed what it found a
    as the CI does.
 
 3. **Look at the results.** On the commit page, select the experiment's batch, `tune-int8`, then the
-   **Tuning Analysis** view. The batch holds the runs of the best iteration so far.
+   **Tuning analysis** view. The batch holds the runs of the best iteration so far.
 
-From the web app, **Search automatically** in **Run Tests / Tuning** writes the same file with a guided form, and
+From the web app, **Search automatically** in **Run tests / tuning** writes the same file with a guided form, and
 starts `qa optimize` on the commit's code:
 
 <Shot
@@ -50,7 +50,12 @@ starts `qa optimize` on the commit's code:
   caption="Automated tuning from the web app: the parameters to tune, the metrics to improve and the budget, with a summary that says when it's ready."
 />
 
-## The configuration {#configuration}
+It runs, like [`qa optimize --commit`](/docs/tuning-from-the-webapp#from-the-command-line) from a terminal, where the
+web app's batches run: with the server's runner, or on your [agent](/docs/tuning-from-the-webapp#agents) when the
+server can't reach your compute. An agent saves the search in QA-Board as it goes: starting the same tuning again
+continues it, whichever agent takes it.
+
+## The configuration {/* #configuration */}
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -69,7 +74,7 @@ starts `qa optimize` on the commit's code:
 above `high`, a metric without a better direction, a setting it doesn't know. The web app checks it the same way as
 you type.
 
-## The search space {#search-space}
+## The search space {/* #search-space */}
 `search_space` lists the parameters. Each is one of:
 
 ```yaml title="qa/tune.yaml"
@@ -95,7 +100,7 @@ search_space:
 `prior: log-uniform` needs a `low` above 0. Categories are numbers, strings or booleans. A parameter is either tuned
 or in `preset_params`, not both.
 
-## The objective {#objective}
+## The objective {/* #objective */}
 `objective` lists the metrics to optimize, any your runs return, and which way is better for each:
 
 ```yaml title="qa/tune.yaml"
@@ -108,7 +113,7 @@ objective:
 ```
 
 `qa optimize` minimizes the objective. For each metric, it computes a loss on each run, reduces the losses over the
-batch's runs, divides by the number of runs, and adds the results, each multiplied by its `weight`. Failed runs are
+batch's runs (by default, their mean), and adds the results, each multiplied by its `weight`. Failed runs are
 left out.
 
 | Key | Default | Meaning |
@@ -116,13 +121,13 @@ left out.
 | `goal` | | `max` (higher is better) or `min` (lower is better). `ap_small: max` is short for `ap_small: {goal: max}`. |
 | `weight` | `1` | How much the metric counts, a positive number. |
 | `loss` | `identity` | The loss of one run: `identity` (the metric's value), `shift` (minus its target), `relative` (minus its target, divided by its target). Prefix `relu_` to only count values worse than the target (`relu_shift`, with an optional `margin`), or `square_` to square it. |
-| `reduce` | `sum` | How runs' losses combine: `sum` (their mean, once divided by the number of runs), `relu` (the sum, if it's positive), or `l1`, `l2` (norms). |
+| `reduce` | `sum` | How runs' losses combine: `sum` (their mean, once divided by the number of runs), `max` (the [worst run](#worst-run)'s), `relu` (the mean, if it's positive), or `l1`, `l2` (norms, divided by the number of runs). |
 | `target` | | The value `shift` and `relative` losses compare to. |
 
 Without a `goal`, `qa optimize` uses what your code says where it computes the metric
 (`qaboard.Metric(value, smaller_is_better=...)` or `define_metric`, see
 [declaring metrics](/docs/computing-quantitative-metrics#declaring-metrics)), else the `smaller_is_better` of your
-[metrics file](/docs/computing-quantitative-metrics#declaring-metrics-in-a-metrics-file). Your code declares metrics
+[metrics file](/docs/metrics-file#declaring-metrics). Your code declares metrics
 when it runs: `qa optimize` asks QA-Board again after the first evaluation. When nothing says which way is better, it
 stops and says what to write: before the first evaluation if it can tell, else after it.
 
@@ -139,13 +144,44 @@ objective:
     batch: default   # the reference's batch
 ```
 
-### Best trade-offs {#pareto}
+### The worst run, and limits {/* #worst-run */}
+A mean hides one bad run among many good ones. With `reduce: max`, the metric's loss is the worst run's: here, the
+search looks for the parameters whose fastest landing is the slowest.
+
+```yaml title="qa/tune.yaml"
+objective:
+  impact_speed:
+    goal: min
+    reduce: max      # the worst landing, not the average one
+```
+
+With `goal: max`, the worst run is the one with the lowest value.
+
+To optimize a metric while every run stays under a limit on another one, make the limit expensive: `relu_shift` costs
+nothing up to the `target`, then `weight` for each unit the worst run is over it.
+
+```yaml title="qa/tune.yaml"
+objective:
+  fuel_kg: min
+  impact_speed:
+    goal: min
+    loss: relu_shift
+    target: 6        # m/s
+    reduce: max
+    weight: 1000     # 1 m/s too fast costs as much as 1000 kg of fuel per landing
+```
+
+It's a cost, not a guarantee: when no parameters respect the limit, the best ones are over it. Check the metric in
+**Tuning analysis**. It doesn't work with `pareto: true`, which optimizes each metric on its own. Failed runs are left
+out, so a run that crashes doesn't count as the worst.
+
+### Best trade-offs {/* #pareto */}
 With `pareto: true` and two or three metrics, each metric's loss is its own objective: there are no weights to
 choose. The search keeps the *Pareto front*, the evaluations that can't improve on one metric without losing on
-another, and **Tuning Analysis** shows them so you pick one. The batch keeps the runs of the evaluation with the
+another, and **Tuning analysis** shows them so you pick one. The batch keeps the runs of the evaluation with the
 lowest sum of the losses. With early stopping, an evaluation that changes the front counts as an improvement.
 
-## The solver {#solver}
+## The solver {/* #solver */}
 ```yaml title="qa/tune.yaml"
 solver:
   sampler: tpe           # auto (default), gp, tpe or random
@@ -161,9 +197,9 @@ solver:
 | `random` | Random parameters: a baseline to compare with. |
 
 With the same configuration and seed, and evaluations one at a time, a search tries the same parameters as long as
-the metrics are the same. **Tuning Analysis** says which sampler a search used.
+the metrics are the same. **Tuning analysis** says which sampler a search used.
 
-## Resume {#resume}
+## Resume {/* #resume */}
 `qa optimize` saves the search after each evaluation, in *optuna-journal.log* in the experiment's batch directory, or
 where `--checkpoint` says. It's a file Optuna writes to be safe on shared storage, where SQLite's locks aren't.
 Running the same experiment again continues it:
@@ -175,22 +211,23 @@ Running the same experiment again continues it:
 - Evaluations that were running when the search stopped are left out, and the budget runs new ones instead.
 
 The web app starts each automated tuning with `--checkpoint` in the batch's directory, and **Continue the search…**
-in **Tuning Analysis** fills the form to continue one.
+in **Tuning analysis** fills the form to continue one.
 
 <details>
 <summary>What qa optimize saves, for scripts and integrations</summary>
 
-- **One run per evaluation** in the experiment's batch, with the output type `optim_iteration`: its parameters as
-  tuning parameters, and as metrics its `iteration`, its `objective` (missing if the evaluation failed) and the
-  objective's metrics, averaged over the evaluation's runs. The web app leaves them out of the tables.
+- **One run per evaluation** in the experiment's batch, with the output type `optim_iteration`. Its tuning parameters are
+  the evaluation's parameters. Its metrics are its `iteration`, its `objective` (missing if the evaluation failed) and
+  the objective's metrics, averaged over the evaluation's runs. The web app leaves these runs out of the tables.
 - **The runs of the best iteration**, moved into the experiment's batch. Those of the other iterations are deleted:
   their parameters and metrics stay in the evaluation's run. Failed iterations' runs are kept, with their logs.
-- **The batch's data**: `optimization: true`, `iterations` (the budget), `iteration` (the latest reported),
-  `best_iter`, `best_params`, `best_metrics`, `optimization_status` (`running`, `done`, `stopped_early`, `failed` or
-  `interrupted`), `optimization_config` (the search space, the objective, the sampler and the whole configuration),
-  `importances` (how much each parameter explains the objective, from 0 to 1, once 8 evaluations succeeded, with 2
-  parameters or more), `pareto_front`,
-  `evaluations_completed` and `evaluations_failed`.
+- **The batch's data**:
+  - `optimization: true`, and `optimization_status`: `running`, `done`, `stopped_early`, `failed` or `interrupted`;
+  - `optimization_config`: the search space, the objective, the sampler and the whole configuration;
+  - `iterations` (the budget), `iteration` (the latest reported), `evaluations_completed` and `evaluations_failed`;
+  - `best_iter`, `best_params`, `best_metrics` and `pareto_front`;
+  - `importances`: how much each parameter explains the objective, from 0 to 1, once 8 evaluations succeeded, with 2
+    parameters or more.
 - During the search, `qa` sets `QA_OPTIM_DIR` to the experiment's batch directory, for files that concern the whole
   search.
 
@@ -199,7 +236,7 @@ batches up to the one reported.
 
 </details>
 
-## From scikit-optimize {#scikit-optimize}
+## From scikit-optimize {/* #scikit-optimize */}
 `qa optimize` used to search with [scikit-optimize](https://github.com/scikit-optimize/scikit-optimize), which is no
 longer maintained. `search_space`, `objective`, `preset_params`, `evaluations`, `parallel_sampling` and
 `keep_all_best_iters` work as before. The `solver` section changed, and `qa optimize` stops with what to write
@@ -214,7 +251,7 @@ instead when it finds an old setting:
 | `acq_func`, `acq_optimizer`, `xi`, `kappa`... | Removed: the samplers choose. |
 
 A checkpoint scikit-optimize saved (`--checkpoint something.pkl`) can't be continued: with a `.pkl` path, the search
-is saved next to it (*something.optuna.log*), from the start. **Tuning Analysis** draws the convergence itself:
+is saved next to it (*something.optuna.log*), from the start. **Tuning analysis** draws the convergence itself:
 there is no *plot_convergence.png* anymore.
 
 To try parameters you choose yourself, a grid or a sample, see

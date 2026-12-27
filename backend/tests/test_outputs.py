@@ -23,7 +23,7 @@ def outputs_api(monkeypatch):
   monkeypatch.setattr(module, "check_storage_path", lambda path: path)
   module.CiCommit.get_or_create.return_value.project.latest_output_datetime = None
   module.CiCommit.get_or_create.return_value.latest_output_datetime = None
-  output = SimpleNamespace(data={}, deleted=False, is_failed=True, is_pending=False, is_running=False, metrics={"psnr": 30})
+  output = SimpleNamespace(data={}, deleted=False, is_failed=True, is_pending=False, is_running=False, missed=None, metrics={"psnr": 30})
   output.to_dict = lambda: {"is_failed": output.is_failed, "is_pending": output.is_pending, "is_running": output.is_running}
   # Output.set_status, without the dates (integration_tests/test_activity.py tests them)
   output.set_status = lambda is_pending, is_running, **kwargs: output.__dict__.update(is_pending=bool(is_pending or is_running), is_running=bool(is_running))
@@ -98,7 +98,7 @@ def test_the_web_app_cannot_change_what_only_the_server_sets(outputs_api, dummy_
   from flask import g
   import backend.api.auth as auth
   auth.is_authorized_user.return_value = True
-  output = SimpleNamespace(id=7, data={"submitted_by": {"user_name": "alice"}}, metrics={}, batch=MagicMock(), to_dict=lambda: {},
+  output = SimpleNamespace(id=7, data={"submitted_by": {"user_name": "alice"}}, metrics={}, missed=None, batch=MagicMock(), to_dict=lambda: {},
                            is_failed=False, is_pending=False, is_running=False, test_input=None, configurations=[], platform=None, extra_parameters={})
   outputs_api.Output.query.filter.return_value.one.return_value = output
   audit = MagicMock()
@@ -134,7 +134,21 @@ def test_unknown_outputs(outputs_api, dummy_app, method, call):
   outputs_api.Output.query.filter.return_value.one.side_effect = outputs_api.NoResultFound
   with dummy_app.test_request_context("/api/v1/output/7/", method=method, json={}):
     response, status = call(outputs_api)
-  assert status == 404 and response.get_json() == {"error": "Cannot find output 7"}
+  assert status == 404 and response.get_json() == {"error": "There is no run 7, or you can't see it.", "reason": "not_found"}
+
+
+def test_a_run_says_where_it_is(outputs_api, dummy_app):
+  # from a run's id alone, agents find its batch, commit and the reference's run (qaboard/mcp_server.py)
+  import backend.api.auth as auth
+  auth.is_authorized_user.return_value = True
+  output = outputs_api.test_output
+  output.batch = SimpleNamespace(id=3, public_id=None, label="nightly", ci_commit=SimpleNamespace(project_id="group/repo", hexsha="abc123"))
+  outputs_api.Output.query.filter.return_value.one.side_effect = None
+  outputs_api.Output.query.filter.return_value.one.return_value = output
+  with dummy_app.test_request_context("/api/v1/output/7"):
+    data = outputs_api.get_output(7).get_json()
+  assert data["project"] == "group/repo" and data["commit_id"] == "abc123" and data["batch_label"] == "nightly" and data["batch_id"] == 3
+  assert data["is_failed"] is True
 
 
 def test_pending_outputs_cant_be_deleted(outputs_api, dummy_app, monkeypatch):
@@ -160,13 +174,14 @@ def added_metrics_env(outputs_api, monkeypatch):
   monkeypatch.setattr(auth.ingest_access, "return_value", (ALICE, None))
   monkeypatch.setattr(auth.is_authorized_user, "return_value", True)
   monkeypatch.setattr(outputs_api, "save_metrics_definitions", MagicMock())
-  output = SimpleNamespace(id=7, data={}, metrics={"psnr": 30, "is_failed": False}, is_pending=False, is_running=False, is_failed=False, deleted=False,
+  output = SimpleNamespace(id=7, data={}, metrics={"psnr": 30, "is_failed": False}, is_pending=False, is_running=False, is_failed=False, missed=None, deleted=False,
                            batch=MagicMock(), output_dir=Path("/storage/project/output/7"))
   output.batch.ci_commit.project_id = "group/project"
   output.batch.ci_commit.branch = "main"
   output.batch.ci_commit.project.data = {"qatools_config": {"project": {"reference_branch": "main"}}}
   output.to_dict = lambda: {"metrics": output.metrics, "data": output.data}
   outputs_api.Output.query.filter.return_value.with_for_update.return_value.one.return_value = output
+  outputs_api.Output.query.filter.return_value.with_for_update.return_value.populate_existing.return_value.one.return_value = output
   outputs_api.Output.query.filter.return_value.one.return_value = output
   return output
 
@@ -226,7 +241,7 @@ def test_added_metrics_need_a_token_and_the_project(outputs_api, dummy_app, adde
   monkeypatch.setattr(auth.ingest_access, "return_value", (ALICE, None))
   monkeypatch.setattr(auth.is_authorized_user, "return_value", False)
   response, status = add_metrics(outputs_api, dummy_app, {"metrics": {"x": 1}})
-  assert status == 403
+  assert status == 404 and response.get_json()["reason"] == "not_found"
   outputs_api.Output.query.filter.return_value.with_for_update.return_value.one.side_effect = outputs_api.NoResultFound
   response, status = add_metrics(outputs_api, dummy_app, {"metrics": {"x": 1}})
   assert status == 404
@@ -471,6 +486,50 @@ def test_an_older_qa_lists_the_earlier_attempts_logs_without_their_runners(outpu
   assert output.data["attempt_logs"] == [1, 2] and "attempt_log_files" not in output.data
 
 
+def test_a_run_forgets_the_files_an_earlier_end_missed(outputs_api, dummy_app):
+  """files_missing: how many files a run couldn't send, until it starts again, or ends with all of them"""
+  output = outputs_api.test_output
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"files_missing": 3})
+  assert output.data["files_missing"] == 3
+  # what doesn't say (qa sync --input, an older qa) keeps it
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"storage": 5})
+  assert output.data["files_missing"] == 3
+  # `qa sync` sent the rest
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"files_missing": None})
+  assert "files_missing" not in output.data
+  # done again: also by an older qa, which only says it when files are missing
+  for starts in ({"is_pending": True}, {"is_pending": True, "is_running": True, "keep_previous": True, "data": {"job_options": {}}}):
+    notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"files_missing": 3})
+    notify(outputs_api, dummy_app, **starts)
+    assert "files_missing" not in output.data
+  for wrong in ("3", -1, 0, {"n": 1}):
+    notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"files_missing": wrong})
+    assert "files_missing" not in output.data
+
+
+def test_a_run_started_without_a_collection_forgets_the_one_of_before(outputs_api, dummy_app):
+  """qa sends nulls when it starts a run of a plain input (qaboard/payloads.py): redone, it isn't a collection's run anymore"""
+  output = outputs_api.test_output
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"collection": "night@2", "collection_version": 2, "collection_id": 7})
+  assert (output.data["collection"], output.data["collection_version"], output.data["collection_id"]) == ("night@2", 2, 7)
+  # what doesn't say (qa sync, an older qa) keeps it
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"storage": 5})
+  assert output.data["collection"] == "night@2"
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"collection": None, "collection_version": None, "collection_id": None})
+  assert not {"collection", "collection_version", "collection_id"} & set(output.data)
+
+
+def test_runs_say_which_artifacts_they_ran_from(outputs_api, dummy_app):
+  """A hash (qaboard/commit_artifacts.py folder_hash), null from a checkout"""
+  output = outputs_api.test_output
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"artifacts": "a" * 64})
+  assert output.data["artifacts"] == "a" * 64
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"artifacts": {"not": "a hash"}})
+  assert output.data["artifacts"] == "a" * 64
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"artifacts": None})
+  assert "artifacts" not in output.data
+
+
 def test_progress_keeps_the_metrics_scripts_added(outputs_api, dummy_app, running_run):
   output = running_run
   output.data["added_metrics"] = {"sharpness": {"value": 0.4, "at": "2026-11-02T10:00:00+00:00"}, "loss": {"value": 3, "at": "2026-11-02T10:00:00+00:00"}}
@@ -511,13 +570,61 @@ def test_progress_needs_access_to_the_project(outputs_api, dummy_app, running_ru
   assert status == 403 and running_run.metrics == {}
   monkeypatch.setattr(auth.ingest_access, "return_value", (ALICE, None))
   monkeypatch.setattr(auth.is_authorized_user, "return_value", False)
+  # the same answer as runs that don't exist
   _, status = report_progress(outputs_api, dummy_app, {"metrics": {"x": 1}})
-  assert status == 403
+  assert status == 404
   # refused callers take no lock on the run
   outputs_api.Output.query.filter.return_value.with_for_update.assert_not_called()
   outputs_api.Output.query.filter.return_value.one.side_effect = outputs_api.NoResultFound
   _, status = report_progress(outputs_api, dummy_app, {"metrics": {"x": 1}})
   assert status == 404
+
+
+def test_runs_record_which_projects_used_their_input(outputs_api, dummy_app, monkeypatch):
+  # for the project's Inputs tab (backend/input_catalog.py): new runs count, updates of a run don't
+  record = MagicMock(return_value=True)
+  monkeypatch.setattr(outputs_api, "record_run_in_savepoint", record)
+  outputs_api.TestInput.get_or_create.return_value.id = 12
+  outputs_api.CiCommit.get_or_create.return_value.project_id = "group/project"
+  commits = outputs_api.db_session.commit.call_count
+  notify(outputs_api, dummy_app, is_pending=True)
+  assert record.call_args.args == (outputs_api.db_session, 12, "group/project") and record.call_args.kwargs == {"new_output": True}
+  # saved with the run: one commit
+  assert outputs_api.db_session.commit.call_count == commits + 1
+  # the updates of the run (running, done): no UPDATE
+  outputs_api.test_output.id = 7
+  notify(outputs_api, dummy_app, is_pending=False)
+  assert record.call_count == 1
+
+
+def test_runs_are_saved_even_if_their_input_cannot_be_recorded(outputs_api, dummy_app, monkeypatch):
+  # e.g. before the migration that adds input_projects: the savepoint is undone, not the run
+  from backend import input_catalog
+  monkeypatch.setattr(input_catalog, "record_run", MagicMock(side_effect=RuntimeError("relation input_projects does not exist")))
+  session = outputs_api.db_session
+  rollbacks, commits, savepoints = session.rollback.call_count, session.commit.call_count, session.begin_nested.call_count
+  response = post(outputs_api, dummy_app, is_pending=False, metrics={"psnr": 30})
+  assert response.status_code == 200 and response.get_json()["is_failed"] is False
+  assert session.begin_nested.call_count == savepoints + 1
+  # the savepoint's context manager rolled it back: the run's transaction goes on, and is committed once
+  assert session.begin_nested.return_value.__exit__.call_args.args[0] is RuntimeError
+  assert (session.rollback.call_count, session.commit.call_count) == (rollbacks, commits + 1)
+
+
+def test_record_run_in_savepoint():
+  from backend import input_catalog
+  session = MagicMock()
+  calls = []
+  session.flush.side_effect = lambda: calls.append('flush')
+  session.begin_nested.side_effect = lambda: calls.append('savepoint') or MagicMock()
+  with pytest.MonkeyPatch.context() as m:
+    m.setattr(input_catalog, "record_run", lambda *args, **kwargs: calls.append(('record', args, kwargs)))
+    assert input_catalog.record_run_in_savepoint(session, 3, "p", new_output=True) is True
+  # flushed outside the savepoint: the run's own errors stay the caller's
+  assert calls == ['flush', 'savepoint', ('record', (3, "p"), {"new_output": True, "now": None})]
+  session.flush.side_effect = RuntimeError("the run can't be saved")
+  with pytest.raises(RuntimeError):
+    input_catalog.record_run_in_savepoint(session, 3, "p")
 
 
 LOCAL_CHANGES = {
@@ -566,3 +673,31 @@ def test_clients_cant_say_their_patch_is_allowed(outputs_api, dummy_app, monkeyp
   monkeypatch.setattr(local_changes, "setting", lambda key: "summary" if key == "runs.local_changes" else None)
   post(outputs_api, dummy_app, data={"local_changes": {**LOCAL_CHANGES, "level": "off"}})
   assert outputs_api.test_output.data["local_changes"]["patch"] == {"bytes": 10, "omitted": "level"}
+
+
+def test_a_runs_input_metadata_is_written_when_it_changes(outputs_api, dummy_app, monkeypatch):
+  """Runs send their input's metadata every time: written (and the Inputs page's cached facets told) only when it changes"""
+  test_input = SimpleNamespace(id=1, data={"metadata": {"iso": 100}}, file_missing_since=None)
+  outputs_api.TestInput.get_or_create.return_value = test_input
+  written, told = [], []
+  monkeypatch.setattr(outputs_api, "flag_modified", lambda instance, key: written.append(key) if instance is test_input else None)
+  monkeypatch.setattr(outputs_api, "input_metadata_changed_in", told.append)
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, input_metadata={"iso": 100})
+  assert (written, told) == ([], [])
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, input_metadata={"iso": 800})
+  assert test_input.data == {"metadata": {"iso": 800}} and written == ["data"] and len(told) == 1
+  # nothing sent: nothing changes
+  notify(outputs_api, dummy_app, is_pending=False, metrics={})
+  assert test_input.data == {"metadata": {"iso": 800}} and len(told) == 1
+
+
+def test_runs_say_when_their_commit_lacks_their_input(outputs_api, dummy_app):
+  """qa says it of inputs in the repository (qaboard/git.py input_git_state): null when committed, it forgets the state of before"""
+  output = outputs_api.test_output
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"input_git": "untracked"})
+  assert output.data["input_git"] == "untracked"
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"input_git": None})
+  assert "input_git" not in output.data
+  # only what qa says
+  notify(outputs_api, dummy_app, is_pending=False, metrics={}, data={"input_git": "<script>"})
+  assert "input_git" not in output.data

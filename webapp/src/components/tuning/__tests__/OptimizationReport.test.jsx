@@ -1,5 +1,5 @@
 /**
- * The Tuning Analysis view of an automated tuning. The batches come from webapp/e2e/fixtures/make_tuning.py.
+ * The Tuning analysis view of an automated tuning. The batches come from webapp/e2e/fixtures/make_tuning.py.
  * Run with: cd webapp && npm test -- OptimizationReport
  */
 import { screen, fireEvent, within } from '@testing-library/react';
@@ -38,10 +38,11 @@ const as_page_batch = label => {
   };
 };
 
-const show = (label, { data = {}, metrics = available_metrics } = {}) => {
+const show = (label, { data = {}, metrics = available_metrics, ci_inputs } = {}) => {
   const batch = as_page_batch(label);
+  const ci = { label: 'default', outputs: Object.fromEntries((ci_inputs ?? []).map((test_input_path, id) => [id, { id, test_input_path, data: { batch: 'ci' } }])) };
   return renderWithProviders(<HistoryRouter history={history}>
-    <TuningAnalysis batch={{ ...batch, data: { ...batch.data, ...data } }} project="kitefin/detector" commit_id="c0ffee" selected_metrics={['map']} available_metrics={metrics}/>
+    <TuningAnalysis batch={{ ...batch, data: { ...batch.data, ...data } }} project="kitefin/detector" commit={ci_inputs && { batches: { default: ci } }} commit_id="c0ffee" selected_metrics={['map']} available_metrics={metrics}/>
   </HistoryRouter>);
 };
 
@@ -51,6 +52,18 @@ describe('OptimizationReport', () => {
     parallel.length = 0;
     usePrefsStore.setState({ tuning: {} });
     history.replace('/kitefin/detector/commit/c0ffee?selected_views=optimization');
+  });
+
+  it("says which of the CI's tests the search didn't try", () => {
+    const tried = [...new Set(Object.values(as_page_batch('tune-int8').outputs).filter(o => o.output_type !== 'optim_iteration').map(o => o.test_input_path))];
+    expect(tried.length).toBeGreaterThan(0);
+    const { unmount } = show('tune-int8', { ci_inputs: tried });
+    expect(screen.queryByTestId('insight-untried_tests')).toBeNull();
+    unmount();
+    show('tune-int8', { ci_inputs: [...tried, 'streets/night.jpg'] });
+    expect(screen.getByTestId('insight-untried_tests')).toHaveTextContent('Not tried on 1 test of your CI');
+    fireEvent.click(screen.getByTestId('run-best-on-ci'));
+    expect(usePrefsStore.getState().tuning['kitefin/detector'].selected_group).toBe('ci');
   });
 
   it('says how the search went, and what to do next', () => {
@@ -71,14 +84,15 @@ describe('OptimizationReport', () => {
     expect(within(table).queryByText('100')).toBeNull();
   });
 
-  it('runs the best parameters from Run Tests / Tuning', () => {
+  it('runs the best parameters from Run tests / tuning', () => {
     show('tune-int8');
     fireEvent.click(screen.getByTestId('run-best'));
     const form = usePrefsStore.getState().tuning['kitefin/detector'];
     expect(form.search_type).toBe('grid');
     expect(form.experiment_name).toBe('tune-int8-best');
     const best = batches['tune-int8'].data.best_params;
-    expect(JSON.parse(form.parameter_search)).toEqual(best);
+    // one value each: the table shows a row per parameter
+    expect(JSON.parse(form.parameter_search)).toEqual(Object.fromEntries(Object.entries(best).map(([key, value]) => [key, [value]])));
     expect(new URLSearchParams(history.location.search).get('selected_views')).toBe('tuning');
   });
 

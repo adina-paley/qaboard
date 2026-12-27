@@ -1,5 +1,6 @@
 """`qaboard-admin`, administration from the server's shell"""
 import datetime
+from backend import clock
 
 import pytest
 from click.testing import CliRunner
@@ -147,6 +148,8 @@ def test_revoke_tokens(logged_in, make_client):
   for event in revoked:
     assert event.actor_kind == 'system' and event.actor_label == 'qaboard-admin' and event.actor_user_id is None
     assert event.meta == {"user": "alice", "reason": "qaboard-admin"}
+  everything, = events('token.revoke_all')
+  assert everything.actor_label == 'qaboard-admin' and everything.meta == {"revoked": 2, "reason": "qaboard-admin"}
   assert "Revoked 0 tokens of alice." in run('revoke-tokens', 'alice').output
   result = run('revoke-tokens', 'nobody')
   assert result.exit_code == 1 and "No user 'nobody'" in result.output
@@ -155,7 +158,7 @@ def test_revoke_tokens(logged_in, make_client):
 def test_purge_audit(make_user):
   from backend.database import db_session
   from backend.models import AuditEvent
-  now = datetime.datetime.utcnow()
+  now = clock.utcnow()
   db_session.add(AuditEvent(actor_kind='system', actor_label='test', action='test.old', created_at=now - datetime.timedelta(days=3)))
   db_session.add(AuditEvent(actor_kind='system', actor_label='test', action='test.recent', created_at=now - datetime.timedelta(hours=1)))
   db_session.commit()
@@ -169,7 +172,7 @@ def test_purge_audit_default_retention():
   """By default, audit.retention_days (730)"""
   from backend.database import db_session
   from backend.models import AuditEvent
-  now = datetime.datetime.utcnow()
+  now = clock.utcnow()
   db_session.add(AuditEvent(actor_kind='system', action='test.ancient', created_at=now - datetime.timedelta(days=800)))
   db_session.add(AuditEvent(actor_kind='system', action='test.old', created_at=now - datetime.timedelta(days=400)))
   db_session.commit()

@@ -50,7 +50,7 @@ export const runOrigins = outputs => {
   return { batches: [...batches].sort(), databases: [...databases].sort(), same_input: inputs.size === 1 && outputs.length > 1 };
 };
 
-// The runs shown on the page, provided by the commit page. Elsewhere, e.g. in History, runs come from one batch:
+// The runs shown on the page, provided by the commit page. Elsewhere, e.g. on Trends, runs come from one batch:
 // "auto" shows nothing.
 export const RunOriginsContext = createContext(null);
 
@@ -59,7 +59,7 @@ export const RunOriginsContext = createContext(null);
 export const useRunOriginsValue = outputs => {
   const origins = runOrigins(outputs);
   const key = JSON.stringify(origins);
-  // oxlint-disable-next-line react-hooks/exhaustive-deps
+  // oxlint-disable-next-line react-hooks/exhaustive-deps, react/memo-dependencies -- by their value
   return useMemo(() => ({ ...origins, database_labels: databaseLabels(origins.databases) }), [key]);
 };
 
@@ -100,17 +100,22 @@ export const runLabel = (output, { parts, input = true }) => [...parts.map(part 
 
 /**
  * A run's name, after its batch and database when they help tell runs apart. Hover it for what we know about the run,
- * and its History when `commit` has a branch. With hundreds of runs, the menus are only created on hover.
+ * and its Trends when `commit` has a branch. With hundreds of runs, the menus are only created on hover.
  * `className`: on the hover target, e.g. to truncate the name with CSS.
+ * `keep_end`: without enough room, the name loses its start (its folders), not its end, which tells runs apart.
  */
-export const RunName = ({ output, project, commit, type, className, style, hover = true }) => {
+export const RunName = ({ output, project, commit, type, className, style, hover = true, keep_end = false }) => {
   const { parts, input } = useRunNameShown(output);
   // without the input, the batch or database is the name: not muted. Hovering it shows the input.
-  const name = <span className={['run-name', className].filter(Boolean).join(' ')} style={style}>
+  const text = <>
     {parts.map((part, idx) => <span key={part.kind} className={`run-origin run-origin-${part.kind}${input ? ` ${Classes.TEXT_MUTED}` : ''}`} title={input ? part.title : undefined}>
       {part.text}{(input || idx < parts.length - 1) && <span aria-hidden="true"> › </span>}
     </span>)}
     {input && runName(output)}
+  </>;
+  // browsers put the "…" at the start of right-to-left lines: the line is, not the name
+  const name = <span className={['run-name', keep_end && 'run-name-keep-end', className].filter(Boolean).join(' ')} style={style}>
+    {keep_end ? <bdi dir="ltr">{text}</bdi> : text}
   </span>;
   if (!hover) return name;
   return <LazyHoverPopover

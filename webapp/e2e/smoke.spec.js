@@ -6,7 +6,8 @@ const commit = {
   id: 'abc123', hexsha: 'abc123', project_id: project, branch: 'master',
   committer_name: 'Alice', message: 'Hello world',
   authored_datetime: '2026-09-01T10:00:00Z', committed_datetime: '2026-09-01T10:00:00Z',
-  latest_output_datetime: '2026-09-01T10:00:00Z',
+  // no runs yet (with runs, then without batches, it's a commit whose batches were deleted)
+  latest_output_datetime: null,
   batches: {}, data: {}, parents: [],
 };
 
@@ -28,6 +29,8 @@ test.beforeEach(async ({ page }, testInfo) => {
   testInfo.errors_seen = [];
   page.on('console', msg => msg.type() === 'error' && testInfo.errors_seen.push(msg.text()));
   page.on('pageerror', error => testInfo.errors_seen.push(error.message));
+  // The icons the code names come with it (webapp/blueprintIcons.js): an icon that needs the loader shows late
+  page.on('request', request => /blueprint-icons-loader/.test(request.url()) && testInfo.errors_seen.push(`an icon loaded after the page showed: ${request.url()}`));
   await page.route('**/api/**', route => {
     const { pathname } = new URL(route.request().url());
     const key = Object.keys(api).sort((a, b) => b.length - a.length).find(k => pathname.startsWith(k));
@@ -45,7 +48,8 @@ const pages = [
   { name: 'projects list', path: '/', text: 'projects' },
   { name: 'commits list', path: `/${project}/commits`, text: 'Hello world' },
   { name: 'commit results', path: `/${project}/commit/abc123`, text: 'No results for this commit yet' },
-  { name: 'history dashboard', path: `/${project}/history/master`, text: 'Performance over time' },
+  { name: 'trends', path: `/${project}/trends/master`, text: 'Performance over time' },
+  { name: 'trends, by its old name', path: `/${project}/history/master`, text: 'Performance over time' },
 ];
 
 for (const { name, path, text } of pages) {
@@ -58,10 +62,10 @@ for (const { name, path, text } of pages) {
   });
 }
 
-// A page that crashes, here on a commit whose batches aren't an object, shows an error page instead of a blank app,
+// A page that crashes, here on a commit whose batch's label isn't a string, shows an error page instead of a blank app,
 // and the app works again on the next page
 test('crashes are caught, and users get back', async ({ page }, testInfo) => {
-  await page.route(url => /^\/api\/v1\/commit\/?$/.test(url.pathname), route => route.fulfill({ json: { ...commit, batches: 'not an object' } }));
+  await page.route(url => /^\/api\/v1\/commit\/?$/.test(url.pathname), route => route.fulfill({ json: { ...commit, batches: { default: { id: 1, label: 42, outputs: {}, data: {} } } } }));
   await page.goto(`/${project}/commit/abc123?token=secret`);
   await expect(page.getByRole('heading', { name: 'This page crashed' })).toBeVisible();
   // without Sentry, users report it themselves, without the URL's secrets
@@ -73,7 +77,7 @@ test('crashes are caught, and users get back', async ({ page }, testInfo) => {
   await expect(page.getByPlaceholder('Filter projects...')).toBeVisible();
   // React logs the errors that boundaries catch
   // (#520: React rendered again synchronously before the boundary caught it)
-  testInfo.errors_seen = testInfo.errors_seen.filter(message => !/reading 'match'|React error #520|able to recover/.test(message));
+  testInfo.errors_seen = testInfo.errors_seen.filter(message => !/reading 'match'|\.match is not a function|React error #520|able to recover/.test(message));
 });
 
 // Explore: groups, subprojects, quiet ones, and the sparklines, at phone width too
@@ -137,7 +141,10 @@ test('home', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Running now' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Needs attention' })).toBeVisible();
-    await expect(page.getByRole('link', { name: 'denoise' })).toBeVisible();
+    // rows lead with the commit's message, the batch's name next to it
+    const recent_batches = page.getByRole('list', { name: 'Your recent batches' });
+    await expect(recent_batches.getByRole('link', { name: 'Hello world' })).toHaveAttribute('href', /batch=denoise/);
+    await expect(recent_batches.getByText('denoise', { exact: true })).toBeVisible();
     await expect(page.getByRole('list', { name: 'Your projects' }).getByRole('link', { name: project })).toBeVisible();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow, `width ${width}`).toBeLessThanOrEqual(0);
@@ -210,40 +217,47 @@ test('switch to a branch seen in a previous session', async ({ page }) => {
   await expect(page.getByRole('heading', { name: /crashed/ })).toHaveCount(0);
 });
 
-// The History page has the project's navigation too, and the sidebar navigates without reloading the app
-test('history page navigation', async ({ page }) => {
+// The Trends page has the project's navigation too, and the sidebar navigates without reloading the app
+test('trends page navigation', async ({ page }) => {
   // the "What's new" dialog would cover the sidebar
   await page.addInitScript(() => localStorage.setItem('qaboard.release-notes.last-seen', '9999-12-31'));
   await page.goto(`/${project}/commits/master`);
   await expect(page.getByText('Hello world').first()).toBeVisible();
   await page.evaluate(() => { window.not_reloaded = true; });
-  await page.getByRole('menuitem', { name: 'History', exact: true }).click();
-  await expect(page).toHaveURL(new RegExp(`/${project}/history/master`));
+  const nav = page.getByRole('navigation', { name: 'Navigation' });
+  await nav.getByRole('link', { name: 'Trends', exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`/${project}/trends/master`));
   await expect(page.getByText('Performance over time')).toBeVisible();
-  // a link to the git host, with a submenu of other links
-  await expect(page.getByRole('menuitem', { name: 'Code' }).locator('a').first()).toHaveAttribute('target', '_blank');
-  await expect(page.getByRole('menuitem', { name: 'Milestones' })).toBeVisible();
+  // a link to the git host, and a caret that shows other links
+  await expect(nav.getByRole('link', { name: 'Code' })).toHaveAttribute('target', '_blank');
+  await expect(nav.getByRole('button', { name: 'More links to the code' })).toHaveAttribute('aria-expanded', 'false');
+  await expect(nav.getByRole('button', { name: 'Milestones' })).toBeVisible();
   // back to the branch's commits
-  await page.getByRole('menuitem', { name: 'master', exact: true }).click();
+  await nav.getByRole('link', { name: 'master', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/${project}/commits/master`));
   await expect(page.getByText('Hello world').first()).toBeVisible();
   expect(await page.evaluate(() => window.not_reloaded)).toBe(true);
   await page.waitForLoadState('networkidle');
 });
 
-// The sidebar's submenus open next to it, in view: not off-screen on its left, nor cut off by it
-test('sidebar submenus open in view', async ({ page }) => {
+// The sidebar's entries with pages show them next to it on click, in view: not off-screen on its left, nor cut off by
+// it. They're disclosure buttons: plain links in a list, that the keyboard reaches next
+test('sidebar panels open in view', async ({ page }) => {
   // the "What's new" dialog would cover the page
   await page.addInitScript(() => localStorage.setItem('qaboard.release-notes.last-seen', '9999-12-31'));
-  // a small laptop's window: the sidebar scrolls
-  await page.setViewportSize({ width: 1024, height: 640 });
+  // a small laptop's window: the sidebar scrolls (narrower, it starts collapsed: see below)
+  await page.setViewportSize({ width: 1280, height: 640 });
   await page.goto(`/${project}/commit/abc123`);
   const nav = page.getByRole('navigation', { name: 'Navigation' });
   const viewport = page.viewportSize();
-  const expect_submenu_in_view = async (item, link_name) => {
-    await item.hover();
-    const submenu = page.getByRole('menu').filter({ has: page.getByRole('menuitem', { name: link_name }) });
+  const expect_submenu_in_view = async (button, link_name) => {
+    await expect(button).toHaveAttribute('aria-expanded', 'false');
+    await button.click();
+    await expect(button).toHaveAttribute('aria-expanded', 'true');
+    const submenu = nav.locator('.qa-nav-panel').filter({ has: page.getByRole('link', { name: link_name }) });
     await expect(submenu).toBeVisible();
+    // the entry, with its link and caret
+    const item = button.locator('xpath=ancestor::li[1]');
     const item_box = await item.boundingBox();
     const box = await submenu.boundingBox();
     expect(box.x).toBeGreaterThanOrEqual(item_box.x + item_box.width - 1);
@@ -251,7 +265,7 @@ test('sidebar submenus open in view', async ({ page }) => {
     expect(box.y).toBeGreaterThanOrEqual(0);
     expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
     // toBeVisible ignores what the sidebar clips: each link must be what's under the mouse
-    for (const link of await submenu.getByRole('menuitem').all()) {
+    for (const link of await submenu.getByRole('link').all()) {
       await expect(link).toBeVisible();
       const hit = await link.evaluate(el => {
         const { x, y, width, height } = el.getBoundingClientRect();
@@ -259,21 +273,117 @@ test('sidebar submenus open in view', async ({ page }) => {
       });
       expect(hit, `"${await link.textContent()}" can be seen and clicked`).toBe(true);
     }
-    // and closes soon once the mouse leaves
-    await page.mouse.move(viewport.width - 10, viewport.height / 2);
-    await expect(submenu).toBeHidden({ timeout: 1000 });
+    // the keyboard goes from the button into the panel, Escape goes back and closes it
+    await button.focus();
+    await page.keyboard.press('Tab');
+    await expect(submenu.locator(':focus')).toHaveCount(1);
+    await page.keyboard.press('Escape');
+    await expect(submenu).toBeHidden();
+    await expect(button).toBeFocused();
+    await expect(button).toHaveAttribute('aria-expanded', 'false');
+    // Enter and Space open it too, a click outside closes it
+    await page.keyboard.press('Enter');
+    await expect(submenu).toBeVisible();
+    await page.mouse.click(viewport.width - 10, viewport.height / 2);
+    await expect(submenu).toBeHidden();
+    await button.focus();
+    await page.keyboard.press(' ');
+    await expect(submenu).toBeVisible();
+    await page.keyboard.press(' ');
+    await expect(submenu).toBeHidden();
   };
   // links to the commit on the git host
-  await expect_submenu_in_view(nav.getByRole('menuitem', { name: 'Code' }), 'Repository');
-  await expect_submenu_in_view(nav.getByRole('menuitem', { name: 'Integrations' }), /learn how to link/);
+  await expect_submenu_in_view(nav.getByRole('button', { name: 'More links to the code' }), 'Repository');
+  await expect_submenu_in_view(nav.getByRole('button', { name: 'Integrations' }), /Learn how to add links/);
   // collapsed to icons, the items keep their names
-  await nav.getByRole('menuitem', { name: 'Collapse the sidebar' }).click();
-  await expect(nav.getByRole('menuitem', { name: 'Expand the sidebar' })).toBeVisible();
-  for (const name of ['Metrics', 'Visualizations', 'Artifacts & Configs', 'Integrations', 'Tuning Analysis'])
-    await expect(nav.getByRole('menuitem', { name, exact: true })).toBeVisible();
-  expect(await nav.ariaSnapshot()).not.toMatch(/- menuitem:?\s*$/m);
-  await expect_submenu_in_view(nav.getByRole('menuitem', { name: 'Code', exact: true }), 'Repository');
+  await nav.getByRole('button', { name: 'Collapse the sidebar' }).click();
+  await expect(nav.getByRole('button', { name: 'Expand the sidebar' })).toBeVisible();
+  for (const name of ['Visualizations', 'Output files', 'Tuning analysis'])
+    await expect(nav.getByRole('link', { name, exact: true })).toBeVisible();
+  // the entries with pages: their icon shows them
+  for (const name of ['Metrics', 'Integrations', 'Code'])
+    await expect(nav.getByRole('button', { name, exact: true })).toBeVisible();
+  expect(await nav.ariaSnapshot()).not.toMatch(/- (link|button):?\s*$/m);
+  await expect_submenu_in_view(nav.getByRole('button', { name: 'Code', exact: true }), 'Repository');
   await page.waitForLoadState('networkidle');
+});
+
+// On narrow windows the sidebar is collapsed from the first paint, before the app runs (index.html): pages don't jump
+test('the sidebar starts collapsed on narrow windows, before the app runs', async ({ page }) => {
+  // the app's code doesn't run: only index.html's
+  await page.route(/\.js(\?|$)/, route => route.fulfill({ contentType: 'text/javascript', body: '' }));
+  for (const [width, page_leaves] of [[1000, '48px'], [1280, '']]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/${project}/commits`);
+    const sider_width = await page.evaluate(() => document.documentElement.style.getPropertyValue('--qa-sider-width'));
+    expect(sider_width, `${width}px`).toBe(page_leaves);
+  }
+});
+
+// Phones: project pages fit the screen, their bars on one row; drawers and dialogs too
+test('phones: project pages, their bars, drawers and dialogs fit the screen', async ({ page }, testInfo) => {
+  await page.addInitScript(() => localStorage.setItem('qaboard.release-notes.last-seen', '9999-12-31'));
+  const with_runs = { ...commit, branch: 'feature/a-rather-long-branch-name', batches: { default: { id: 1, label: 'default', valid_outputs: 9, pending_outputs: 6, running_outputs: 0, failed_outputs: 3, aggregated_metrics: {}, outputs: {}, data: {} } } };
+  await page.route(url => /^\/api\/v1\/(commit|commits)\/?$/.test(url.pathname), route => route.fulfill({ json: /commits/.test(route.request().url()) ? [with_runs] : with_runs }));
+  const fits = async (what, width) => {
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(overflow, `${what} at ${width}px`).toBeLessThanOrEqual(0);
+  };
+  for (const width of [390, 360]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/${project}/commits`);
+    await expect(page.getByText('Hello world').first()).toBeVisible();
+    await fits('commits list', width);
+    // the bar's dates, refresh and search are all in view, the search an icon that takes the bar once focused
+    const bar = page.locator('.bp6-navbar').first();
+    expect(await bar.evaluate(element => element.scrollWidth - element.clientWidth), `commits bar at ${width}px`).toBeLessThanOrEqual(0);
+    const search = page.getByPlaceholder(/Search, or go to/);
+    await search.click();
+    expect((await search.boundingBox()).width, `focused search at ${width}px`).toBeGreaterThan(width / 2);
+    // focused, the search starts where the bar's content does and ends in the screen: nothing of the dates peeks out
+    const search_box = await search.boundingBox();
+    expect(search_box.x + search_box.width, `focused search at ${width}px`).toBeLessThanOrEqual(width);
+    await expect(page.locator('.bp6-navbar .bp6-navbar-group').first()).toHaveCSS('visibility', 'hidden');
+    await page.keyboard.press('Escape');
+
+    await page.goto(`/${project}/commit/abc123`);
+    await expect(page.getByRole('region', { name: 'What we compare' })).toBeVisible();
+    await fits('commit page', width);
+    // a row's filter takes the row once focused, without the help's tooltip, and stays in the screen
+    const filter = page.getByRole('textbox', { name: 'Filter runs', exact: true });
+    await filter.click();
+    const filter_box = await filter.boundingBox();
+    expect(filter_box.width, `focused filter at ${width}px`).toBeGreaterThan(width / 2);
+    expect(filter_box.x + filter_box.width, `focused filter at ${width}px`).toBeLessThanOrEqual(width);
+    await expect(page.getByRole('button', { name: 'How to filter runs' }).first()).toBeHidden();
+    await fits('commit page, filter focused', width);
+    await page.keyboard.press('Escape');
+    await page.locator('body').click({ position: { x: 5, y: 400 } });
+    // the header's rows end in the screen
+    for (const row of await page.locator('.qa-comparison-header .qa-row').all()) {
+      const box = await row.boundingBox();
+      expect(box.x + box.width, `a header row at ${width}px`).toBeLessThanOrEqual(width + 1);
+      for (const actions of await row.locator('.qa-row-actions').all()) {
+        const end = await actions.boundingBox();
+        expect(end.x + end.width, `a row's menus at ${width}px`).toBeLessThanOrEqual(width + 1);
+      }
+    }
+
+    await page.goto(`/${project}/trends/master`);
+    await expect(page.getByText('Performance over time').first()).toBeVisible();
+    await fits('trends', width);
+
+    await page.evaluate(() => { window.location.hash = '#whats-new'; });
+    const drawer = page.locator('.bp6-drawer').filter({ hasText: "What's new" });
+    // once it has slid in
+    await expect(drawer).toHaveClass(/overlay-enter-done/);
+    const box = await drawer.boundingBox();
+    expect(box.x, `What's new at ${width}px`).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width, `What's new at ${width}px`).toBeLessThanOrEqual(width + 1);
+  }
+  await page.waitForLoadState('networkidle');
+  // the release notes' older highlights name their icons in data: they load when the panel opens
+  testInfo.errors_seen = testInfo.errors_seen.filter(error => !error.includes('blueprint-icons-loader'));
 });
 
 // Committers' avatars often can't be found or loaded
@@ -308,6 +418,33 @@ test('compact commit list', async ({ page }) => {
   await page.waitForLoadState('networkidle');
 });
 
+// A commit with all the results' tags at once: they wrap in their column, and never cover the date
+test('compact commit rows with many results tags', async ({ page }) => {
+  const batch = (label, counts) => ({ label, valid_outputs: 0, pending_outputs: 0, running_outputs: 0, failed_outputs: 0, aggregated_metrics: {}, ...counts });
+  const busy = { ...commit, branch: 'feature/a-rather-long-branch-name', committer_name: 'Alice Longname-Smith', batches: {
+    default: batch('default', { valid_outputs: 120, pending_outputs: 30, running_outputs: 12, failed_outputs: 7 }),
+    nightly: batch('nightly', { valid_outputs: 4 }),
+    tuning: batch('tuning', { valid_outputs: 2 }),
+  } };
+  // the "What's new" dialog would cover the page
+  await page.addInitScript(() => localStorage.setItem('qaboard.release-notes.last-seen', '9999-12-31'));
+  await page.route('**/api/v1/commits**', route => route.fulfill({ json: [busy] }));
+  for (const width of [1400, 1250, 1150, 1100, 1050, 950, 800, 700]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/${project}/commits`);
+    await page.getByRole('radio', { name: 'Compact' }).click();
+    const row = page.getByRole('listitem').filter({ hasText: 'Hello world' });
+    await expect(row.getByText('7 failed', { exact: true })).toBeVisible();
+    const date = row.locator('.compact-date');
+    const right_of_date = (await date.isVisible()) ? (await date.boundingBox()).x + (await date.boundingBox()).width : 0;
+    for (const text of ['18 pending', '12 running', '7 failed', '+2 batches', '120 runs']) {
+      const box = await row.getByText(text, { exact: true }).boundingBox();
+      expect(box.x, `"${text}" at ${width}px`).toBeGreaterThanOrEqual(right_of_date);
+    }
+  }
+  await page.waitForLoadState('networkidle');
+});
+
 // The app's own pages, not projects: settings, admin, approving a CLI sign-in
 const token = {
   id: 1, name: 'ci-bot', kind: 'personal', prefix: 'qab_pat_Xk3f', scopes: ['read', 'ingest'], projects: [],
@@ -339,9 +476,18 @@ const user_management_api = {
     gate_updated: { at: '2026-09-01T10:00:00Z', by: 'alice' },
     reference: {
       exists: true, branch: 'master', has_config: true, has_gate: true, error: null, reference: 'master', batches: ['default'],
-      rules: [{ metric: 'psnr', kind: 'max_regression', limit: 0.01, aggregate: 'median' }],
+      rules: [{ metric: 'psnr', kind: 'max_regression', limit: 0.01, unit: '%', aggregate: 'median' }],
       max_failed_runs: 0, require_bit_accuracy: false,
     },
+  },
+  '/api/v1/project/metrics': {
+    project, branch: 'master', total: 2,
+    batch: { label: 'default', commit: 'a'.repeat(40), message: 'Faster decoder', branch: 'master', authored_datetime: '2026-09-01T10:00:00', is_reference: true, runs: 12, more_runs: false },
+    metrics: [
+      { metric: 'psnr', kind: 'number', runs: 12, aggregation: 'median', value: 31.2, definition: { label: 'PSNR', suffix: ' dB', smaller_is_better: false } },
+      { metric: 'latency_p99', kind: 'number', runs: 12, aggregation: 'median', value: 8, definition: null },
+    ],
+    default_key: { source: 'automatic', metrics: ['psnr'] },
   },
   '/api/v1/directory': { users: [{ id: 2, user_name: 'bob', full_name: 'Bob' }], groups: [{ id: 7, name: 'camera-team' }] },
   '/api/v1/admin/groups': { groups: [{ id: 7, name: 'camera-team', description: 'Camera algorithms', member_count: 4, rule_count: 1 }] },
@@ -371,8 +517,9 @@ test.describe('user management pages', () => {
   test('admin: users', async ({ page }) => {
     await page.goto('/admin');
     await expect(page.getByText('Anyone can save runs')).toBeVisible();
-    await page.getByRole('tab', { name: 'Users' }).click();
+    await page.getByRole('navigation', { name: 'Admin' }).getByRole('link', { name: 'Users' }).click();
     await expect(page).toHaveURL(/\/admin\/users$/);
+    await expect(page.getByRole('navigation', { name: 'Admin' }).getByRole('link', { name: 'Users' })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('link', { name: 'Alice' })).toBeVisible();
     await page.waitForLoadState('networkidle');
   });
@@ -381,7 +528,7 @@ test.describe('user management pages', () => {
     await page.goto(`/${project}/access`);
     await expect(page.getByRole('table', { name: 'Members' }).getByText('camera-team')).toBeVisible();
     // Access is one of the project's Admin pages: the sidebar highlights Admin, the page's tabs say which one
-    await expect(page.getByRole('navigation', { name: 'Navigation' }).getByRole('menuitem', { name: /^Admin/ }).locator('a')).toHaveClass(/active/);
+    await expect(page.getByRole('navigation', { name: 'Navigation' }).getByRole('link', { name: /^Admin/ })).toHaveClass(/active/);
     await expect(page.getByRole('navigation', { name: 'Project admin' }).getByRole('link', { name: 'Access' })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByText('I run the benchmarks.')).toBeVisible();
     await page.getByRole('button', { name: 'Add member' }).click();
@@ -392,25 +539,34 @@ test.describe('user management pages', () => {
 
   test('project quality gate', async ({ page }) => {
     await page.goto(`/${project}/access`);
-    // from the sidebar's Admin menu
-    await page.getByRole('navigation', { name: 'Navigation' }).getByRole('menuitem', { name: /^Admin/ }).hover();
-    await page.getByRole('menuitem', { name: 'Quality gate' }).click();
+    // from the sidebar's Admin pages
+    const nav = page.getByRole('navigation', { name: 'Navigation' });
+    await nav.getByRole('button', { name: 'Admin pages' }).click();
+    await nav.getByRole('link', { name: 'Quality' }).click();
     await expect(page).toHaveURL(new RegExp(`/${project}/admin/gate$`));
-    await expect(page.getByRole('navigation', { name: 'Project admin' }).getByRole('link', { name: 'Quality gate' })).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('navigation', { name: 'Project admin' }).getByRole('link', { name: 'Quality' })).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('table', { name: 'Rules in qaboard.yaml' }).getByText('median may get worse by at most')).toBeVisible();
+    // what the project measures, the metrics owners star come first
+    const metrics = page.getByRole('table', { name: 'Metrics' });
+    await expect(metrics.getByRole('row', { name: /PSNR/ })).toContainText('31.2 dB');
+    await metrics.getByRole('button', { name: 'Key metric: latency_p99' }).click();
+    await expect(metrics.getByRole('row').nth(1)).toContainText('latency_p99');
+    await expect(page.getByRole('button', { name: 'Save the metrics' })).toBeEnabled();
     // owners edit the project rules
     const rule = page.getByRole('group', { name: 'Rule 1' });
     await expect(rule.getByLabel('Metric')).toHaveValue('latency_p99');
-    await expect(page.getByRole('button', { name: 'Save' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeDisabled();
     await rule.getByLabel('Limit').fill('20%');
-    await expect(page.getByRole('button', { name: 'Save' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Save', exact: true })).toBeEnabled();
     await page.waitForLoadState('networkidle');
   });
 
   test('admin: groups and roles on all projects', async ({ page }) => {
     await page.goto('/admin/groups');
     await expect(page.getByRole('link', { name: 'camera-team' })).toBeVisible();
-    await page.getByRole('tab', { name: 'Overview' }).click();
+    await page.getByRole('navigation', { name: 'Admin' }).getByRole('link', { name: 'Overview' }).click();
+    await page.getByRole('tab', { name: /Roles on all projects/ }).click();
+    await expect(page).toHaveURL(/\/admin\/overview\/roles$/);
     await expect(page.getByRole('table', { name: 'Roles on all projects' }).getByText('qa')).toBeVisible();
     await page.waitForLoadState('networkidle');
   });
@@ -439,7 +595,7 @@ test.describe('user management pages', () => {
         { id: 'sso', type: 'oidc', kind: 'redirect', name: 'Company SSO', recommended: true, start_url: '/api/v1/auth/oidc/sso/start?next=%2Fsettings' },
         { id: 'local', type: 'local', kind: 'password', name: 'QA-Board account', recommended: false, start_url: null },
       ],
-      password_form: true, local_signup: false, auto_redirect: false,
+      password_form: true, local_signup: false, auto_redirect: false, password_reset: 'email', min_password_length: 8,
     } }));
     await page.goto('/settings');
     await expect(page).toHaveURL(/\/login\?next=%2Fsettings$/);
@@ -448,5 +604,8 @@ test.describe('user management pages', () => {
     await expect(form.getByRole('textbox', { name: 'User name' })).toBeVisible();
     await expect(form.getByLabel('Password', { exact: true })).toBeVisible();
     await expect(form.getByRole('button', { name: 'Sign in' })).toBeVisible();
+    // local accounts that forgot their password get a link by email
+    await page.getByRole('button', { name: 'Forgot your password?' }).click();
+    await expect(page.getByRole('form', { name: 'Reset your password' }).getByLabel('User name or email')).toBeVisible();
   });
 });

@@ -40,7 +40,7 @@ shot('ci/step-summary', {
   login: null,
   url: d => `data:text/html;base64,${Buffer.from(summaryPage(gateSummary(d, 'cache-shared', 'batch-overflow-fix'))).toString('base64')}`,
   alt: 'The quality gate\'s summary in a CI job: "Quality gate: fail", the commit against its reference with a link to '
-    + 'the Metrics Diff, and a table of the checks: p99 dozens of times the reference\'s for a 10% limit, FAIL; '
+    + 'the Metrics diff, and a table of the checks: p99 dozens of times the reference\'s for a 10% limit, FAIL; '
     + 'throughput and failed runs pass.',
   caption: 'In GitHub Actions, qa gate adds its verdict and table to the job\'s summary.',
   viewport: { width: 960, height: 600 },
@@ -89,9 +89,9 @@ function commentPage(markdown: string): string {
 shot('ci/pr-comment', {
   project: SL,
   login: null,
-  url: d => `data:text/html;base64,${Buffer.from(commentPage(gateComment(d, 'cache-shared', 'batch-overflow-fix'))).toString('base64')}`,
+  url: d => `data:text/html;charset=utf-8;base64,${Buffer.from(commentPage(gateComment(d, 'cache-shared', 'batch-overflow-fix'))).toString('base64')}`,
   alt: 'A pull request comment titled "Quality gate: fail" on the shared cache\'s branch: the commit against main with a '
-    + 'link to the Metrics Diff, and a table of the checks: p99\'s median many times the reference\'s for a 10% limit, '
+    + 'link to the Metrics diff, and a table of the checks: p99\'s median many times the reference\'s for a 10% limit, '
     + 'FAIL; throughput and failed runs pass.',
   caption: 'With --post-comment, qa gate posts its table on the pull request and updates it on each push.',
   viewport: { width: 960, height: 600 },

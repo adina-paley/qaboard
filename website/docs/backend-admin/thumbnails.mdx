@@ -1,0 +1,106 @@
+---
+id: thumbnails
+sidebar_label: Thumbnails
+title: Thumbnails of inputs
+description: "Show thumbnails of inputs in formats only your site reads, like raw sensor files, with a thumbnail decoder: a small Python function."
+---
+The [Inputs page](/docs/user-guide/inputs-and-collections) shows thumbnails of the inputs. Out of the box, QA-Board
+makes them for the image formats Pillow reads, for videos, and for [folder inputs](/docs/user-guide/inputs-and-collections#folders)
+from a few of their images. For other formats, like raw sensor files,
+install a **thumbnail decoder**: a Python function, in a package installed with the backend, that reads your format.
+
+## Write a decoder
+It gets the input's absolute path and the size wanted, and returns a Pillow image, or `None` when it doesn't read
+that file:
+
+```python title="my_site/thumbnails.py"
+from PIL import Image
+
+def thumbnail(path, size):
+  if not path.endswith(".raw"):
+    return None                      # the next decoder tries
+  pixels = read_my_raw(path)         # e.g. a numpy array, demosaiced and tone-mapped to 8 bits
+  image = Image.fromarray(pixels)    # can be bigger than size: QA-Board downscales it
+  image.info["qaboard_size"] = (width, height)   # the raw's own size, as shown: annotations are in its pixels
+  return image
+```
+
+**Say the image's size** in `image.info["qaboard_size"]`, `(width, height)`: the full image's, as it's shown (rotated
+if your format has an orientation), not the size of the image you return. People draw
+[annotations](/docs/user-guide/annotations) on the preview, and QA-Board saves them in the input's own pixels: without
+the size, they can't draw on inputs only your decoder reads. `qaboard.thumbnails.from_pixels` sets it for you.
+
+Declare it with an entry point, in the `qaboard.thumbnails` group, in your [site package](/docs/installation#with-your-organizations-site-package)
+or any package installed in the backend's image:
+
+```toml title="pyproject.toml"
+[project.entry-points."qaboard.thumbnails"]
+raw = "my_site.thumbnails:thumbnail"
+```
+
+Restart the backend. Several decoders can be installed: they're tried in turn, then Pillow, then video frames.
+
+Runs use the same decoders for the [previews they send](#previews-sent-by-runs) of inputs the server doesn't read, so
+install the package where runs run too, and import only what is there. `qaboard.thumbnails.from_pixels` turns a
+reader's pixel values, raw sensor data included, into the image to return.
+
+<details>
+<summary>How QA-Board calls it</summary>
+
+- Thumbnails are made once, at most 1024 pixels on their longest side: when the web app first shows them, or in the
+  background for inputs added with `qa inputs add`. They're kept in the backend's data volume
+  (`QABOARD_THUMBNAILS_DIR`, by default `/var/qaboard/thumbnails`), up to 10 GB (`QABOARD_THUMBNAILS_MAX_GB`), the least
+  recently used removed first. A new version of the file, or a new decoder, makes them again. Files no decoder reads
+  are remembered for a day.
+- A decoder that raises (out of memory, a corrupt file) doesn't mean "no preview for this format": the thumbnail is
+  tried again alone, then shows *Preview failed* with the error, and is tried again 15 minutes later. The backend's
+  logs have the error. Only admins see these above the grid.
+- Make it fast: the Inputs page asks for dozens at once. Read a downscaled version of the file if your format allows.
+- Each backend replica decodes 4 thumbnails at a time (`QABOARD_THUMBNAIL_DECODES`), whatever its number of
+  processes. The others wait, and the web app asks again for those that waited over 5 seconds. Files of 64 MB or more
+  (`QABOARD_THUMBNAIL_BIG_FILE_MB`), like 200-megapixel raw images, are decoded one at a time per process: a few at
+  once can take gigabytes of memory.
+- Without a writable folder (or with `QABOARD_THUMBNAILS_DIR=off`), thumbnails up to 256 pixels are cached in Redis for a day instead: give Redis a `maxmemory` with `maxmemory-policy allkeys-lru`. Bigger ones are made each time.
+- Raising is fine: the next decoder tries, the error is logged, and if no decoder makes the thumbnail the web app
+  says it failed, not that the format has no preview. Return `None` for files that aren't your format.
+- Only files users can read are decoded: the same check as for runs' files.
+- The input's size is recorded when its thumbnail is decoded: from Pillow's header for the formats it reads (EXIF
+  orientation applied), the frame size for videos, `image.info["qaboard_size"]` for your decoders. For inputs decoded
+  before, QA-Board reads the header when someone opens the input's annotations (once per file version when the header
+  doesn't say it); for formats only your decoder reads, it decodes the viewer's preview once more to learn it.
+- Thumbnails are shown as the photos are (EXIF orientation applied). Upgrading to this version makes each thumbnail
+  once more, as the cache's keys changed: the old files are pruned with the others.
+</details>
+
+## Previews sent by runs {/* #previews-sent-by-runs */}
+The server makes thumbnails of the files it reads. It can't read the others: inputs in a project's repository, or in a
+storage only the machines that run see. For these, it asks runs for a preview when they start, and `qa` sends a small
+image. `qa` makes it with your decoders above when they're installed there, else with Pillow
+([what users see](/docs/user-guide/inputs-and-collections#previews-sent-by-runs)).
+
+- Previews need a token that can send results to the project, whatever `ingest.auth` says.
+- The server decodes what it gets (JPEG, PNG or WebP, at most 2 MB) and encodes it again: it never serves bytes a
+  client chose.
+- They are kept per project, with the thumbnails (`QABOARD_THUMBNAILS_DIR`, under `QABOARD_THUMBNAILS_MAX_GB`): the
+  least recently shown are removed first, and asked again by the next run of their input. A project's previews are
+  shown to those who read the project.
+- Turn them off in **Admin → Settings → Storage and performance** (`inputs.previews`, `QABOARD_INPUT_PREVIEWS`).
+
+## Files that come with inputs {/* #sidecars */}
+The input viewer lists the files that come with an input, and scripts get them (`item.sidecars`): by default
+`<stem>.metadata.yaml` and `<stem>.yaml` next to it. Add your formats' with `QABOARD_INPUT_SIDECARS`: patterns
+relative to the input's folder, by the input's suffix (`"*"` for all, replacing the default), with `{stem}` (the
+input's name without its suffix) and `{name}`:
+
+```bash
+QABOARD_INPUT_SIDECARS='{".raw": ["{stem}.imgprops", "{stem}/{stem}.cde", "{stem}.bmp"]}'
+```
+
+The viewer shows the images among them (PNG, JPEG, BMP, WebP...) next to the input: users switch between them.
+
+Set it in the backend's environment, and in your [site package](/docs/installation#with-your-organizations-site-package)'s
+defaults for `qa` and scripts. Prefer exact names: each costs one check, while a glob (`{stem}.*`) lists the folder.
+
+Inputs [in a bucket](/docs/inputs-in-buckets) follow the same rules: `qa` downloads their sidecars with them, from
+the database's folder only. Rules for files outside `<stem>.*` next to the input cost the server a request to the
+bucket each.

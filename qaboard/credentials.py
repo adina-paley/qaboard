@@ -14,6 +14,9 @@ Requests to a server use the first token found (see `resolve_token`):
     $QABOARD_TOKEN > $QA_TOKEN (alias) > the CI job's OIDC ID token, exchanged > hosts.yaml's sign-in for the server
     > QA_TOKEN in ~/.qaboard/secrets.yaml (legacy, only for the default server)
 
+qa never sends anything to a server you didn't configure or sign in to: when no setting gives the server and DEFAULT_SERVER
+isn't on this machine, every request to it waits for explicit auth (`fallback_credential`), see `check_destination`.
+
 CI without stored secrets: GitHub Actions (with `permissions: id-token: write`) and GitLab CI (with `id_tokens:
 QABOARD_ID_TOKEN`) give jobs an ID token. qa exchanges it once for a short-lived token of the service account that
 trusts the job ($QABOARD_SERVICE_ACCOUNT picks one when several do), and puts it in $QABOARD_TOKEN for the qa
@@ -23,11 +26,12 @@ import os
 import re
 import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 from urllib.parse import urlsplit
 
 import yaml
 
+from .http_client import LOG_HOOKS
 from .site_config import site_config, secrets, user_secrets, user_secrets_path, user_config_dir, _load_secrets, _site_defaults
 
 ENV_TOKENS = ('QABOARD_TOKEN', 'QA_TOKEN')
@@ -38,6 +42,7 @@ EXCHANGE_FAILED_ENV = 'QA_CI_TOKEN_EXCHANGE_FAILED'
 CI_TOKEN_SOURCE = 'ci-id-token'
 # Set once qa printed a warning about signing in, so that the runs `qa batch` starts don't repeat it
 WARNING_SHOWN_ENV = 'QA_AUTH_WARNING_SHOWN'
+# The server when nothing says which (default_server). Requests to it need explicit auth unless it's local (may_send_to)
 DEFAULT_SERVER = 'http://localhost:5151'
 # what gives the server when no setting does, but you signed in to one server only (default_server)
 SIGNED_IN_SOURCE = 'your only sign-in (qa auth login)'
@@ -61,7 +66,7 @@ def normalize_url(url: str, default_scheme: str = 'http') -> str:
   return f"{scheme}://{host}{f':{port}' if port and port != default_port else ''}"
 
 
-def same_server(a: Optional[str], b: Optional[str]) -> bool:
+def same_server(a: str | None, b: str | None) -> bool:
   try:
     return bool(a and b) and normalize_url(str(a)) == normalize_url(str(b))
   except ValueError:
@@ -79,11 +84,8 @@ def setting_source(key: str) -> str:
   return key
 
 
-def default_server() -> Tuple[str, Optional[str]]:
-  """
-  The URL of the server qa sends results to, and which setting gives it, e.g. "$QABOARD_URL",
-  "QABOARD_HOST from the site package"... None when nothing does and qa uses http://localhost:5151.
-  """
+def configured_server() -> tuple[str, str] | None:
+  """The server a setting gives (QABOARD_HOSTNAME and QABOARD_PORT, QABOARD_HOST, QABOARD_URL), and which setting, else None."""
   protocol = site_config('QABOARD_PROTOCOL', 'http')
   hostname, port, host = site_config('QABOARD_HOSTNAME'), site_config('QABOARD_PORT'), site_config('QABOARD_HOST')
   if hostname and port:
@@ -93,26 +95,181 @@ def default_server() -> Tuple[str, Optional[str]]:
   url = site_config('QABOARD_URL')
   if url:
     return url, setting_source('QABOARD_URL')
-  # `qa auth login --server X` says which server people use: without a setting, the only one they signed in to
+  return None
+
+
+def _saved_logins() -> list[tuple[str, dict[str, Any]]]:
   try:
-    logins = saved_logins()
+    return saved_logins()
   except Exception:
-    logins = []
+    return []
+
+
+def default_server() -> tuple[str, str | None]:
+  """
+  The URL of the server qa sends results to, and which setting gives it, e.g. "$QABOARD_URL",
+  "QABOARD_HOST from the site package"... None when nothing does and qa uses DEFAULT_SERVER.
+  """
+  configured = configured_server()
+  if configured:
+    return configured
+  # `qa auth login --server X` says which server people use: without a setting, the only one they signed in to
+  logins = _saved_logins()
   if len(logins) == 1:
     return logins[0][0], SIGNED_IN_SOURCE
   return DEFAULT_SERVER, None
+
+
+def is_local(url: str | None) -> bool:
+  """Whether a server's URL is on this machine: localhost, 127.0.0.1 or ::1."""
+  try:
+    return bool(url) and urlsplit(normalize_url(str(url))).hostname in ('localhost', '127.0.0.1', '::1')
+  except ValueError:
+    return False
+
+
+def ci_exchange_requested() -> bool:
+  """
+  Whether the CI job asked for a QA-Board token for its ID token: GitLab's `id_tokens: {QABOARD_ID_TOKEN: ...}`, or on
+  GitHub Actions $QABOARD_SERVICE_ACCOUNT or $QABOARD_ID_TOKEN_AUDIENCE. GitHub gives an ID token to every job with
+  `id-token: write` (e.g. to deploy): that alone doesn't say the job wants a QA-Board token.
+  """
+  if os.environ.get(ID_TOKEN_ENV, '').strip():
+    return True
+  github = os.environ.get('ACTIONS_ID_TOKEN_REQUEST_URL') and os.environ.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN')
+  hint = os.environ.get('QABOARD_SERVICE_ACCOUNT', '').strip() or os.environ.get('QABOARD_ID_TOKEN_AUDIENCE', '').strip()
+  return bool(github and hint)
+
+
+def fallback_credential() -> str | None:
+  """
+  The explicit auth that lets qa send to DEFAULT_SERVER when no setting names it: a sign-in saved for it (`qa auth
+  login`), $QABOARD_TOKEN or $QA_TOKEN, or a CI ID token qa was asked to exchange (ci_exchange_requested). Where it
+  comes from (as resolve_token says it), else None. Reads no network.
+  An environment token doesn't count when you signed in to other servers only: it's for them.
+  """
+  logins = _saved_logins()
+  if any(same_server(url, DEFAULT_SERVER) for url, _ in logins):
+    return 'hosts.yaml'
+  if _exchanged.get(normalize_url(DEFAULT_SERVER)):
+    return CI_TOKEN_SOURCE
+  if logins:
+    return None
+  for name in ENV_TOKENS:
+    if os.environ.get(name, '').strip():
+      return name
+  if ci_exchange_requested() and not os.environ.get(EXCHANGE_FAILED_ENV):
+    return CI_TOKEN_SOURCE
+  return None
+
+
+def guards_fallback(url: str | None) -> bool:
+  """Whether `url` is the built-in fallback, not on this machine, and no setting names it: then it needs explicit auth."""
+  if not url or not same_server(url, DEFAULT_SERVER) or is_local(DEFAULT_SERVER):
+    return False
+  configured = configured_server()
+  return not (configured and same_server(configured[0], url))
+
+
+def may_send_to(url: str | None) -> bool:
+  """
+  Whether qa may send a request to a server: always, except to a server you didn't configure or sign in to, i.e. the
+  built-in DEFAULT_SERVER when it isn't on this machine, no setting names it, and there is no explicit auth for it
+  (fallback_credential). Requests without a token count too: their URLs name projects and commits.
+  """
+  return not guards_fallback(url) or fallback_credential() is not None
+
+
+NOT_CONFIGURED = "No QA-Board server is configured: qa sent nothing, results stay on this machine."
+NOT_CONFIGURED_HINTS = [
+  "Sign in to your QA-Board server with `qa auth login --server <url>`.",
+  "Or set QABOARD_URL to it (e.g. https://qaboard.example.com), or install your organization's site package.",
+]
+# Set once qa said it, so that the qa processes it starts don't say it again
+NOT_CONFIGURED_SHOWN_ENV = 'QA_NOT_CONFIGURED_SHOWN'
+
+
+def say_not_configured() -> None:
+  """Says NOT_CONFIGURED and how to fix it, on stderr, once per process and the qa processes it starts."""
+  if os.environ.get(NOT_CONFIGURED_SHOWN_ENV):
+    return
+  os.environ[NOT_CONFIGURED_SHOWN_ENV] = '1'
+  from .ui import warning
+  warning(NOT_CONFIGURED, hint=NOT_CONFIGURED_HINTS)
+
+
+def which_server(ci: bool) -> tuple[str, list[str]]:
+  """
+  What a command that needs a server says when default_server() doesn't know which: the error, and how to fix it.
+  On people's machines, signing in is enough: it also says which server. A CI job can't: it needs both variables.
+  """
+  if ci:
+    return "Which QA-Board server? This CI job doesn't say.", [
+      "Set QABOARD_URL to your server's address, and QABOARD_TOKEN to a token with the read and ingest scopes.",
+      "How: https://samsung.github.io/qaboard/docs/ci-integration#tokens",
+    ]
+  logins = [url for url, _ in _saved_logins()]
+  if len(logins) > 1:
+    return f"Which QA-Board server? You are signed in to several: {', '.join(logins)}.", [f"Choose one: export QABOARD_URL={logins[0]}"]
+  return "Which QA-Board server? You aren't signed in to one yet.", [
+    "Sign in once, with the address where you open QA-Board: qa auth login --server https://qaboard.example.com",
+    "No server yet? https://samsung.github.io/qaboard/docs/faq#no-server",
+  ]
+
+
+def warn_default_server() -> None:
+  """
+  When nothing says where the server is (QABOARD_URL=http://localhost:5151 is fine), and results still go to the
+  default one, on this machine: only in CI (config.default_share). `qa auth status` and `qa doctor` say it too.
+  """
+  url, source = default_server()
+  if source:
+    return
+  from .ui import warning
+  warning(f"No QA-Board server is set: qa uses {url}.",
+          hint=["Set QABOARD_URL (e.g. https://qaboard.example.com), or QABOARD_HOST (e.g. qaboard-srv:443) with QABOARD_PROTOCOL.",
+                "If your organization has a site package (qaboard-site-...), install it: it says where the server is."])
+
+
+# The class of not_configured_error's exceptions, made with the first one: it subclasses requests' ConnectionError,
+# so that callers handle it like a server they couldn't reach, and importing this module doesn't import requests
+ServerNotConfigured: Any = None
+
+
+def not_configured_error() -> Exception:
+  import requests
+  global ServerNotConfigured
+  if ServerNotConfigured is None:
+    class ServerNotConfigured_(requests.exceptions.ConnectionError):
+      """qa didn't send a request to a server you didn't configure or sign in to (check_destination)."""
+      not_configured = True
+    ServerNotConfigured_.__name__ = ServerNotConfigured_.__qualname__ = 'ServerNotConfigured'
+    ServerNotConfigured = ServerNotConfigured_
+  return ServerNotConfigured(NOT_CONFIGURED)
+
+
+def check_destination(url: str | None) -> None:
+  """
+  The guard before every request to a QA-Board server (http_client.request, api.py, and the callers that use
+  `requests` themselves): when qa may not send to `url` (may_send_to), says why once and raises ServerNotConfigured,
+  a requests.ConnectionError that callers already handle as "not sent".
+  """
+  if may_send_to(url):
+    return
+  say_not_configured()
+  raise not_configured_error()
 
 
 def hosts_path() -> Path:
   return user_config_dir() / 'hosts.yaml'
 
 
-def read_hosts() -> Dict[str, Any]:
+def read_hosts() -> dict[str, Any]:
   hosts = _load_secrets(hosts_path(), check_permissions=True)
   return hosts if isinstance(hosts, dict) else {}
 
 
-def find_login(hosts: Dict[str, Any], server_url: str) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+def find_login(hosts: dict[str, Any], server_url: str) -> tuple[str | None, dict[str, Any] | None]:
   """The key and the saved sign-in for a server. Keys edited by hand may not be normalized."""
   for key, login in hosts.items():
     if same_server(key, server_url) and isinstance(login, dict):
@@ -120,7 +277,7 @@ def find_login(hosts: Dict[str, Any], server_url: str) -> Tuple[Optional[str], O
   return None, None
 
 
-def saved_logins() -> List[Tuple[str, Dict[str, Any]]]:
+def saved_logins() -> list[tuple[str, dict[str, Any]]]:
   """The servers with a sign-in in hosts.yaml, and their sign-in."""
   logins = []
   for key, login in read_hosts().items():
@@ -132,7 +289,7 @@ def saved_logins() -> List[Tuple[str, Dict[str, Any]]]:
   return logins
 
 
-def write_hosts(hosts: Dict[str, Any]):
+def write_hosts(hosts: dict[str, Any]):
   """Replaces hosts.yaml atomically, readable only by the user."""
   path = hosts_path()
   path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -154,19 +311,82 @@ def write_hosts(hosts: Dict[str, Any]):
     raise
 
 
-def save_login(server_url: str, user: str, token: str, token_id: Any = None, minted_by: str = 'with-token'):
+def save_login(server_url: str, user: str, token: str, token_id: Any = None, minted_by: str = 'with-token', token_public_id: Any = None):
   """`minted_by`: "device" when `qa auth login` created the token (`qa auth logout` revokes those), else "with-token"."""
   hosts = read_hosts()
-  key, _ = find_login(hosts, server_url)
+  key, previous = find_login(hosts, server_url)
   if key is not None:
     del hosts[key]
+  # the "admin" sign-in of `qa auth login --scope admin` (save_admin_login) stays: it is still valid, and qa revokes it on logout
+  admin = (previous or {}).get('admin')
   hosts[server_url] = {
+    **({'admin': admin} if isinstance(admin, dict) else {}),
     'user': user,
     'token': token,
     'token_id': token_id,
+    # what `qa auth logout` names the token by on servers with public ids (docs/design/public-ids.md)
+    **({'token_public_id': token_public_id} if token_public_id else {}),
     'minted_by': minted_by,
-    'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+    'created_at': datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'),
   }
+  write_hosts(hosts)
+
+
+ADMIN_TOKEN_SOURCE = 'hosts.yaml (admin)'
+
+
+def save_admin_login(server_url: str, user: str, token: str, token_id: Any = None, expires_at: str | None = None,
+                     minted_by: str = 'device', token_public_id: Any = None):
+  """
+  The token of `qa auth login --scope admin`, kept next to the server's sign-in, not instead of it: it is short-lived,
+  and only `qa api` uses it (admin_login). Other commands keep using the sign-in.
+  """
+  hosts = read_hosts()
+  key, login = find_login(hosts, server_url)
+  login = dict(login or {'user': user})
+  if key is not None:
+    del hosts[key]
+  login['admin'] = {
+    'user': user,
+    'token': token,
+    'token_id': token_id,
+    **({'token_public_id': token_public_id} if token_public_id else {}),
+    'expires_at': expires_at,
+    'minted_by': minted_by,
+    'created_at': datetime.datetime.now(datetime.UTC).isoformat(timespec='seconds'),
+  }
+  hosts[server_url] = login
+  write_hosts(hosts)
+
+
+def admin_login(server_url: str, hosts: dict[str, Any] | None = None) -> dict[str, Any] | None:
+  """The saved admin sign-in for a server, unless it expired."""
+  _, login = find_login(read_hosts() if hosts is None else hosts, server_url)
+  admin = (login or {}).get('admin')
+  if not isinstance(admin, dict) or not admin.get('token'):
+    return None
+  expires_at = admin.get('expires_at')
+  if isinstance(expires_at, str) and expires_at:
+    try:
+      when = datetime.datetime.fromisoformat(expires_at.replace('Z', '+00:00'))
+      if (when if when.tzinfo else when.replace(tzinfo=datetime.UTC)) <= datetime.datetime.now(datetime.UTC):
+        return None
+    except ValueError:
+      pass
+  return admin
+
+
+def forget_admin_login(server_url: str):
+  hosts = read_hosts()
+  key, login = find_login(hosts, server_url)
+  if key is None or login is None or 'admin' not in login:
+    return
+  del login['admin']
+  if login.get('token'):
+    hosts[key] = login
+  else:
+    # only the admin sign-in was saved
+    del hosts[key]
   write_hosts(hosts)
 
 
@@ -179,10 +399,11 @@ def forget_login(server_url: str):
 
 
 # the tokens we got for CI jobs' ID tokens, by server
-_exchanged: Dict[str, Optional[str]] = {}
+# process-wide: reset for tests by qaboard/_testing.py reset_process_state()
+_exchanged: dict[str, str | None] = {}
 
 
-def ci_id_token(audience: str) -> Tuple[Optional[str], Optional[str]]:
+def ci_id_token(audience: str) -> tuple[str | None, str | None]:
   """(the CI job's OIDC ID token, None), (None, None) without one, or (None, why) when the CI didn't give it."""
   import requests
   token = os.environ.get(ID_TOKEN_ENV, '').strip()
@@ -192,7 +413,7 @@ def ci_id_token(audience: str) -> Tuple[Optional[str], Optional[str]]:
   if not url or not request_token:
     return None, None
   try:
-    r = requests.request('GET', url, params={'audience': audience}, headers={'Authorization': f"bearer {request_token}"}, timeout=30)
+    r = requests.request('GET', url, params={'audience': audience}, headers={'Authorization': f"bearer {request_token}"}, timeout=30, hooks=LOG_HOOKS)
     value = json_body(r).get('value') if r.status_code == 200 else None
   except requests.RequestException as e:
     return None, f"GitHub didn't give the job an ID token: {type(e).__name__}"
@@ -201,17 +422,19 @@ def ci_id_token(audience: str) -> Tuple[Optional[str], Optional[str]]:
   return value, None
 
 
-def exchange_ci_token(server_url: str) -> Optional[str]:
+def exchange_ci_token(server_url: str) -> str | None:
   """
   In CI jobs with an OIDC ID token, a short-lived token of the service account that trusts the job, once per process.
   Prints why when it fails, and returns None: the server then says what it needs.
   """
-  import click
   import requests
   key = normalize_url(server_url)
   if key in _exchanged:
     return _exchanged[key]
   if os.environ.get(EXCHANGE_FAILED_ENV):
+    return None
+  # the job's ID token doesn't go to a server nobody configured, unless the job asked for the exchange
+  if guards_fallback(server_url) and not ci_exchange_requested():
     return None
   audience = os.environ.get('QABOARD_ID_TOKEN_AUDIENCE', '').strip() or key
   id_token, problem = ci_id_token(audience)
@@ -220,7 +443,8 @@ def exchange_ci_token(server_url: str) -> Optional[str]:
   _exchanged[key] = None
   def failed(message):
     os.environ[EXCHANGE_FAILED_ENV] = '1'
-    click.secho(f"WARNING: {message}", fg='yellow', err=True)
+    from .ui import warning
+    warning(message)
   if problem:
     failed(f"{problem}: qa sends results without a token.")
     return None
@@ -235,8 +459,15 @@ def exchange_ci_token(server_url: str) -> Optional[str]:
   hint = os.environ.get('QABOARD_SERVICE_ACCOUNT', '').strip()
   if hint:
     body['service_account'] = hint
+  # the server chooses the project's service account: others' may trust the job too
   try:
-    r = requests.request('POST', url, json=body, headers={'Accept': 'application/json'}, timeout=30,
+    from .config import project
+  except Exception: # a qaboard.yaml that can't be read: the commands that need it say so
+    project = None
+  if project:
+    body['project'] = Path(project).as_posix()
+  try:
+    r = requests.request('POST', url, json=body, headers={'Accept': 'application/json'}, timeout=30, hooks=LOG_HOOKS,
                          verify=as_requests_verify(site_config('QABOARD_API_VERIFY')))
   except requests.RequestException as e:
     failed(f"Could not exchange the CI job's ID token for a QA-Board token ({describe_network_error(e)}): qa sends results without a token.")
@@ -251,7 +482,7 @@ def exchange_ci_token(server_url: str) -> Optional[str]:
   return token
 
 
-def resolve_token(server_url: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+def resolve_token(server_url: str | None) -> tuple[str | None, str | None]:
   """
   The token to send to a server, and where it comes from: QABOARD_TOKEN or QA_TOKEN (environment variables, for every server),
   the CI job's exchanged ID token, hosts.yaml, or secrets.yaml (the legacy ~/.qaboard/secrets.yaml, only for the default
@@ -271,24 +502,27 @@ def resolve_token(server_url: Optional[str]) -> Tuple[Optional[str], Optional[st
     if login and login.get('token'):
       return str(login['token']).strip(), 'hosts.yaml'
   token = str(user_secrets.get('QA_TOKEN') or '').strip()
-  if token and (not server_url or same_server(server_url, default_server()[0])):
+  # (not explicit auth for a built-in default that isn't local: may_send_to)
+  if token and (not server_url or same_server(server_url, default_server()[0])) and not guards_fallback(server_url or default_server()[0]):
     return token, 'secrets.yaml'
   return None, None
 
 
-def describe_source(source: Optional[str]) -> str:
+def describe_source(source: str | None) -> str:
   if source in ENV_TOKENS:
     return f"the {source} environment variable"
   if source == CI_TOKEN_SOURCE:
     return "the CI job's ID token, exchanged for a service account's token"
   if source == 'hosts.yaml':
     return str(hosts_path())
+  if source == ADMIN_TOKEN_SOURCE:
+    return f"the \"admin\" sign-in in {hosts_path()} (qa auth login --scope admin)"
   if source == 'secrets.yaml':
     return f"{user_secrets_path} (legacy)"
   return "nowhere"
 
 
-def json_body(r) -> Dict[str, Any]:
+def json_body(r) -> dict[str, Any]:
   try:
     body = r.json()
   except Exception:
@@ -296,10 +530,10 @@ def json_body(r) -> Dict[str, Any]:
   return body if isinstance(body, dict) else {}
 
 
-def refusal(r) -> Optional[Dict[str, Any]]:
+def refusal(r) -> dict[str, Any] | None:
   """
   For a 401 or 403 that says why (JSON with a `reason`): {status, reason, error (the server's sentence), required?,
-  project?, owners? (whom to ask for a role)}.
+  project?, owners? (whom to ask for a role), hint? (what to do, when the server says it)}.
   None otherwise: callers keep their usual error handling, e.g. for older servers or proxies.
   """
   status = getattr(r, 'status_code', None)
@@ -313,13 +547,16 @@ def refusal(r) -> Optional[Dict[str, Any]]:
     error = f"QA-Board refused the request ({status} {reason})."
   required = body.get('required')
   owners = [o.get('name') for o in body.get('owners') or [] if isinstance(o, dict) and isinstance(o.get('name'), str)]
+  hint = body.get('hint')
   return {
     'status': status, 'reason': reason, 'error': error.strip(), 'required': required if isinstance(required, str) else None,
     'project': body.get('project') if isinstance(body.get('project'), str) else None, 'owners': owners,
+    # what to do, when the server knows better than us (e.g. whom to ask to create a project)
+    'hint': hint.strip() if isinstance(hint, str) and hint.strip() else None,
   }
 
 
-def fix_for(refused: Dict[str, Any], token_source: Optional[str] = None, ci: bool = False, project: Optional[str] = None, server: Optional[str] = None) -> Optional[str]:
+def fix_for(refused: dict[str, Any], token_source: str | None = None, ci: bool = False, project: str | None = None, server: str | None = None) -> str | None:
   """
   One line that says what to do about a refusal, after the server's sentence (it only says what's wrong).
   In CI, never `qa auth login`: there is no one to sign in.
@@ -328,6 +565,9 @@ def fix_for(refused: Dict[str, Any], token_source: Optional[str] = None, ci: boo
   env_name = token_source if token_source in ENV_TOKENS else 'QABOARD_TOKEN'
   if reason == 'token_in_url':
     return None
+  from .conventions import SERVER_HINTED_REFUSALS
+  if reason in SERVER_HINTED_REFUSALS:
+    return refused.get('hint')
   if reason == 'token_project':
     return f"Create a token for {project or 'this project'} in {ACCESS_TOKENS_PAGE}."
   if reason == 'missing_scope':
@@ -359,7 +599,7 @@ def fix_for(refused: Dict[str, Any], token_source: Optional[str] = None, ci: boo
   return None
 
 
-def auth_error_hint(r, token_source: Optional[str] = None, ci: bool = False, project: Optional[str] = None) -> Optional[str]:
+def auth_error_hint(r, token_source: str | None = None, ci: bool = False, project: str | None = None) -> str | None:
   """For a 401 or 403 that says why, the server's sentence and, on a second line, what to do. None otherwise."""
   refused = refusal(r)
   if not refused:
@@ -390,19 +630,5 @@ def is_json(r) -> bool:
 
 def describe_network_error(e: Exception) -> str:
   """Why a request did not reach a server, in a few words."""
-  import requests
-  message = str(e)
-  if isinstance(e, requests.Timeout):
-    return "timed out"
-  if isinstance(e, requests.exceptions.SSLError):
-    if 'CERTIFICATE_VERIFY_FAILED' in message:
-      return "its TLS certificate is not trusted, see QABOARD_API_VERIFY"
-    return "TLS error"
-  lowered = message.lower()
-  if 'refused' in lowered:
-    return "connection refused"
-  if any(s in lowered for s in ('name or service not known', 'nodename nor servname', 'getaddrinfo failed', 'name resolution', 'no address associated')):
-    return "unknown host"
-  if isinstance(e, requests.exceptions.InvalidURL) or isinstance(e, requests.exceptions.MissingSchema):
-    return "invalid URL"
-  return "connection failed"
+  from .ui import request_problem
+  return request_problem(e)

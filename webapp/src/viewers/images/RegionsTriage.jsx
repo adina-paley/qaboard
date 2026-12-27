@@ -41,7 +41,7 @@ export const RegionsTriage = ({ path, path_ref, provider: provider_id, onProvide
   const provider = providers.find(p => p.id === provider_id) ?? providers[0];
   const [diff_size, setDiffSize] = useDiffSize();
   const size_key = JSON.stringify(sizeKey(diff_size));
-  // oxlint-disable-next-line react/exhaustive-deps -- by its value
+  // oxlint-disable-next-line react/exhaustive-deps, react/memo-dependencies -- by its value
   const contexts = useMemo(() => pairs.map(pair => ({ ...pair, path, path_ref, diff_size })), [pairs, path, path_ref, size_key]);
   const queryClient = useQueryClient();
   const results = useQueries({ queries: contexts.map(context => ({ ...regionsQuery(provider, context), enabled: false })) });
@@ -95,7 +95,7 @@ export const RegionsTriage = ({ path, path_ref, provider: provider_id, onProvide
       </p>
       <div style={{ maxHeight: '50vh', overflowY: 'auto' }}>
         <table className="bp6-html-table bp6-compact bp6-interactive" style={{ width: '100%' }}>
-          <thead><tr><th>Run</th><th>Largest difference</th><th>Regions</th><th aria-label="Go to the run" /></tr></thead>
+          <thead><tr><th>Run</th><th>Largest difference</th><th>Regions</th><th><span className="qa-sr-only">Go to the run</span></th></tr></thead>
           <tbody>
             {rows.map(row => <tr key={row.output_new.id} onClick={row.status === 'done' && row.regions.length ? () => onShow(row.output_new.id) : undefined}>
               <td style={{ wordBreak: 'break-all' }}>{runName(row.output_new)}</td>

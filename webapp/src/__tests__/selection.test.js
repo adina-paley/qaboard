@@ -3,9 +3,9 @@
 import {
   selection_from_url, url_for_selection, date_range_from_query, route_info,
   show_reference, add_reference, remove_reference, swap_with_top, move_reference, duplicate_reference, rename_reference,
-  toggle_together, set_together_mode, set_anchor,
-  reference_names, reference_colors, side_colors, switch_new_and_reference,
-  project_url,
+  toggle_together, set_together_mode, set_base, update_reference,
+  reference_names, reference_colors, side_colors, switch_new_and_reference, latest_selection, resolved_selection,
+  project_url, parse_local_date, format_local_date,
 } from '../selection';
 import { vi } from 'vitest';
 import { matchRoutes } from '../router';
@@ -51,6 +51,17 @@ describe('reading the selection from the URL', () => {
     expect(s.ref_project).toBe('group/repo');
   });
 
+  test('the run people are on: a public or integer id, that other commits do not have', () => {
+    const run = 'abcdefgh234567xy';
+    expect(select(`/p/commit/abc?run=${run}`).current_run).toBe(run);
+    expect(select('/p/commit/abc?run=12').current_run).toBe(12);
+    expect(select('/p/commit/abc?run=not-an-id').current_run).toBe(null);
+    expect(select('/p/commit/abc').current_run).toBe(null);
+    expect(roundtrip(`/p/commit/abc?run=${run}`, { selected_views: 'visualizations' }).selected.current_run).toBe(run);
+    expect(roundtrip(`/p/commit/abc?run=${run}`, { new_commit_id: 'abc' }).selected.current_run).toBe(run);
+    expect(roundtrip(`/p/commit/abc?run=${run}`, { new_commit_id: 'def' }).selected.current_run).toBe(null);
+  });
+
   test('defaults', () => {
     const s = select('/group/repo/commit');
     expect(s.new_commit_id).toBe(null);
@@ -70,8 +81,19 @@ describe('reading the selection from the URL', () => {
     expect(select('/group/repo').branch).toBe(null);
   });
 
-  test('views are normalized', () => {
-    expect(select('/p/commit/a?selected_views=output_list').selected_views).toEqual(['output-list']);
+  test('views are normalized: older ids and underscores read as the views\' ids', () => {
+    expect(select('/p/commit/a?selected_views=output_list').selected_views).toEqual(['visualizations']);
+    expect(select('/p/commit/a?selected_views=bit_accuracy').selected_views).toEqual(['output-files']);
+    expect(select('/p/commit/a?selected_views=table-kpi&selected_views=table-compare').selected_views).toEqual(['metrics-table', 'metrics-diff']);
+    expect(select('/p/commit/a?selected_views=groups').selected_views).toEqual(['test-lists']);
+    expect(select('/p/commit/a?selected_views=optimization').selected_views).toEqual(['tuning-analysis']);
+    expect(select('/p/commit/a?selected_views=parameters').selected_views).toEqual(['artifacts']);
+    expect(select('/p/commit/a?selected_views=local_changes').selected_views).toEqual(['local-changes']);
+    expect(select('/p/commit/a?selected_views=tuning').selected_views).toEqual(['tuning']);
+    expect(select('/p/commit/a').selected_views).toBeUndefined();
+    // names no view: like without any
+    expect(select('/p/commit/a?selected_views=nonsense').selected_views).toBeUndefined();
+    expect(select('/p/commit/a?selected_views=nonsense&selected_views=logs').selected_views).toEqual(['logs']);
   });
 
   test('routes', () => {
@@ -186,7 +208,8 @@ describe('changing the selection', () => {
   test('branches and committers have their own pages', () => {
     expect(roundtrip('/p/commit/a', { branch: 'feature/x', committer: null }).url.split('?')[0]).toBe('/p/commits/feature/x');
     expect(roundtrip('/p', { branch: null, committer: 'Alice' }).url.split('?')[0]).toBe('/p/committer/Alice');
-    expect(roundtrip('/p/commits/x', { branch: null, committer: null }).url.split('?')[0]).toBe('/p');
+    // not /p, that may open on the runs
+    expect(roundtrip('/p/commits/x', { branch: null, committer: null }).url.split('?')[0]).toBe('/p/commits');
   });
 
   test('dates are written as days', () => {
@@ -204,6 +227,24 @@ test('the default date range is the last days', () => {
   expect((to - from) / (24 * 3600 * 1000)).toBeCloseTo(4, 0);
   // invalid dates are ignored
   expect(date_range_from_query({ from: 'yesterday' })[0]).toEqual(from);
+});
+
+test('dates relative to today, for links that keep showing the latest commits', () => {
+  vi.useFakeTimers({ now: new Date(2026, 11, 24, 15) });
+  try {
+    const from = value => date_range_from_query({ from: value })[0];
+    expect(from('30d')).toEqual(new Date(2026, 10, 24));
+    expect(from('6w')).toEqual(new Date(2026, 10, 12));
+    expect(from('3m')).toEqual(new Date(2026, 8, 24));
+    expect(from('1y')).toEqual(new Date(2025, 11, 24));
+    // up to today, or another day
+    expect(date_range_from_query({ from: '6w' })[1]).toEqual(new Date(2026, 11, 24, 23, 59, 59, 999));
+    expect(date_range_from_query({ from: '6w', to: '2w' })[1]).toEqual(new Date(2026, 11, 10, 23, 59, 59, 999));
+    // not a range: the default
+    expect(from('6 weeks')).toEqual(new Date(2026, 11, 21));
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 
@@ -253,6 +294,28 @@ describe('several references', () => {
     const again = act(url, add_reference, { commit_id: 'b' }).selected;
     expect(ids(again)).toEqual(['b', 'c']);
     expect(again.ref_commit_id).toBe('b');
+  });
+
+  test('adding a reference can keep the one compared', () => {
+    const { url, selected } = act('/p/commit/a?reference=b', add_reference, { commit_id: 'c', batch: 'x' }, { keep: true });
+    expect(ids(selected)).toEqual(['b', 'c']);
+    expect(selected).toMatchObject({ ref_index: 0, ref_commit_id: 'b', selected_batch_ref: 'default' });
+    expect(selected.references[1]).toMatchObject({ batch: 'x', together: true });
+    // one we have: nothing changes, but it's shown if it was hidden
+    expect(act(url, add_reference, { commit_id: 'c', batch: 'x' }, { keep: true }).url).toBe(url);
+    const hidden = act(url, toggle_together, 1);
+    expect(hidden.selected.references[1].together).toBe(false);
+    expect(act(hidden.url, add_reference, { commit_id: 'c', batch: 'x' }, { keep: true }).url).toBe(url);
+    // a copy goes next to its original, whichever is compared
+    const after = act('/p/commit/a?reference=b&compare=c&ref_index=1', duplicate_reference, 0, { keep: true }).selected;
+    expect(ids(after)).toEqual(['c', 'c', 'b']);
+    expect(after).toMatchObject({ ref_index: 2, ref_commit_id: 'b' });
+  });
+
+  test('without a reference, the one added takes its place', () => {
+    const selected = { ...select('/p/commit/a?reference='), project: 'p' };
+    expect(selected.references).toHaveLength(1);
+    expect(add_reference(selected, { commit_id: 'c', batch: 'x' }, { keep: true })).toMatchObject({ ref_commit_id: 'c', selected_batch_ref: 'x', other_refs: [], ref_index: 0 });
   });
 
   test('removing a reference', () => {
@@ -336,23 +399,52 @@ describe('several references', () => {
       expect(act(one.url, show_reference, 1).selected.together_mode).toBe('one');
     });
 
-    test('the anchor is the new results, or the reference shown: the link says which', () => {
-      expect(select(url).anchor).toBe('new');
-      expect(select(`${url}&anchor=x`).anchor).toBe('new');
-      expect(set_anchor(select(url), 'reference')).toEqual({ anchor: 'reference' });
-      const on_reference = act(url, set_anchor, 'reference');
-      expect(on_reference.url).toBe(`${url}&anchor=reference`);
-      expect(on_reference.selected.anchor).toBe('reference');
-      expect(act(on_reference.url, set_anchor, 'new').url).toBe(url);
-      // another reference, or the bars swapped: the anchor is what it was
-      expect(act(url, show_reference, 1).url).not.toContain('anchor');
-      expect(act(on_reference.url, show_reference, 1).selected).toMatchObject({ anchor: 'reference', ref_commit_id: 'c' });
-      expect(roundtrip(on_reference.url, switch_new_and_reference(select(on_reference.url))).selected.anchor).toBe('reference');
-      expect(act(on_reference.url, add_reference, { commit_id: 'e' }).selected.anchor).toBe('reference');
-      expect(act(on_reference.url, set_together_mode, 'one').selected.anchor).toBe('reference');
-      // a click on a tab: the reference and the anchor at once
-      const clicked = roundtrip(url, { ...show_reference(select(url), 2), ...set_anchor(select(url), 'reference') });
-      expect(clicked.url).toBe('/p/commit/a?reference=d&compare=b&compare=c&ref_index=2&anchor=reference');
+    test('the base is the reference compared, or the new results: the link says which', () => {
+      expect(select(url).base).toBe('reference');
+      expect(select(`${url}&base=x`).base).toBe('reference');
+      // older links: the reference was the images' base with ?anchor=reference, the new results without it
+      expect(select(`${url}&anchor=reference`).base).toBe('reference');
+      expect(set_base(select(url), 'new')).toEqual({ base: 'new' });
+      const on_new = act(url, set_base, 'new');
+      expect(on_new.url).toBe(`${url}&base=new`);
+      expect(on_new.selected.base).toBe('new');
+      // a reference as the base: it's the one compared
+      const on_reference = act(on_new.url, set_base, 2);
+      expect(on_reference.url).toBe('/p/commit/a?reference=d&compare=b&compare=c&ref_index=2');
+      expect(on_reference.selected).toMatchObject({ base: 'reference', ref_commit_id: 'd' });
+      // a hidden reference picked as the base is shown, and what was the base stays shown: nothing disappears
+      const hidden = act(url, toggle_together, 2);
+      expect(ticked(act(hidden.url, set_base, 2).selected)).toEqual(['b', 'c', 'd']);
+      // ...unlike r, that keeps as many shown
+      expect(ticked(act(hidden.url, show_reference, 2).selected)).toEqual(['c', 'd']);
+      // the older name goes away from links that say it
+      expect(act(`${url}&anchor=reference`, set_base, 'new').url).toBe(`${url}&base=new`);
+      // another reference compared, or the rows swapped: new stays the base
+      expect(act(on_new.url, show_reference, 1).selected).toMatchObject({ base: 'new', ref_commit_id: 'c' });
+      expect(roundtrip(on_new.url, switch_new_and_reference(select(on_new.url))).selected.base).toBe('new');
+      expect(act(on_new.url, add_reference, { commit_id: 'e' }).selected.base).toBe('new');
+      expect(act(on_new.url, set_together_mode, 'one').selected.base).toBe('new');
+    });
+
+    test('the reference compared can be hidden when new is the base: the next one shown takes its place', () => {
+      // the base: always shown
+      expect(toggle_together(select(url), 0)).toEqual({});
+      const on_new = act(url, set_base, 'new');
+      const hidden = act(on_new.url, toggle_together, 0);
+      expect(hidden.selected).toMatchObject({ base: 'new', ref_index: 1, ref_commit_id: 'c' });
+      expect(ticked(hidden.selected)).toEqual(['c', 'd']);
+      // the references keep their order, and showing it again keeps the new one compared
+      expect(hidden.selected.references.map(r => r.commit_id)).toEqual(['b', 'c', 'd']);
+      const again = act(hidden.url, toggle_together, 0);
+      expect(ticked(again.selected)).toEqual(['b', 'c', 'd']);
+      expect(primary(again.selected)).toBe('c');
+      // the last one: the one before it takes its place
+      const last = act(act(url, set_base, 2).url, set_base, 'new');
+      expect(primary(act(last.url, toggle_together, 2).selected)).toBe('c');
+      // the last reference shown stays shown
+      const alone = act(act(hidden.url, toggle_together, 2).url, toggle_together, 1);
+      expect(ticked(alone.selected)).toEqual(['c']);
+      expect(toggle_together(alone.selected, 1)).toEqual({});
     });
 
     test('the primary is always shown', () => {
@@ -453,6 +545,20 @@ describe('several references', () => {
     expect(move_reference(select(url), 0, -1)).toEqual({});
   });
 
+  test("a reference's batch and filter change wherever it is, the one compared stays", () => {
+    const { selected } = act('/p/commit/a?reference=b&compare=c&compare=d', update_reference, 2, { batch: 'nightly', filter: 'night' });
+    expect(selected.references.map(r => [r.commit_id, r.batch, r.filter])).toEqual([['b', 'default', ''], ['c', 'default', ''], ['d', 'nightly', 'night']]);
+    expect(selected.ref_index).toBe(0);
+  });
+
+  test('a reference already compared is shown, a copy of it is added', () => {
+    const url = '/p/commit/a?reference=b&compare=c';
+    expect(act(url, add_reference, { commit_id: 'c' }).selected.references).toHaveLength(2);
+    const { selected } = act(url, add_reference, { commit_id: 'c' }, { copy: true });
+    expect(ids(selected)).toEqual(['b', 'c', 'c']);
+    expect(selected.ref_index).toBe(2);
+  });
+
   test('a duplicate is shown, next to the original, to change its batch or filter', () => {
     const { url, selected } = act('/p/commit/a?reference=b&batch_ref=x&label_ref=v1&compare=c', duplicate_reference, 0);
     expect(ids(selected)).toEqual(['b', 'b', 'c']);
@@ -488,13 +594,13 @@ describe('several references', () => {
     expect(reference_names(select('/p/commit/a?reference=b&label_ref=ref%202&compare=c').references)).toEqual(['ref 2', 'ref']);
   });
 
-  test('copies of named references and milestones are "<name> copy"', () => {
+  test('copies of references people named are "<name> copy"', () => {
     const url = '/p/commit/a?reference=b&label_ref=night&compare=c';
     const { url: next, selected } = act(url, duplicate_reference, 0);
     expect(reference_names(selected.references)).toEqual(['night', 'night copy', 'ref']);
     expect(reference_names(act(next, duplicate_reference, 0).selected.references)).toEqual(['night', 'night copy 2', 'night copy', 'ref']);
-    // the tabs give milestones' names
-    expect(reference_names(act('/p/commit/a?reference=b', duplicate_reference, 0, 'release 1.0').selected.references)).toEqual(['ref', 'release 1.0 copy']);
+    // without a name, a copy only has its place's
+    expect(reference_names(act('/p/commit/a?reference=b', duplicate_reference, 0).selected.references)).toEqual(['ref', 'ref 2']);
   });
 
   test('swapping new and a reference: names users gave follow their results', () => {
@@ -579,11 +685,11 @@ describe('several references', () => {
     expect(act(url, switch_new_and_reference).url).not.toMatch(/color/);
   });
 
-  test('past 4 references they are gray, until a color is freed', () => {
-    let { url, selected } = { url: '/p/commit/a?reference=b&compare=c&compare=d&compare=e&compare=f' };
-    expect(reference_colors(select(url).references)).toEqual([1, 2, 3, 4, undefined]);
+  test('past 6 references they are gray, until a color is freed', () => {
+    let { url, selected } = { url: '/p/commit/a?reference=b&compare=c&compare=d&compare=e&compare=f&compare=g&compare=h' };
+    expect(reference_colors(select(url).references)).toEqual([1, 2, 3, 4, 5, 6, undefined]);
     ({ url, selected } = act(url, remove_reference, 1));
-    expect(reference_colors(selected.references)).toEqual([1, 3, 4, 2]);
+    expect(reference_colors(selected.references)).toEqual([1, 3, 4, 5, 6, 2]);
     // colors in the URL that don't exist, or that another has already, are ignored
     expect(reference_colors(select('/p/commit/a?reference=b&color_ref=9&compare%5B0%5D%5Bcommit%5D=c&compare%5B0%5D%5Bcolor%5D=1').references)).toEqual([2, 1]);
     expect(reference_colors(select('/p/commit/a?reference=b&color_ref=2&compare%5B0%5D%5Bcommit%5D=c&compare%5B0%5D%5Bcolor%5D=2').references)).toEqual([2, 1]);
@@ -615,5 +721,53 @@ describe('usage analytics', () => {
     updateSelected({ ref_commit_id: 'def0123', selected_batch_ref: 'tuning' });
     updateSelected({ ref_commit_id: '' });
     expect(track).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('dates typed in the date pickers', () => {
+  const day = date => date && [date.getFullYear(), date.getMonth() + 1, date.getDate(), date.getHours()];
+
+  it('reads them as toLocaleDateString() writes them, whatever the locale', () => {
+    for (const locale of ['en-US', 'en-GB', 'de-DE', 'fr-FR', 'ja-JP', 'he-IL']) {
+      const date = new Date(2026, 8, 6);
+      expect(day(parse_local_date(date.toLocaleDateString(locale), locale))).toEqual([2026, 9, 6, 0]);
+    }
+    // the US order, the day before the month elsewhere
+    expect(day(parse_local_date('06/09/2026', 'en-US'))).toEqual([2026, 6, 9, 0]);
+    expect(day(parse_local_date('06/09/2026', 'en-GB'))).toEqual([2026, 9, 6, 0]);
+  });
+
+  it('writes them with the month\'s name, in the locale, and reads them back', () => {
+    const date = new Date(2026, 11, 5);
+    expect(format_local_date(date, 'en-US')).toBe('Dec 5, 2026');
+    expect(format_local_date(null)).toBe('');
+    for (const locale of ['en-US', 'en-GB', 'de-DE', 'fr-FR', 'ja-JP', 'he-IL', 'es-ES', 'ru-RU']) {
+      for (const month of [0, 5, 6, 8, 11]) {
+        const date = new Date(2026, month, 5);
+        expect(day(parse_local_date(format_local_date(date, locale), locale))).toEqual([2026, month + 1, 5, 0]);
+      }
+    }
+    // the long name too
+    expect(day(parse_local_date('September 17, 2026', 'en-US'))).toEqual([2026, 9, 17, 0]);
+    expect(parse_local_date('Blursday 17, 2026', 'en-US')).toBeNull();
+  });
+
+  it('reads YYYY-MM-DD as local midnight, and nothing else', () => {
+    expect(day(parse_local_date('2026-09-17'))).toEqual([2026, 9, 17, 0]);
+    expect(parse_local_date('31/02/2026', 'en-GB')).toBeNull();
+    expect(parse_local_date('yesterday')).toBeNull();
+    expect(parse_local_date('')).toBeNull();
+  });
+});
+
+describe('latest_selection', () => {
+  const at = search => selection_from_url({ path: route_paths.commit, params: { project_id: 'p', name: 'abc' } }, search);
+  it("gives the default reference the id the page found, not to another project's", () => {
+    history.replace('/p/commit/abc?batch=nightly');
+    const rendered = resolved_selection({ selected: at(''), new_commit: { id: 'abc' }, references: [{ ...at('').references[0], commit_id: 'main1' }] });
+    expect(latest_selection(rendered).references.map(side => side.commit_id)).toEqual(['main1']);
+    // the page doesn't show the second one yet: it's the latest of project q
+    history.replace('/p/commit/abc?compare[0][project]=q&compare[0][batch]=nightly');
+    expect(latest_selection(rendered).references.map(side => [side.project, side.commit_id])).toEqual([['p', 'main1'], ['q', null]]);
   });
 });

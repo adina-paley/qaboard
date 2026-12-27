@@ -3,13 +3,15 @@ Milestones: results saved to compare with later. See models/Milestone.py, and ba
 
 GET    /api/v1/milestones?project=     the milestones the user sees: shared ones, and their own
 POST   /api/v1/milestones              save a milestone
-GET    /api/v1/milestones/<id>         one milestone, e.g. to open its link
-POST   /api/v1/milestones/<id>         edit it (its owner)
-DELETE /api/v1/milestones/<id>         delete it (its owner)
+GET    /api/v1/milestones/<id>?project=  one milestone, e.g. to open its link. <id>: with `project`, its number in
+                                       the project (backend/milestone_numbers.py); its public id; else its integer id
+POST   /api/v1/milestones/<id>         edit it (its owner, while they can save milestones in the project)
+DELETE /api/v1/milestones/<id>         delete it (the same)
 PUT    /api/v1/milestones/<id>/favorite, DELETE: add to / remove from the user's favorites
 POST   /api/v1/milestones/groups/favorite  the same for a group: {project, section: mine|shared, group, is_favorite}
 POST   /api/v1/milestones/import       move the milestones older versions saved in browsers to the user's account
 """
+import logging
 from flask import request, jsonify
 from sqlalchemy import or_
 
@@ -17,7 +19,11 @@ from backend import app, db_session
 from backend.models import Project, Milestone, MilestoneFavorite, MilestoneGroupFavorite, CiCommit, Batch, Output, TestInput
 from backend.milestones import summarize_runs, normalize_group, clean_fields, from_legacy, same_results, can_edit, serialize
 from backend.audit import audit, capped, diff
-from .auth import get_current_user, require_project_access, is_authorized_user, login_required, forbidden_project
+from backend.commit_ids import id_filter
+from backend.milestone_numbers import find, next_number, link_ref
+from .auth import get_current_user, require_project_access, is_authorized_user, login_required, forbidden_project, hidden_refusal
+
+logger = logging.getLogger(__name__)
 
 
 def current_user_info():
@@ -42,7 +48,7 @@ def audited_fields(milestone) -> dict:
 
 
 def audit_milestone(action, milestone, **kwargs):
-  audit(action, 'milestone', milestone.id, capped(milestone.label or f"#{milestone.id}"), project_id=milestone.project_id, **kwargs)
+  audit(action, 'milestone', milestone.id, capped(milestone.label or f"#{link_ref(milestone)}"), project_id=milestone.project_id, **kwargs)
 
 
 def login_error():
@@ -61,11 +67,13 @@ def favorite_ids(user_id, milestone_ids=None):
 def get_milestone(milestone_id):
   """The milestone, or an error response. Anyone who can see its project can see it: links work."""
   user_info, user_id = current_user_info()
-  milestone = Milestone.query.filter(Milestone.id == milestone_id).one_or_none()
+  milestone = find(milestone_id, request.args.get('project'))
+  # who can't see its project gets the same answer as for milestones that don't exist
+  not_found = (jsonify({"error": "This milestone doesn't exist, or you can't see it: it may have been deleted.", "reason": "not_found"}), 404)
   if milestone is None:
-    return None, user_info, (jsonify({"error": "This milestone doesn't exist anymore: it was deleted."}), 404)
-  if not is_authorized_user(user_info, milestone.project_id):
-    return None, user_info, forbidden_project(milestone.project_id)
+    return None, user_info, not_found
+  if refused := hidden_refusal(milestone.project_id, not_found):
+    return None, user_info, refused
   return milestone, user_info, None
 
 
@@ -75,10 +83,10 @@ def compute_runs(milestone):
   if not is_authorized_user(None, milestone.results_project_id):
     return
   hexsha = milestone.commit_hexsha
-  commit_filter = CiCommit.hexsha == hexsha if len(hexsha) >= 40 else CiCommit.hexsha.startswith(hexsha)
+  commit_filter = id_filter(CiCommit.hexsha, hexsha)
   rows = (db_session
           .query(Output.id, Output.output_type, Output.platform, Output.configurations, Output.extra_parameters, Output.data,
-                 Output.is_failed, Output.is_pending, Output.is_running, TestInput.path, TestInput.database, TestInput.data)
+                 Output.is_failed, Output.is_pending, Output.is_running, Output.missed, TestInput.path, TestInput.database, TestInput.data)
           .join(Batch, Output.batch_id == Batch.id)
           .join(CiCommit, Batch.ci_commit_id == CiCommit.id)
           .outerjoin(TestInput, Output.test_input_id == TestInput.id)
@@ -89,9 +97,9 @@ def compute_runs(milestone):
     'id': id, 'output_type': output_type, 'platform': platform, 'configurations': configurations,
     # the web app shows the parameters a run reported over its tuning parameters: filters see them too
     'extra_parameters': {**(extra_parameters or {}), **((data or {}).get('params') if isinstance((data or {}).get('params'), dict) else {})},
-    'batch': (data or {}).get('batch'), 'is_failed': is_failed, 'is_pending': is_pending, 'is_running': is_running,
+    'batch': (data or {}).get('batch'), 'is_failed': is_failed, 'is_pending': is_pending, 'is_running': is_running, 'missed': missed,
     'path': path, 'database': database, 'metadata': (input_data or {}).get('metadata') or {},
-  } for id, output_type, platform, configurations, extra_parameters, data, is_failed, is_pending, is_running, path, database, input_data in rows]
+  } for id, output_type, platform, configurations, extra_parameters, data, is_failed, is_pending, is_running, missed, path, database, input_data in rows]
   milestone.data = {**(milestone.data or {}), 'runs': summarize_runs(runs, milestone.filter)}
 
 
@@ -100,7 +108,7 @@ def try_compute_runs(milestone):
   try:
     compute_runs(milestone)
   except Exception as e:
-    print(f"WARNING: could not describe the runs of {milestone}: {e}")
+    logger.warning("Could not describe the runs of %s: %s", milestone, e)
 
 
 # milestones from before we described their runs get described when they're listed, a few at a time
@@ -159,10 +167,13 @@ def create_milestone():
     return login_error()
   body = request.get_json(silent=True) or {}
   project_id = body.get('project')
-  if not project_id or not Project.query.filter(Project.id == project_id).one_or_none():
-    return jsonify({"error": "Project not found"}), 404
+  if not project_id:
+    return jsonify({"error": "Which project? Send `project`."}), 400
+  # access first: who can't see a project doesn't learn whether it exists
   if forbidden := require_project_access(user_info, project_id, 'milestones.write'):
     return forbidden
+  if not Project.query.filter(Project.id == project_id).one_or_none():
+    return jsonify({"error": "Project not found"}), 404
   fields, error = clean_fields(body)
   if error:
     return jsonify({"error": error}), 400
@@ -173,6 +184,8 @@ def create_milestone():
   milestone = Milestone(project_id=project_id, user_id=user_id, data={}, **fields)
   set_commit_info(milestone, commit_info)
   try_compute_runs(milestone)
+  # last: it waits for other milestones saved in the project at the same time
+  milestone.number = next_number(db_session, project_id)
   db_session.add(milestone)
   # its id
   db_session.flush()
@@ -181,8 +194,8 @@ def create_milestone():
   return jsonify(answer(milestone, user_info, set())), 201
 
 
-@app.route("/api/v1/milestones/<int:milestone_id>", methods=['GET'])
-@app.route("/api/v1/milestones/<int:milestone_id>/", methods=['GET'])
+@app.route("/api/v1/milestones/<ref:milestone_id>", methods=['GET'])
+@app.route("/api/v1/milestones/<ref:milestone_id>/", methods=['GET'])
 def read_milestone(milestone_id):
   milestone, user_info, error = get_milestone(milestone_id)
   if error:
@@ -191,8 +204,8 @@ def read_milestone(milestone_id):
 
 
 # Edits use POST: some proxies drop the body of other methods
-@app.route("/api/v1/milestones/<int:milestone_id>", methods=['POST', 'DELETE'])
-@app.route("/api/v1/milestones/<int:milestone_id>/", methods=['POST', 'DELETE'])
+@app.route("/api/v1/milestones/<ref:milestone_id>", methods=['POST', 'DELETE'])
+@app.route("/api/v1/milestones/<ref:milestone_id>/", methods=['POST', 'DELETE'])
 @login_required
 def edit_milestone(milestone_id):
   milestone, user_info, error = get_milestone(milestone_id)
@@ -204,15 +217,16 @@ def edit_milestone(milestone_id):
   if not can_edit(milestone.user_id, user_id, milestone.data, user_info.get('user_name')):
     owner = milestone.user.full_name or milestone.user.user_name if milestone.user else None
     return jsonify({"error": f"Only {owner or 'its owner'} can edit or delete this milestone. Add it to your favorites, or save your own."}), 403
-  # shared milestones without an owner: whoever can save milestones in the project
-  if milestone.user_id != user_id and (forbidden := require_project_access(user_info, milestone.project_id, 'milestones.write')):
+  # owners too: they may have lost the role that let them save it. Without an owner: whoever can save milestones
+  if forbidden := require_project_access(user_info, milestone.project_id, 'milestones.write'):
     return forbidden
 
   if request.method == 'DELETE':
     audit_milestone('milestone.delete', milestone, meta=capped({**audited_fields(milestone), "owner_id": milestone.user_id}))
+    ids = {"id": milestone.id, "public_id": milestone.public_id, "number": milestone.number}
     db_session.delete(milestone)
     db_session.commit()
-    return jsonify({"status": "OK", "id": milestone_id})
+    return jsonify({"status": "OK", **ids})
 
   fields, error = clean_fields(request.get_json(silent=True) or {}, partial=True)
   if error:
@@ -239,8 +253,8 @@ def edit_milestone(milestone_id):
   return jsonify(answer(milestone, user_info))
 
 
-@app.route("/api/v1/milestones/<int:milestone_id>/favorite", methods=['PUT', 'DELETE'])
-@app.route("/api/v1/milestones/<int:milestone_id>/favorite/", methods=['PUT', 'DELETE'])
+@app.route("/api/v1/milestones/<ref:milestone_id>/favorite", methods=['PUT', 'DELETE'])
+@app.route("/api/v1/milestones/<ref:milestone_id>/favorite/", methods=['PUT', 'DELETE'])
 @login_required
 def favorite_milestone(milestone_id):
   milestone, user_info, error = get_milestone(milestone_id)
@@ -249,13 +263,13 @@ def favorite_milestone(milestone_id):
   user_id = user_info.get('user_id') if user_info.get('is_authenticated') else None
   if not user_id:
     return jsonify({"error": "Log in to add milestones to your favorites."}), 401
-  favorite = MilestoneFavorite.query.filter_by(user_id=user_id, milestone_id=milestone_id).one_or_none()
+  favorite = MilestoneFavorite.query.filter_by(user_id=user_id, milestone_id=milestone.id).one_or_none()
   if request.method == 'PUT' and favorite is None:
-    db_session.add(MilestoneFavorite(user_id=user_id, milestone_id=milestone_id))
+    db_session.add(MilestoneFavorite(user_id=user_id, milestone_id=milestone.id))
   if request.method == 'DELETE' and favorite is not None:
     db_session.delete(favorite)
   db_session.commit()
-  return jsonify({"id": milestone_id, "is_favorite": request.method == 'PUT'})
+  return jsonify({"id": milestone.id, "public_id": milestone.public_id, "number": milestone.number, "is_favorite": request.method == 'PUT'})
 
 
 # POST: some proxies drop the body of DELETE requests
@@ -271,11 +285,11 @@ def favorite_group():
   group = normalize_group(body.get('group') or '') if isinstance(body.get('group'), str) else ''
   if not project_id or section not in ('mine', 'shared') or not group or len(group) > 200:
     return jsonify({"error": "Expected {project, section: mine|shared, group}"}), 400
-  if not Project.query.filter(Project.id == project_id).one_or_none():
-    return jsonify({"error": "Project not found"}), 404
-  # favorites are personal: seeing the project is enough
+  # favorites are personal: seeing the project is enough. Checked first: who can't see a project doesn't learn whether it exists
   if forbidden := require_project_access(user_info, project_id, 'project.read'):
     return forbidden
+  if not Project.query.filter(Project.id == project_id).one_or_none():
+    return jsonify({"error": "Project not found"}), 404
   is_favorite = body.get('is_favorite', True) in (True, 'true')
   key = dict(user_id=user_id, project_id=project_id, section=section, group=group)
   favorite = MilestoneGroupFavorite.query.filter_by(**key).one_or_none()
@@ -336,7 +350,9 @@ def import_milestones():
       if any(same_results(fields, e) for e in existing):
         continue
       existing.append(fields)
-      db_session.add(Milestone(user_id=user_id, shared=False, **fields))
+      db_session.add(Milestone(user_id=user_id, shared=False, number=next_number(db_session, project_id), **fields))
+      # the next number sees it
+      db_session.flush()
       imported += 1
       imported_here.append(fields.get('label') or fields.get('commit_hexsha'))
     if imported_here:

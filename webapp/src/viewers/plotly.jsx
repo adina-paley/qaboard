@@ -1,32 +1,40 @@
-import { useQuery } from "@tanstack/react-query";
+import { useId, useMemo } from "react";
+import { useQueries, useQuery } from "@tanstack/react-query";
+import { Colors } from "@blueprintjs/core";
 
-import Plot from "../components/Plot";
+import { usePrefsStore } from "../stores/prefs";
 import { fileQuery } from "../api/queries";
-import { overlay } from "./plotlyOverlay";
-import { ViewerError } from "./ViewerStates";
+import { usePreloadPlotly } from "../components/Plot";
+import PlotComparison from "./plotly/PlotComparison";
+import { ViewerError, ViewerLoading } from "./ViewerStates";
+import { plot_height } from "./loadingRoom";
 import { OUTPUT_FRAME_SANDBOX } from "./htmlDocument";
 import { plot_color } from "../sideColors";
 import { useIsDark } from "../theme";
 import { useLabels, useSiteConfig } from "../hooks";
+import { px, useRoom } from "./room";
 
 
-// TODO: keep the zoom in the state, like explained here
-//        https://github.com/plotly/react-plotly.js/#state-management
-//       and like we did in the history-over-time plot...
-// TODO: sync zoom across new and ref
-// TODO: sync zoom across all plots sharing the same path, like we do for images
-// TODO: add magic to e.g. compare tables with a diff  
+// The Plotly figures of a run, compared with those of its references: plotly/ decides how, and draws them. This loads
+// the files, and finds how wide the figures can be. Files are cached: switching between views doesn't fetch them again
 
-// Files are cached: switching between views doesn't fetch them again
+const no_others = [];
+// TanStack Query keeps the same array while the files are the same
+const files_of = queries => queries.map(({ data, isPending, isFetching }) => ({ data, is_loading: isPending && isFetching }));
 
-
-const px = (value, fallback) => parseFloat(String(value ?? fallback).replace(/px$/, ''));
-
-
-const PlotlyViewer = ({ output_new, output_ref, path, path_ref = path, path_groundtruth, style, side_by_side = true, layout, labels: labels_ }) => {
+// others: the references shown together with the one compared (see OutputCard), with their run and its files.
+// name, project, config: of the visualization, to remember how people want to see it. config_path: its path in
+// qaboard.yaml when it isn't the file's, e.g. for logged media.
+const PlotlyViewer = ({ output_new, output_ref, others = no_others, path, path_ref = path, path_groundtruth, style, side_by_side, layout, labels: labels_, project, config, name, config_path }) => {
   const labels = useLabels(labels_);
   const is_dark = useIsDark();
-  const width = style?.width || '840px';
+  const together = usePrefsStore(state => state.plotsZoomTogether !== false);
+  const card_id = useId();
+  // by default 840px; the configuration's or the figure's width otherwise, but never wider than the card's room
+  const [room_ref, room] = useRoom();
+  const fit = width => typeof width === 'number' ? Math.min(width, room) : width;
+  const ruler = <div ref={room_ref} aria-hidden style={{ height: 0 }}/>;
+  const width = style?.width || `${Math.min(840, room)}px`;
   const height = style?.height || '525';
 
   // plotly can be saved as embeddable stand-alone html. If the server isolates the runs' HTML (sandbox_html), its
@@ -35,12 +43,30 @@ const PlotlyViewer = ({ output_new, output_ref, path, path_ref = path, path_grou
   const sandbox = sandbox_html ? OUTPUT_FRAME_SANDBOX : undefined;
   const is_html = !!path && path.endsWith('.html');
   const can_fetch = !!output_new?.output_dir_url && !!path && !is_html;
+  usePreloadPlotly(can_fetch);
   const has_ref = !!output_ref;
   const url = (output, file) => can_fetch && output?.output_dir_url && file ? `${output.output_dir_url}/${file}` : undefined;
   const query_new = useQuery(fileQuery(url(output_new, path), { is_running: output_new?.is_running }));
   // we don't really care about errors for reference / groundtruth outputs
   const query_ref = useQuery(fileQuery(url(output_ref, path_ref), { is_running: output_ref?.is_running }));
   const query_groundtruth = useQuery(fileQuery(url(output_new, path_groundtruth), { is_running: output_new?.is_running }));
+  // the runs that aren't there, or don't have the file, aren't compared: a note says so
+  const has_file = other => !!other.output?.output_dir_url && !!other.manifest?.[path];
+  const files_others = useQueries({
+    combine: files_of,
+    queries: others.map(other => fileQuery(has_file(other) ? url(other.output, path) : undefined, { is_running: other.output?.is_running })),
+  });
+  const url_new = url(output_new, path);
+  const url_ref = url(output_ref, path_ref);
+  const figure_new = query_new.data, figure_ref = query_ref.data, figure_groundtruth = query_groundtruth.data;
+  const sides = useMemo(() => [
+    { id: 'new', label: labels.new, color: plot_color(labels.colors.new, is_dark), figure: figure_new, url: url_new },
+    ...(figure_ref ? [{ id: 'reference', label: labels.reference, color: plot_color(labels.colors.reference, is_dark), figure: figure_ref, url: url_ref }] : []),
+    ...others.flatMap((other, i) => files_others[i]?.data
+      ? [{ id: `reference ${other.id ?? other.key}`, label: other.label, color: plot_color(other.color, is_dark), figure: files_others[i].data, url: `${other.output.output_dir_url}/${path}` }]
+      : []),
+    ...(figure_groundtruth ? [{ id: 'groundtruth', label: 'Ground truth', color: Colors.GREEN2, figure: figure_groundtruth, url: path_groundtruth }] : []),
+  ], [labels, is_dark, figure_new, figure_ref, figure_groundtruth, others, files_others, url_new, url_ref, path, path_groundtruth]);
 
   if (is_html) {
     // as wide as the configured width, narrower to fit side by side in the card: a fixed width would make the run's
@@ -54,57 +80,34 @@ const PlotlyViewer = ({ output_new, output_ref, path, path_ref = path, path_grou
     </div>
   }
 
-  const queries = { new: query_new, ref: query_ref, groundtruth: query_groundtruth };
   // we wait for all the files
-  const is_loading = Object.values(queries).some(q => q.isPending && q.isFetching);
-  if (!can_fetch || is_loading || query_new.isPending) return <span/>;
+  const is_loading = [query_new, query_ref, query_groundtruth].some(q => q.isPending && q.isFetching)
+    || files_others.some(file => file.is_loading) || others.some(other => other.loading);
+  if (!can_fetch) return ruler;
+  if (is_loading || query_new.isPending) return <>{ruler}<ViewerLoading height={plot_height(layout)}/></>;
   if (query_new.isError) return <ViewerError path={path} error={query_new.error}/>
 
-  const data = {};
-  for (const [label, query] of Object.entries(queries)) {
-    if (query.data)
-      data[label] = query.data.data ?? [];
-  }
-  const layout_new = query_new.data?.layout ?? {};
-  const width_full = px(width, '840px');
-
-  if (!side_by_side) {
-    // the plot's and the configuration's widths win, like before
-    const layout_ = {
-      width: width_full,
-      ...layout_new,
-      ...layout,
-    };
-    const merged_layout = {
-      ...layout_,
-      xaxis: { ...layout_.xaxis, automargin: true },
-      yaxis: { ...layout_.yaxis, automargin: true },
-      legend: { ...layout_.legend, traceorder: 'reversed' },
-    };
-    // named and colored like the labels compared, e.g. "ISP v2 | p99"; without names, "new | p99" and "ref | p99"
-    const traces = overlay(data, has_ref, {
-      names: { new: labels.new, ref: labels.reference },
-      colors: { new: `${plot_color(labels.colors.new, is_dark)}dd`, ref: `${plot_color(labels.colors.reference, is_dark)}dd` },
-    });
-    if (traces.length === 0)
-      return <span></span>
-    return <Plot data={traces} layout={merged_layout}/>;
-  }
-
-  const layout_ = {
-    ...layout_new,
-    ...layout,
-  };
-  const merged_layout = {
-    ...layout_,
-    xaxis: { ...layout_.xaxis, automargin: true },
-    yaxis: { ...layout_.yaxis, automargin: true },
-    width: data.ref ? (width_full / 2 - 40) : width_full,
-  };
   return <>
-    <Plot key="new" data={data.new} layout={merged_layout}/>
-    {!!data.ref && <Plot key="ref" data={data.ref} layout={merged_layout}/>}
-  </>
+    {ruler}
+    <PlotComparison
+      sides={sides}
+      missing={[...(has_ref && !figure_ref ? [labels.reference] : []), ...others.filter((other, i) => !files_others[i]?.data).map(other => other.label)]}
+      width={fit(px(width, '840px'))}
+      room={style?.width ? undefined : room}
+      fit={fit}
+      layout={layout}
+      side_by_side={side_by_side}
+      project={project}
+      // the choice is for all the runs, and all the files of a visualization (e.g. one per frame)
+      plot={name ?? path}
+      name={name}
+      path={config_path ?? path}
+      config={config}
+      group={together ? `plotly:${path}` : `plotly-card:${card_id}:${url_new}:${url_ref}`}
+      together={together}
+      is_dark={is_dark}
+    />
+  </>;
 }
 
 export default PlotlyViewer;

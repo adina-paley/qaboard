@@ -13,7 +13,9 @@ QA-Board doesn't run benchmarks, repeat them or aggregate runs: the numbers, and
 IQR, rounds...), are those of the harness's file. We read:
 - pytest-benchmark (--benchmark-json), Google Benchmark (--benchmark_format=json, --benchmark_out), hyperfine
   (--export-json), Criterion (cargo criterion --message-format=json, or a target/criterion directory), JMH (-rf json),
-  `go test -bench` text output,
+  `go test -bench` text output, BenchmarkDotNet (--exporters json), Catch2 (--reporter xml),
+- load tests: k6 (--summary-export, or the data of handleSummary), vegeta (report -type=json), Locust (--csv, its
+  *_stats.csv). Each scenario is a group: its latency's percentiles, its throughput, the share of requests that failed,
 - and our own normalized format (*.benchmarks.json, qaboard/schemas/benchmarks.schema.json), that `write_benchmarks`
   writes, for harnesses we don't read, or files the web app can't read alone (a Criterion directory).
 
@@ -24,18 +26,23 @@ Times are in seconds (unit "s"). The headline `value` is the mean time per itera
 in `statistic`; files in our format can pick another statistic.
 Docs: /docs/viewers#benchmarks
 """
+import csv
 import hashlib
+import io
 import json
 import math
 import re
+import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any
+from collections.abc import Callable, Iterable
 
 from .metrics import Metric, MAX_TEXT_LENGTH
 
 
-FORMATS = ('pytest-benchmark', 'google-benchmark', 'hyperfine', 'criterion', 'jmh', 'go', 'qaboard')
+FORMATS = ('pytest-benchmark', 'google-benchmark', 'hyperfine', 'criterion', 'jmh', 'go', 'benchmarkdotnet', 'catch2', 'k6', 'vegeta', 'locust', 'qaboard')
 VERSION = 1
 SCHEMA = 'https://samsung.github.io/qaboard/benchmarks.schema.json'
 
@@ -64,16 +71,16 @@ class Benchmark:
   name: str
   value: float
   unit: str = 's'
-  group: Optional[str] = None
-  params: Dict[str, Any] = field(default_factory=dict)
-  statistic: Optional[str] = None
+  group: str | None = None
+  params: dict[str, Any] = field(default_factory=dict)
+  statistic: str | None = None
   smaller_is_better: bool = True
-  stats: Dict[str, float] = field(default_factory=dict)
-  throughput: Optional[Dict[str, Any]] = None
+  stats: dict[str, float] = field(default_factory=dict)
+  throughput: dict[str, Any] | None = None
 
-  def to_dict(self) -> Dict[str, Any]:
+  def to_dict(self) -> dict[str, Any]:
     """As in the normalized format, without empty fields"""
-    data: Dict[str, Any] = {'name': self.name}
+    data: dict[str, Any] = {'name': self.name}
     if self.group is not None:
       data['group'] = self.group
     if self.params:
@@ -91,15 +98,15 @@ class Benchmark:
     return data
 
 
-class Benchmarks(List[Benchmark]):
+class Benchmarks(list[Benchmark]):
   """The benchmarks of a file, with the file's `source` (its format) and `context`: machine, cpu, cpu_count, os, date..."""
-  def __init__(self, benchmarks: Iterable[Benchmark] = (), source: Optional[str] = None, context: Optional[Dict[str, Any]] = None):
+  def __init__(self, benchmarks: Iterable[Benchmark] = (), source: str | None = None, context: dict[str, Any] | None = None):
     super().__init__(benchmarks)
     self.source = source
-    self.context: Dict[str, Any] = context or {}
+    self.context: dict[str, Any] = context or {}
 
-  def to_dict(self) -> Dict[str, Any]:
-    data: Dict[str, Any] = {'$schema': SCHEMA, 'qaboard_benchmarks': VERSION}
+  def to_dict(self) -> dict[str, Any]:
+    data: dict[str, Any] = {'$schema': SCHEMA, 'qaboard_benchmarks': VERSION}
     if self.source:
       data['source'] = self.source
     context = _context(self.context)
@@ -109,14 +116,14 @@ class Benchmarks(List[Benchmark]):
     return data
 
 
-def _number(value: Any) -> Optional[float]:
+def _number(value: Any) -> float | None:
   """A finite number, else None (JMH writes "NaN" for errors it can't compute)"""
   if isinstance(value, bool) or not isinstance(value, (int, float)):
     return None
   return value if math.isfinite(value) else None
 
 
-def _stats(**values: Any) -> Dict[str, float]:
+def _stats(**values: Any) -> dict[str, float]:
   stats = {}
   for key, value in values.items():
     value = _number(value)
@@ -125,7 +132,7 @@ def _stats(**values: Any) -> Dict[str, float]:
   return stats
 
 
-def _scaled(stats: Dict[str, float], factor: float) -> Dict[str, float]:
+def _scaled(stats: dict[str, float], factor: float) -> dict[str, float]:
   return {k: v * factor if k in TIME_STATS or k == 'cpu_time' else v for k, v in stats.items()}
 
 
@@ -135,19 +142,19 @@ def _param(value: Any) -> Any:
   return json.dumps(value, separators=(',', ':'))
 
 
-def _params(params: Any) -> Dict[str, Any]:
+def _params(params: Any) -> dict[str, Any]:
   if not isinstance(params, dict):
     return {}
   return {str(k): _param(v) for k, v in params.items()}
 
 
-def _context(context: Dict[str, Any]) -> Dict[str, Any]:
+def _context(context: dict[str, Any]) -> dict[str, Any]:
   return {k: context[k] for k in CONTEXT if context.get(k) is not None and context.get(k) != ''}
 
 
-def _unique(benchmarks: List[Benchmark]) -> List[Benchmark]:
+def _unique(benchmarks: list[Benchmark]) -> list[Benchmark]:
   """Names are unique: the second benchmark called "x" becomes "x #2" """
-  seen: Dict[str, int] = {}
+  seen: dict[str, int] = {}
   for b in benchmarks:
     if b.name in seen:
       seen[b.name] += 1
@@ -157,11 +164,11 @@ def _unique(benchmarks: List[Benchmark]) -> List[Benchmark]:
   return benchmarks
 
 
-def _family(name: str, separator: str = '/') -> Optional[str]:
+def _family(name: str, separator: str = '/') -> str | None:
   return name.split(separator)[0] if separator in name else None
 
 
-def parse_pytest_benchmark(data: Dict) -> Benchmarks:
+def parse_pytest_benchmark(data: dict) -> Benchmarks:
   machine = data.get('machine_info') or {}
   cpu = machine.get('cpu') or {}
   system = ' '.join(str(machine[k]) for k in ('system', 'release') if machine.get(k))
@@ -195,7 +202,7 @@ def parse_pytest_benchmark(data: Dict) -> Benchmarks:
   return Benchmarks(benchmarks, 'pytest-benchmark', context)
 
 
-def _google_params(name: str) -> Dict[str, Any]:
+def _google_params(name: str) -> dict[str, Any]:
   """BM_Route/size:1024/threads:4 => {"size": "1024", "threads": "4"}. Unnamed arguments stay in the name."""
   params = {}
   for part in name.split('/')[1:]:
@@ -205,7 +212,7 @@ def _google_params(name: str) -> Dict[str, Any]:
   return params
 
 
-def parse_google_benchmark(data: Dict) -> Benchmarks:
+def parse_google_benchmark(data: dict) -> Benchmarks:
   info = data.get('context') or {}
   context = {
     'machine': info.get('host_name'),
@@ -214,7 +221,7 @@ def parse_google_benchmark(data: Dict) -> Benchmarks:
     'harness': f"Google Benchmark {info['library_version']}" if info.get('library_version') else 'Google Benchmark',
   }
   # Rows are grouped by run_name: the iterations' rows, then with --benchmark_repetitions their aggregates
-  runs: Dict[str, Dict[str, Any]] = {}
+  runs: dict[str, dict[str, Any]] = {}
   for row in data.get('benchmarks') or []:
     if row.get('error_occurred'):
       continue
@@ -258,7 +265,7 @@ def parse_google_benchmark(data: Dict) -> Benchmarks:
   return Benchmarks(benchmarks, 'google-benchmark', context)
 
 
-def parse_hyperfine(data: Dict) -> Benchmarks:
+def parse_hyperfine(data: dict) -> Benchmarks:
   benchmarks = []
   for result in data.get('results') or []:
     if _number(result.get('mean')) is None:
@@ -280,14 +287,14 @@ def parse_hyperfine(data: Dict) -> Benchmarks:
 CRITERION_THROUGHPUT = {'bytes': 'B/s', 'bytes_decimal': 'B/s', 'elements': 'elements/s'}
 
 
-def _criterion_throughput(per_iteration: Any, unit: str, mean_s: float) -> Optional[Dict[str, Any]]:
+def _criterion_throughput(per_iteration: Any, unit: str, mean_s: float) -> dict[str, Any] | None:
   per_iteration = _number(per_iteration)
   if per_iteration is None or not mean_s or unit not in CRITERION_THROUGHPUT:
     return None
   return {'value': per_iteration / mean_s, 'unit': CRITERION_THROUGHPUT[unit]}
 
 
-def parse_criterion_messages(messages: List[Dict]) -> Benchmarks:
+def parse_criterion_messages(messages: list[dict]) -> Benchmarks:
   """`cargo criterion --message-format=json`: one JSON message per line"""
   benchmarks = []
   for message in messages:
@@ -357,17 +364,17 @@ JMH_TIME = re.compile(r'^(ns|us|µs|ms|s)/op$')
 JMH_RATE = re.compile(r'^ops/(ns|us|µs|ms|s|min)$')
 
 
-def parse_jmh(data: List[Dict]) -> Benchmarks:
+def parse_jmh(data: list[dict]) -> Benchmarks:
   def base_name(entry):
     params = entry.get('params') or {}
     suffix = f"[{','.join(f'{k}={v}' for k, v in params.items())}]" if params else ''
     return f"{entry.get('benchmark')}{suffix}"
   # a benchmark run in several modes (-bm avgt,thrpt) has one entry per mode
-  counts: Dict[str, int] = {}
+  counts: dict[str, int] = {}
   for entry in data:
     counts[base_name(entry)] = counts.get(base_name(entry), 0) + 1
   benchmarks = []
-  context: Dict[str, Any] = {}
+  context: dict[str, Any] = {}
   for entry in data:
     if not isinstance(entry, dict):
       continue
@@ -411,7 +418,7 @@ def parse_jmh(data: List[Dict]) -> Benchmarks:
 GO_LINE = re.compile(r'^(Benchmark\S+?)(?:-(\d+))?\s+(\d+)\s+(.+)$')
 
 
-def _sum(values: List[float]) -> float:
+def _sum(values: list[float]) -> float:
   # in order, like the web app: Python 3.12's sum() of floats is compensated, its last digits would differ
   total = 0.0
   for v in values:
@@ -419,14 +426,14 @@ def _sum(values: List[float]) -> float:
   return total
 
 
-def _mean(values: List[float]) -> float:
+def _mean(values: list[float]) -> float:
   return _sum(values) / len(values)
 
 
 def parse_go(text: str) -> Benchmarks:
   """`go test -bench`: with -count=N each benchmark has N lines, we show their mean and standard deviation."""
-  context: Dict[str, Any] = {'harness': 'go test'}
-  runs: Dict[str, Dict[str, Any]] = {}
+  context: dict[str, Any] = {'harness': 'go test'}
+  runs: dict[str, dict[str, Any]] = {}
   pkg = None
   for line in text.splitlines():
     line = line.strip()
@@ -461,7 +468,7 @@ def parse_go(text: str) -> Benchmarks:
     rows = run['rows']
     times = [r['ns/op'] * 1e-9 for r in rows]
     mean = _mean(times)
-    stats: Dict[str, float] = {'mean': mean}
+    stats: dict[str, float] = {'mean': mean}
     if len(rows) > 1:
       stats['stddev'] = math.sqrt(_sum([(t - mean) ** 2 for t in times]) / (len(times) - 1))
       stats['min'] = min(times)
@@ -481,7 +488,187 @@ def parse_go(text: str) -> Benchmarks:
   return Benchmarks(benchmarks, 'go', context)
 
 
-def parse_normalized(data: Dict) -> Benchmarks:
+# BenchmarkDotNet names a benchmark's job in its DisplayInfo: "Codec.Encode: .NET 8.0(Runtime=.NET 8.0) [Size=64]"
+DOTNET_JOB = re.compile(r'^[^:]*: (.+?)(?: \[.*\])?$')
+
+
+def parse_benchmarkdotnet(data: dict) -> Benchmarks:
+  info = data.get('HostEnvironmentInfo') or {}
+  version, runtime = info.get('BenchmarkDotNetVersion'), str(info.get('RuntimeVersion') or '').split(' (')[0]
+  context = {
+    'cpu': info.get('ProcessorName'),
+    'cpu_count': info.get('LogicalCoreCount'),
+    'os': info.get('OsVersion'),
+    'arch': info.get('Architecture'),
+    'harness': ' '.join(x for x in ('BenchmarkDotNet', version, f'({runtime})' if runtime else '') if x),
+  }
+  # a benchmark that threw has no statistics
+  rows = [b for b in data.get('Benchmarks') or [] if isinstance(b, dict) and _number((b.get('Statistics') or {}).get('Mean')) is not None]
+  # a benchmark run by several jobs, e.g. on two runtimes, has one entry per job with the same name
+  counts: dict[str, int] = {}
+  for b in rows:
+    counts[str(b.get('FullName'))] = counts.get(str(b.get('FullName')), 0) + 1
+  benchmarks = []
+  for b in rows:
+    s = b['Statistics']
+    name = str(b.get('FullName'))
+    job = DOTNET_JOB.match(b.get('DisplayInfo') or '')
+    if counts[name] > 1 and job:
+      name = f'{name} ({job.group(1)})'
+    stats = _scaled(_stats(
+      mean=s.get('Mean'), median=s.get('Median'), stddev=s.get('StandardDeviation'), min=s.get('Min'), max=s.get('Max'),
+      iqr=s.get('InterquartileRange'), error=(s.get('ConfidenceInterval') or {}).get('Margin'), rounds=s.get('N'),
+      bytes_per_op=(b.get('Memory') or {}).get('BytesAllocatedPerOperation'),
+    ), 1e-9)
+    benchmarks.append(Benchmark(
+      name=name, group='.'.join(str(b[k]) for k in ('Namespace', 'Type') if b.get(k)) or None,
+      params={k: v for k, is_set, v in (p.partition('=') for p in (b.get('Parameters') or '').split('&')) if is_set},
+      value=stats['mean'], statistic='mean', stats=stats,
+    ))
+  return Benchmarks(benchmarks, 'benchmarkdotnet', context)
+
+
+def parse_catch2(text: str) -> Benchmarks:
+  """Catch2's `--reporter xml`: a test case has sections, that have benchmarks. Its JSON reporter leaves them out."""
+  try:
+    root = ET.fromstring(text)
+  except ET.ParseError as e:
+    raise ValueError(f'not a catch2 file: {e}') from None
+  benchmarks = []
+
+  def visit(element: ET.Element, path: tuple[str, ...]) -> None:
+    for child in element:
+      if child.tag in ('TestCase', 'Section'):
+        visit(child, (*path, child.get('name') or ''))
+      elif child.tag == 'Group':  # Catch2 v2 wraps the test cases in one
+        visit(child, path)
+      elif child.tag == 'BenchmarkResults':
+        # in nanoseconds. One that threw has no mean
+        mean = _attribute(child.find('mean'), 'value')
+        if mean is None:
+          continue
+        deviation = child.find('standardDeviation')
+        # --benchmark-no-analysis writes 0, for a spread it didn't compute: its confidence interval is 0 too
+        analyzed = _attribute(deviation, 'ci') != 0
+        stats = _scaled(_stats(
+          mean=mean, stddev=_attribute(deviation, 'value') if analyzed else None,
+          rounds=_attribute(child, 'samples'), iterations=_attribute(child, 'iterations'),
+        ), 1e-9)
+        benchmarks.append(Benchmark(
+          name='/'.join((*path, child.get('name') or '')), group=path[0] if path else None,
+          value=stats['mean'], statistic='mean', stats=stats,
+        ))
+  visit(root, ())
+  version = root.get('catch2-version')
+  return Benchmarks(benchmarks, 'catch2', {'harness': f'Catch2 {version}' if version else 'Catch2'})
+
+
+def _attribute(element: ET.Element | None, name: str) -> float | None:
+  """An XML element's attribute, as a number"""
+  try:
+    return _number(float(element.get(name, ''))) if element is not None else None
+  except ValueError:
+    return None
+
+
+ALL_REQUESTS = 'all requests'
+
+
+def _load_test(scenario: str, latencies: dict[str, Any], factor: float, throughput: Any, failed: Any, **stats: Any) -> list[Benchmark]:
+  """
+  A scenario of a load test as benchmarks: its latency's percentiles ({"95": ...}), its requests per second and which
+  percentage failed. The median has the other statistics.
+  """
+  benchmarks = []
+  percentiles = {p: value for p, value in latencies.items() if _number(value) is not None}
+  for p in sorted(percentiles, key=float):
+    benchmarks.append(Benchmark(
+      name=f'{scenario}/p{p}', group=scenario, value=percentiles[p] * factor, statistic=f'p{p}',
+      stats=_scaled(_stats(**stats, median=percentiles[p]), factor) if p == '50' else {},
+    ))
+  if _number(throughput) is not None:
+    benchmarks.append(Benchmark(name=f'{scenario}/throughput', group=scenario, value=throughput, unit='req/s', smaller_is_better=False))
+  if _number(failed) is not None:
+    benchmarks.append(Benchmark(name=f'{scenario}/failed', group=scenario, value=failed * 100, unit='%'))
+  return benchmarks
+
+
+K6_METRIC = re.compile(r'^(http_req_duration|http_reqs|http_req_failed)(?:\{(.*)\})?$')
+K6_PERCENTILE = re.compile(r'^p\(?([\d.]+)\)?$')
+
+
+def parse_k6(data: dict) -> Benchmarks:
+  """
+  k6's end-of-test summary, in its three shapes: --summary-export, the data handleSummary() gets, and the "new machine-readable"
+  one. A scenario, or any tag, has its own numbers when a threshold is about it: http_req_duration{scenario:checkout}.
+  """
+  results = data.get('results')
+  if isinstance(results, dict):
+    metrics = {m.get('name'): m.get('values') for m in results.get('metrics') or [] if isinstance(m, dict)}
+    seconds = _number((data.get('config') or {}).get('duration'))
+  else:
+    metrics = {name: m.get('values', m) for name, m in data['metrics'].items() if isinstance(m, dict)}
+    seconds = None
+  version = (data.get('metadata') or {}).get('k6_version')
+  scenarios: dict[str, dict[str, dict]] = {}
+  for name, values in metrics.items():
+    match = K6_METRIC.match(str(name))
+    # k6 adds {expected_response:true}: the requests that didn't fail
+    if not match or match.group(2) == 'expected_response:true' or not isinstance(values, dict):
+      continue
+    tags = match.group(2)
+    scenario = ALL_REQUESTS if tags is None else tags.removeprefix('scenario:') if ',' not in tags else tags
+    scenarios.setdefault(scenario, {})[match.group(1)] = values
+  benchmarks = []
+  for scenario in sorted(scenarios, key=lambda s: (s != ALL_REQUESTS, s)):
+    duration, requests, failures = (scenarios[scenario].get(k) or {} for k in ('http_req_duration', 'http_reqs', 'http_req_failed'))
+    latencies = {'50': duration['med']} if 'med' in duration else {}
+    for key, value in duration.items():
+      percentile = K6_PERCENTILE.match(key)
+      if percentile:
+        latencies.setdefault(percentile.group(1), value)
+    rate, count = _number(requests.get('rate')), _number(requests.get('count'))
+    if rate is None and count is not None and seconds:
+      rate = count / seconds
+    # in milliseconds
+    benchmarks += _load_test(scenario, latencies, 1e-3, rate, failures.get('rate', failures.get('value')),
+                             mean=duration.get('avg'), min=duration.get('min'), max=duration.get('max'), samples=count)
+  return Benchmarks(benchmarks, 'k6', {'date': (data.get('metadata') or {}).get('generated_at'), 'harness': f'k6 {version}' if version else 'k6'})
+
+
+def parse_vegeta(data: dict) -> Benchmarks:
+  """`vegeta report -type=json`, in nanoseconds. Its throughput counts the requests that succeeded"""
+  latencies = data['latencies']
+  success = _number(data.get('success'))
+  return Benchmarks(_load_test(
+    ALL_REQUESTS, {k.removesuffix('th'): v for k, v in latencies.items() if k.endswith('th')}, 1e-9, data.get('throughput'),
+    None if success is None else 1 - success, mean=latencies.get('mean'), min=latencies.get('min'), max=latencies.get('max'), samples=data.get('requests'),
+  ), 'vegeta', {'date': data.get('earliest'), 'harness': 'vegeta'})
+
+
+def parse_locust(text: str) -> Benchmarks:
+  """Locust's --csv: <prefix>_stats.csv has a row per request name, and one for all of them. In milliseconds"""
+  benchmarks = []
+  for row in csv.DictReader(io.StringIO(text)):
+    def value(column: str, row: dict = row) -> float | None:
+      try:
+        return _number(float(row.get(column) or ''))
+      except ValueError:
+        return None  # N/A, without requests
+    requests, failures = value('Request Count'), value('Failure Count')
+    if not requests:
+      continue
+    aggregated = not row.get('Type') and row.get('Name') == 'Aggregated'
+    scenario = ALL_REQUESTS if aggregated else f"{row.get('Type') or ''} {row.get('Name') or ''}".strip()
+    benchmarks += _load_test(scenario, {p: value(f'{p}%') for p in ('50', '90', '95', '99')}, 1e-3, value('Requests/s'),
+                             None if failures is None else failures / requests, mean=value('Average Response Time'), min=value('Min Response Time'), max=value('Max Response Time'), samples=requests)
+  return Benchmarks(benchmarks, 'locust', {'harness': 'Locust'})
+
+
+LOCUST_HEADER = 'Type,Name,Request Count,Failure Count,'
+
+
+def parse_normalized(data: dict) -> Benchmarks:
   """Our format: times in any of ns, us, ms, s are converted to seconds"""
   if data.get('qaboard_benchmarks') != VERSION:
     raise ValueError(f"unsupported version of the benchmarks format: {data.get('qaboard_benchmarks')!r}")
@@ -505,7 +692,11 @@ def parse_normalized(data: Dict) -> Benchmarks:
   return Benchmarks(benchmarks, data.get('source'), context)
 
 
-def detect_format(data: Any, text: str = '') -> Optional[str]:
+# Its root element, after the XML declaration: <Catch2TestRun>, or <Catch> before v3
+CATCH2_ROOT = re.compile(r'\s*(?:<\?[^>]*\?>\s*)?<Catch(?:2TestRun)?[\s>]')
+
+
+def detect_format(data: Any, text: str = '') -> str | None:
   """The format of a file, from its parsed JSON (None if it isn't JSON) or else its text"""
   if isinstance(data, dict):
     if 'qaboard_benchmarks' in data:
@@ -520,6 +711,15 @@ def detect_format(data: Any, text: str = '') -> Optional[str]:
       return 'hyperfine'
     if 'reason' in data:
       return 'criterion'
+    if isinstance(data.get('Benchmarks'), list) and isinstance(data.get('HostEnvironmentInfo'), dict):
+      return 'benchmarkdotnet'
+    metrics = data.get('metrics')
+    if isinstance(metrics, dict) and 'iterations' in metrics and 'iteration_duration' in metrics:
+      return 'k6'
+    if isinstance(results, dict) and isinstance(results.get('metrics'), list) and 'k6_version' in (data.get('metadata') or {}):
+      return 'k6'
+    if isinstance(data.get('latencies'), dict) and 'success' in data:
+      return 'vegeta'
   if isinstance(data, list) and data and all(isinstance(e, dict) and 'primaryMetric' in e for e in data):
     return 'jmh'
   if data is None:
@@ -528,19 +728,26 @@ def detect_format(data: Any, text: str = '') -> Optional[str]:
       return 'criterion'
     if re.search(r'^Benchmark\S*\s+\d+\s+\S+ ns/op', text, re.MULTILINE):
       return 'go'
+    if CATCH2_ROOT.match(text):
+      return 'catch2'
+    if text.startswith(LOCUST_HEADER):
+      return 'locust'
   return None
 
 
-PARSERS: Dict[str, Callable[[Any], Benchmarks]] = {
+PARSERS: dict[str, Callable[[Any], Benchmarks]] = {
   'pytest-benchmark': parse_pytest_benchmark,
   'google-benchmark': parse_google_benchmark,
   'hyperfine': parse_hyperfine,
   'jmh': parse_jmh,
+  'benchmarkdotnet': parse_benchmarkdotnet,
+  'k6': parse_k6,
+  'vegeta': parse_vegeta,
   'qaboard': parse_normalized,
 }
 
 
-def parse_benchmarks(text: str, format: Optional[str] = None) -> Benchmarks:
+def parse_benchmarks(text: str, format: str | None = None) -> Benchmarks:
   """The benchmarks of a file's content. Raises ValueError for unknown formats and malformed files."""
   if format is not None and format not in FORMATS:
     raise ValueError(f"unknown benchmark format {format!r}, expected one of {', '.join(FORMATS)}")
@@ -553,6 +760,10 @@ def parse_benchmarks(text: str, format: Optional[str] = None) -> Benchmarks:
     raise ValueError(f"unknown benchmark file: expected one of {', '.join(FORMATS)}")
   if format == 'go':
     parsed = parse_go(text)
+  elif format == 'catch2':
+    parsed = parse_catch2(text)
+  elif format == 'locust':
+    parsed = parse_locust(text)
   elif format == 'criterion':
     messages = [data] if isinstance(data, dict) else [json.loads(line) for line in text.splitlines() if line.strip().startswith('{')]
     parsed = parse_criterion_messages(messages)
@@ -567,7 +778,7 @@ def parse_benchmarks(text: str, format: Optional[str] = None) -> Benchmarks:
   return Benchmarks(_unique(parsed), parsed.source, parsed.context)
 
 
-def read_benchmarks(path: Union[str, Path], format: Optional[str] = None) -> Benchmarks:
+def read_benchmarks(path: str | Path, format: str | None = None) -> Benchmarks:
   """
   The benchmarks of a harness's file (or of a target/criterion directory), normalized: a list of `Benchmark`, with
   the file's `source` and `context` (machine, CPU, date, harness version) as attributes.
@@ -583,7 +794,7 @@ def read_benchmarks(path: Union[str, Path], format: Optional[str] = None) -> Ben
     raise ValueError(f'{path}: {e}') from None
 
 
-def write_benchmarks(path: Union[str, Path], benchmarks: Iterable[Union[Benchmark, Dict]], context: Optional[Dict[str, Any]] = None, source: Optional[str] = None) -> Path:
+def write_benchmarks(path: str | Path, benchmarks: Iterable[Benchmark | dict], context: dict[str, Any] | None = None, source: str | None = None) -> Path:
   """
   Writes benchmarks in QA-Board's format, that the web app shows: name the file *.benchmarks.json.
   Use it for harnesses QA-Board doesn't read, with a list of dicts {name, value, unit, stats...}, or to show a
@@ -607,7 +818,7 @@ MAX_KEY_LENGTH = 200  # backend/backend/metrics_definitions.py
 FORBIDDEN_KEYS = {'__proto__', 'constructor', 'prototype'}
 
 
-def _display_unit(seconds: List[float]) -> str:
+def _display_unit(seconds: list[float]) -> str:
   if not seconds:
     return 's'
   typical = sorted(seconds)[len(seconds) // 2]
@@ -622,22 +833,24 @@ def _hash(name: str) -> str:
 
 
 # Like the web app (is_benchmarks in webapp/src/viewers/fileTypes.js, both tested on tests/fixtures/file-types.json):
-# benchmarks.json, pytest.benchmarks.json, codec-bench.jsonl... Not a bare bench.json
-FILE_PATTERN = re.compile(r'(^|/)(([^/]*[._-])?benchmarks?|[^/]*[._-]bench)\.(json|jsonl|ndjson)$', re.IGNORECASE)
+# benchmarks.json, pytest.benchmarks.json, codec-bench.jsonl, catch2.benchmarks.xml... Not a bare bench.json. And the names
+# BenchmarkDotNet and `locust --csv locust` give: Codec.EncodeBenchmarks-report-full-compressed.json, locust_stats.csv
+FILE_PATTERN = re.compile(
+  r'(^|/)(([^/]*[._-])?benchmarks?|[^/]*[._-]bench)\.(json|jsonl|ndjson|xml)$|-report-(full|brief)(-compressed)?\.json$|(^|/)([^/]*[._-])?locust_stats\.csv$', re.IGNORECASE)
 
 
-def is_benchmarks(path: Union[str, Path]) -> bool:
+def is_benchmarks(path: str | Path) -> bool:
   """Whether a file is named like a benchmark file, as the web app's benchmark viewer recognizes them"""
   return bool(FILE_PATTERN.search(Path(path).as_posix()))
 
 
-def metric_keys(names: List[str], prefix: str = '') -> Dict[str, str]:
+def metric_keys(names: list[str], prefix: str = '') -> dict[str, str]:
   """
   Metric keys for benchmark names: lowercase snake_case, stable across commits. When names would share a key, or the
   key is too long or reserved, a hash of the name tells them apart.
   """
   slugs = {name: prefix + re.sub(r'[^a-z0-9]+', '_', name.lower()).strip('_') for name in names}
-  counts: Dict[str, int] = {}
+  counts: dict[str, int] = {}
   for slug in slugs.values():
     counts[slug] = counts.get(slug, 0) + 1
   keys = {}
@@ -660,7 +873,18 @@ def short_name(benchmark: Benchmark) -> str:
   return name
 
 
-def benchmark_metrics(path_or_benchmarks: Union[str, Path, Iterable[Benchmark]], statistic: Optional[str] = None, prefix: str = '', unit: Optional[str] = None) -> Dict[str, Metric]:
+def metric_group(benchmark: Benchmark, group: str = 'Benchmarks') -> str:
+  """
+  Where the web app shows a benchmark's metric: `group`, then the benchmark's own group as more levels, e.g.
+  "Benchmarks/BM_Encode" or "Benchmarks/tests/test_codec.py". Just `group` when that would be too long.
+  """
+  # Empty levels ("a//b", a leading "/") would make the definition invalid: we skip them
+  levels = [level.strip() for level in f"{group}/{benchmark.group or ''}".split('/')]
+  full = '/'.join(level for level in levels if level)
+  return full if len(full) <= MAX_TEXT_LENGTH else group
+
+
+def benchmark_metrics(path_or_benchmarks: str | Path | Iterable[Benchmark], statistic: str | None = None, prefix: str = '', unit: str | None = None, group: str = 'Benchmarks') -> dict[str, Metric]:
   """
   Metrics to return from run(), one per benchmark: {key: Metric(value, label=..., suffix=..., smaller_is_better=...)}.
   - path_or_benchmarks: a harness's file (see read_benchmarks), or benchmarks you read.
@@ -668,16 +892,18 @@ def benchmark_metrics(path_or_benchmarks: Union[str, Path, Iterable[Benchmark]],
     Benchmarks without it are left out.
   - prefix: for the keys, e.g. "bench_" or "codec_" when a run returns several suites.
   - unit: how to show times, ns, us, ms or s. By default, the unit of the suite's median time.
+  - group: where the web app shows them, followed by each benchmark's own group (`metric_group`), e.g.
+    "Benchmarks/BM_Encode": the web app charts them over commits without configuration.
   Times are returned in seconds, whatever the unit they are shown in (with the metric's `scale`): values stay
   comparable across commits, even if the suite's typical unit changes.
   """
   if isinstance(path_or_benchmarks, (str, Path)):
-    benchmarks: List[Benchmark] = read_benchmarks(path_or_benchmarks)
+    benchmarks: list[Benchmark] = read_benchmarks(path_or_benchmarks)
   else:
     benchmarks = list(path_or_benchmarks)
   if unit is not None and unit not in DISPLAY_UNITS:
     raise ValueError(f"unknown unit {unit!r}, expected one of ns, us, ms, s")
-  values: Dict[str, Tuple[Benchmark, float]] = {}
+  values: dict[str, tuple[Benchmark, float]] = {}
   for b in benchmarks:
     value = _number(b.value if statistic is None else b.stats.get(statistic))
     if value is not None:
@@ -686,11 +912,15 @@ def benchmark_metrics(path_or_benchmarks: Union[str, Path, Iterable[Benchmark]],
   suffix, scale = DISPLAY_UNITS[unit or _display_unit(times)]
   keys = metric_keys(list(values), prefix)
   metrics = {}
+  shorts = Counter(short_name(b) for b, _ in values.values())
   for name, (b, value) in values.items():
     label = name if len(name) <= MAX_TEXT_LENGTH else name[:MAX_TEXT_LENGTH - 1] + '…'
-    short_label = short_name(b)[:MAX_TEXT_LENGTH]
+    # "p50" says nothing when each scenario of a load test has one: "checkout/p50"
+    short = short_name(b)
+    short_label = (name if shorts[short] > 1 and len(name) <= 40 else short)[:MAX_TEXT_LENGTH]
+    shown_in = metric_group(b, group)
     if b.unit == 's':
-      metrics[keys[name]] = Metric(value, label=label, short_label=short_label, suffix=suffix, scale=scale, smaller_is_better=b.smaller_is_better)
+      metrics[keys[name]] = Metric(value, label=label, short_label=short_label, suffix=suffix, scale=scale, smaller_is_better=b.smaller_is_better, group=shown_in)
     else:
-      metrics[keys[name]] = Metric(value, label=label, short_label=short_label, suffix=f' {b.unit}'[:MAX_TEXT_LENGTH], smaller_is_better=b.smaller_is_better)
+      metrics[keys[name]] = Metric(value, label=label, short_label=short_label, suffix=f' {b.unit}'[:MAX_TEXT_LENGTH], smaller_is_better=b.smaller_is_better, group=shown_in)
   return metrics

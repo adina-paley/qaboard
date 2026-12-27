@@ -16,7 +16,8 @@ NOW = datetime.datetime(2026, 11, 18, 12, 0)
 
 
 def running_run(**data):
-  run = SimpleNamespace(id=1, data=data, is_pending=True, is_running=True, is_failed=False, reported_at=NOW - datetime.timedelta(minutes=30))
+  run = SimpleNamespace(id=1, data=data, is_pending=True, is_running=True, is_failed=False, reported_at=NOW - datetime.timedelta(minutes=30),
+                        queued_at=None, started_at=None)
   run.set_status = lambda is_pending, is_running, now=None: run.__dict__.update(is_pending=bool(is_pending or is_running), is_running=bool(is_running))
   return run
 
@@ -80,7 +81,7 @@ def test_runs_say_whether_they_send_heartbeats(outputs_api, dummy_app):
 
 def test_a_heartbeat_changes_nothing_but_revives_a_silent_run(outputs_api, dummy_app):
   run = outputs_api.test_output
-  outputs_api.Output.query.filter.return_value.with_for_update.return_value.one.return_value = run
+  outputs_api.Output.query.filter.return_value.with_for_update.return_value.populate_existing.return_value.one.return_value = run
   run.metrics = {"loss": 0.5}
   run.data = {"heartbeat": True, "silent_since": "2026-11-18T11:30:00Z"}
   run.is_failed = True

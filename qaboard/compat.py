@@ -7,40 +7,42 @@ import sys
 import json
 from pathlib import Path
 
-import click
-
+from qaboard import ui
 from qaboard.site_config import site_config, site_entry_points
+
+
+# Deprecated names of options and commands `qa` still accepts (tests/cli_surface.json keeps them)
+DEPRECATED_RENAMINGS = (
+    ('--input-path', '--input'),
+    ('--output-path', '--output'),
+    ('save_artifacts', 'save-artifacts'),
+    ('check_bit_accuracy', 'check-bit-accuracy'),
+    ('--reference-branch', '--reference'),
+    ('--batch-label', '--label'),
+    ('--inputs-database', '--database'),
+    ('--inputs-globs', 'REMOVED: Use "inputs.types" in qaboard.yaml'),
+    ('--save-manifests', '--save-manifests-in-database'),
+    ('--return-prefix-outputs-path', '--list-output-dirs'),
+    ('--ci', '--share'),
+    ('--dry-run', '--dryrun'),
+    ('--lsf-memory', '--lsf-max-memory'),
+    ('--group', '--batch'),
+    ('--groups-file', '--batches-file'),
+    ('--no-qa-database', '--offline'),
+)
 
 
 def ensure_cli_backward_compatibility():
     """Handle deprecate flag names here"""
-    renamings = (
-        ('--input-path', '--input'),
-        ('--output-path', '--output'),
-        ('save_artifacts', 'save-artifacts'),
-        ('check_bit_accuracy', 'check-bit-accuracy'),
-        ('--reference-branch', '--reference'),
-        ('--batch-label', '--label'),
-        ('--inputs-database', '--database'),
-        ('--inputs-globs', 'REMOVED: Use "inputs.types" in qaboard.yaml'),
-        ('--save-manifests', '--save-manifests-in-database'),
-        ('--return-prefix-outputs-path', '--list-output-dirs'),
-        ('--ci', '--share'),
-        ('--dry-run', '--dryrun'),
-        ('--lsf-memory', '--lsf-max-memory'),
-        ('--group', '--batch'),
-        ('--groups-file', '--batches-file'),
-        ('--no-qa-database', '--offline'),
-    )
     def renamed_deprecated(arg):
-        for before, after in renamings:
+        for before, after in DEPRECATED_RENAMINGS:
             if arg == before:
-                click.secho(f'[DEPRECATION WARNING]: "{before}" was replaced by "{after}" and will be removed in a future release.', fg='yellow')
+                ui.warning(f"{before} is deprecated, and will be removed in a future release.", hint=after.removeprefix('REMOVED: ') if after.startswith('REMOVED') else f"Use {after}")
                 return after
         return arg
     sys.argv = [renamed_deprecated(arg) for arg in sys.argv]
     if '--lsf-sequential' in sys.argv:
-        click.secho('[DEPRECATION WARNING]: "--lsf-sequential" was replaced with "--runner local"', fg='yellow', bold=True)
+        ui.warning("--lsf-sequential is deprecated.", hint="Use --runner local")
 
 
 
@@ -93,30 +95,86 @@ def _load_path_mappings():
 
 mappings = _load_path_mappings()
 
-# TODO: ideally parameterizable, but too painful and near-zero chance of name collision
-re_algo_inputs = re.compile(r"\\\\netapp\\vol23_algo\\([^\\]+)[\\_]inputs")
+
+def _load_path_rewrites():
+  """
+  Rewrites of the Windows paths linux_to_windows gives, from site config (QABOARD_PATH_REWRITES, env var or site
+  package): a JSON list of [regex, replacement] pairs (Python's re.sub syntax), the first that matches is applied once.
+  E.g. when a share has a faster or preferred alias for some of its folders.
+  """
+  raw = site_config("QABOARD_PATH_REWRITES", "[]")
+  try:
+    return tuple((re.compile(pattern), replacement) for pattern, replacement in json.loads(raw))
+  except (json.JSONDecodeError, TypeError, ValueError, re.error):
+    ui.warning("QABOARD_PATH_REWRITES is not a JSON list of [regex, replacement] pairs: it's ignored")
+    return ()
+
+rewrites = _load_path_rewrites()
+
+
+def pasted_path(text: str) -> str:
+  """
+  A path as people paste it, without the spaces around it and the quotes around it: Explorer's "Copy as path" adds
+  double quotes, e.g. "\\\\server\\share\\folder"
+  """
+  text = text.strip()
+  while len(text) >= 2 and text[0] == text[-1] and text[0] in '"\'':
+    text = text[1:-1].strip()
+  return text
+
+
+# C:, C:\..., C:/..., \\server\share, //server/share, or a path with backslashes
+_windows_path = re.compile(r'^(?:[A-Za-z]:(?:[\\/]|$)|\\\\|//(?!/))')
+
+
+def is_windows_path(path: str) -> bool:
+  """Whether it's a path as Windows users write it: a drive letter, a share (\\\\server\\share or //server/share), or backslashes"""
+  return bool(_windows_path.match(path)) or '\\' in path
+
+
+def _windows_root(prefix: str) -> str:
+  """A mapping's Windows prefix, compared: backslashes, without the one at its end (Z:\\ is Z:)"""
+  return prefix.replace('/', '\\').rstrip('\\')
+
+
+def windows_roots() -> list[str]:
+  """The Windows shares and drives of the path mappings (QABOARD_PATH_MAPPINGS), as people write them: what a Windows path must start with"""
+  return list(dict.fromkeys(_windows_root(windows) for windows, _ in mappings))
+
+
+def mapped_to_linux(path: str):
+  """
+  The Linux path of a Windows path, by the first path mapping whose share or drive it's in, None if it's in none.
+  Slashes or backslashes, share and drive names in any case, \\\\server\\share2 isn't in \\\\server\\share.
+  """
+  windows = path.replace('/', '\\')
+  for path_windows, path_linux in mappings:
+    root = _windows_root(path_windows)
+    if not root or not windows.lower().startswith(root.lower()):
+      continue
+    rest = windows[len(root):]
+    if rest and not rest.startswith('\\'):
+      continue
+    linux = path_linux.rstrip('/')
+    return (linux + rest.replace('\\', '/')) or '/'
+  return None
 
 
 def windows_to_linux(path : str) -> str:
-  path = path.replace('/', '\\')
-  for path_windows, path_linux in mappings:
-    path_windows_re = re.escape(path_windows)
-    if re.match(path_windows_re, path, re.IGNORECASE):
-      path = re.sub(path_windows_re, path_linux, path, count=1, flags=re.IGNORECASE)
-      break
-  return path.replace('\\', '/')
+  """The Linux path of a Windows path (mapped_to_linux), else the same path with slashes"""
+  linux = mapped_to_linux(path)
+  return linux if linux is not None else path.replace('\\', '/')
 
 def linux_to_windows(path : str) -> str:
   for path_windows, path_linux in mappings:
     if path.startswith(path_linux):
-      path = path.replace(path_linux, path_windows)
+      path = path_windows + path[len(path_linux):]
       break
   path = path.replace('/', '\\')
-  match_algo_inputs = re_algo_inputs.match(path)
-  if match_algo_inputs:
-    # /algo/CIS/inputs is a symlink to /algo/CIS_inputs, we prefer the later
-    # /algo is split into multiple volumes, it is not as transparent on windows as on linux
-    path = rf"\\netapp\vol24_algo\{match_algo_inputs.group(1)}_inputs{path[match_algo_inputs.end():]}"
+  for pattern, replacement in rewrites:
+    if pattern.search(path):
+      path = pattern.sub(replacement, path, count=1)
+      break
   return path
 
 
@@ -146,6 +204,6 @@ def fix_linux_permissions(path: Path):
         hook(path)
         return
   except Exception as e:
-    click.secho(f'WARNING: fix_permissions hook failed: {e}', err=True)
+    ui.warning(f"The site's fix_permissions hook failed: {e}")
     return
-  click.secho("... No fix_permissions hook installed, skipping", err=True, fg='yellow')
+  ui.echo("No fix_permissions hook installed: permissions are left as they are.", fg='yellow')

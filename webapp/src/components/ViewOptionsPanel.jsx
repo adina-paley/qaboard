@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import styled from "styled-components";
 import {
   Classes,
@@ -9,23 +9,27 @@ import {
   Icon,
   InputGroup,
   PopoverNext,
+  SegmentedControl,
   Tooltip,
 } from "@blueprintjs/core";
 import { is_image } from "../viewers/images/utils";
-import { has_run_view, run_shown } from "../viewers/runView";
+import { ALL_PLOTS, is_plot } from "../viewers/plotly/choice";
+import { has_run_view, is_visualization_shown, run_shown } from "../viewers/runView";
 import { DEFAULT_MODE, MODES } from "../image-viewer/modes";
 import DynamicOptionControl from "./DynamicOptionControl";
 import { defaultRule, optionLabel, resolveOptionValue } from "../utils/dynamicOptions";
 import SidePanel from "./SidePanel";
+import { AddVisualization } from "./AddVisualization";
 import { SharedSettings, useSharedConfiguration, useHideSharedSettings, useShortenLongSettings } from "../configurations/ConfigurationsTags";
 import { HideSharedSwitch, ShortenLongSettingsSwitch } from "../configurations/ConfigurationOverview";
 import { FileOptionSwitches, file_options_summary } from "../viewers/bit_accuracy/utils";
-import { usePrefsStore, useOutputCardDensity, useRunNameOrigin } from "../stores/prefs";
+import { usePrefsStore, useRunNameOrigin } from "../stores/prefs";
+import { RunsLayoutContext, is_dense, setRunsLayout, useContactSheet } from "../layouts/layout";
 import { run_name_origin_options } from "./RunInfoMenu";
-import { OutputCardDensityControl } from "./DensityControl";
-import { order_labels, run_sort_keys, default_sort_order, effective_sort_order, change_key, sort_label as sort_key_label } from "../selectors/sorting";
+import { useSides } from "../hooks";
+import { several_shown } from "../comparison/sides";
 
-// The commit page's View options: what the views of the runs' results show, and in which order.
+// The commit page's View options: what the views of the runs' results show. Their order is above the runs (src/attention/RunsToolbar.jsx).
 // Docked on the right of the page (see SidePanel), they only list what changes the views selected.
 
 const Meta = styled.span`
@@ -72,6 +76,7 @@ const OptionHeader = styled.div`
 const noop = () => {};
 const no_options = {};
 const no_files = new Set();
+const no_names = [];
 
 // "show_debug" -> "Show debug"
 const humanize = name => optionLabel(name);
@@ -86,23 +91,32 @@ const Explained = ({ label, explanation, className }) => explanation
     </Tooltip>
   : <span className={className}>{label}</span>;
 
+const comparison_details_options = [
+  { value: 'line', label: 'One line' },
+  { value: 'matrices', label: 'Matrices' },
+];
+const plot_view_options = [
+  { value: 'auto', label: 'Auto' },
+  { value: 'overlay', label: 'Overlay' },
+  { value: 'side-by-side', label: 'Side by side' },
+];
+const matrix_layout_options = [
+  { value: 'auto', label: 'Metrics matrix: the longer list down the rows' },
+  { value: 'results', label: 'Metrics matrix: a row per result' },
+  { value: 'metrics', label: 'Metrics matrix: a row per metric' },
+];
+
 const ViewOptionsPanel = ({
+  project,
   controls,
   visualizations,
   controls_extra,
   selected_views,
   new_batch,
-  available_metrics,
-  sort_by,
-  default_sort_by,
-  sort_order,
   onToggle,
   // (changes) => {}, e.g. how image viewers compare images
   onUpdateControls = noop,
   onToggleShow,
-  onUpdate,
-  has_tuning,
-  tuned_params,
   dynamic_options = no_options,
   onUpdateDynamicOption = noop,
   onResetDynamicOption = noop,
@@ -110,14 +124,16 @@ const ViewOptionsPanel = ({
   has_changes = false,
   onResetControls = noop,
   visualizations_with_files = no_files,
+  // the names of the views the app adds by itself to runs started from code ("Logged series"...: viewers/runView.js)
+  automatic_views = no_names,
   docs_root = '/',
   // below the page's fixed header
   top = 0,
   // open or collapsed (see useSidePanelExpanded)
   expanded,
   setExpanded,
+  size,
   // incremented to bring the Files to show into view, e.g. after users choose an option for all runs again from a run's card
-  revealFiles = 0,
   // { id }, a new object each time a section should open and come into view, e.g. the output files' options
   revealSection = null,
   // the output files' options, e.g. show_all_files, from the URL
@@ -132,7 +148,6 @@ const ViewOptionsPanel = ({
     viewers: true,
     configuration: true,
     files: true,
-    sorting: true,
   });
 
   const [visualizationFilter, setVisualizationFilter] = useState("");
@@ -140,13 +155,6 @@ const ViewOptionsPanel = ({
   const shared = useSharedConfiguration();
   const hide_shared = useHideSharedSettings();
   const shorten_long = useShortenLongSettings();
-
-  const [prev_reveal_files, setPrevRevealFiles] = useState(revealFiles);
-  if (revealFiles !== prev_reveal_files) {
-    setPrevRevealFiles(revealFiles);
-    setScrollTo({ id: 'dynamic_options' });
-    setExpandedSections(prev => ({ ...prev, dynamic_options: true }));
-  }
 
   const [prev_reveal_section, setPrevRevealSection] = useState(revealSection);
   if (revealSection !== prev_reveal_section) {
@@ -158,9 +166,17 @@ const ViewOptionsPanel = ({
   }
 
   // users' preferences, not the project's: not reset with the view options
-  const card_density = useOutputCardDensity();
-  const contact_sheet = usePrefsStore(state => state.imageContactSheet);
-  const setContactSheet = usePrefsStore(state => state.setImageContactSheet);
+  const contact_sheet = useContactSheet();
+  // tiles and rows show each run's cover: the images' layout is the one of the switch above them
+  const has_sheet = !is_dense(useContext(RunsLayoutContext));
+  const sides = useSides();
+  const compares_several = several_shown(sides);
+  const comparison_details = usePrefsStore(state => state.comparisonDetails);
+  const setComparisonDetails = usePrefsStore(state => state.setComparisonDetails);
+  const matrix_layout = usePrefsStore(state => state.metricsMatrixLayout);
+  const setMatrixLayout = usePrefsStore(state => state.setMetricsMatrixLayout);
+  const plot_view = usePrefsStore(state => state.plotViews?.[project ?? '']?.[ALL_PLOTS]) ?? 'auto';
+  const setPlotView = usePrefsStore(state => state.setPlotView);
   const run_name_origin = useRunNameOrigin();
   const setRunNameOrigin = usePrefsStore(state => state.setRunNameOrigin);
 
@@ -173,18 +189,17 @@ const ViewOptionsPanel = ({
 
   // undefined while we don't know
   const nb_runs = new_batch.outputs ? Object.keys(new_batch.outputs).length : undefined;
-  const shows_cards = (selected_views.includes('output-list') || selected_views.includes('bit-accuracy')) && nb_runs !== 0;
+  const shows_cards = (selected_views.includes('visualizations') || selected_views.includes('output-files')) && nb_runs !== 0;
   // only the visualizations view shows visualizations, and uses their options
-  const shows_visualizations = selected_views.includes('output-list') && nb_runs !== 0;
+  const shows_visualizations = selected_views.includes('visualizations') && nb_runs !== 0;
   // the output files view lists files
-  const shows_files = selected_views.includes('bit-accuracy') && nb_runs !== 0;
+  const shows_files = selected_views.includes('output-files') && nb_runs !== 0;
   const file_options_on = file_options_summary(file_options);
   const has_images = visualizations.some(v => is_image(v));
+  const has_plots = shows_cards && visualizations.some(is_plot);
   // `diff` is how URLs said "difference" before there were comparison modes
   const image_mode = controls.image_mode ?? (controls.diff ? 'difference' : DEFAULT_MODE);
   const image_mode_label = MODES.find(m => m.value === image_mode)?.label ?? image_mode;
-  // the summary doesn't list runs
-  const sorting_applies = selected_views.some(view => view !== 'summary');
 
   // A visualization is shown unless hidden by default, or if users chose to show it
   const isVisualizationEnabled = (view) =>
@@ -192,15 +207,24 @@ const ViewOptionsPanel = ({
 
   // Which visualizations have files is known as the cards load their runs' files
   const knows_files = visualizations_with_files.size > 0;
-  const has_files = view => !knows_files || visualizations_with_files.has(view.name || view.path);
-  const visualizations_in_runs = visualizations.filter(has_files);
+  // those people added stay listed, so they can remove them
+  const has_files = view => !knows_files || !!view.added || visualizations_with_files.has(view.name || view.path);
   const visualizations_without_files = visualizations.filter(view => !has_files(view));
+  // what the app adds by itself comes first, as on the cards: shown unless people hide it
+  const automatic = automatic_views.filter(name => !visualizations.some(view => view.name === name)).map(name => ({ name, automatic: true }));
+  const visualizations_in_runs = [...automatic, ...visualizations.filter(has_files)];
   const nb_shown = visualizations_in_runs.filter(isVisualizationEnabled).length;
 
-  const visualizations_by_name = new Map(visualizations.map(v => [v.name, v]));
+  // with the app's own, e.g. the frames of a run's images (their :frame slider)
+  const visualizations_by_name = new Map([...automatic, ...visualizations].map(v => [v.name, v]));
+  // shown on a card at least: runs can ask for their own (viewers/runView.js)
+  const asked_by_runs = Object.values(new_batch.outputs ?? {}).map(run => run_shown(run, visualizations));
+  const is_on_a_card = view => view.automatic || asked_by_runs.length === 0
+    ? isVisualizationEnabled(view)
+    : asked_by_runs.some(asked => is_visualization_shown(view, controls, asked));
   const isForDisplayedVisualization = option => option.views?.some(viewName => {
     const view = visualizations_by_name.get(viewName);
-    return !!view && isVisualizationEnabled(view);
+    return !!view && is_on_a_card(view);
   });
   // Options for the visualizations shown (or for none in particular)
   const shown_options = Object.entries(dynamic_options || {})
@@ -227,6 +251,10 @@ const ViewOptionsPanel = ({
     />}
   />;
 
+  const added = Array.isArray(controls.added) ? controls.added : [];
+  const changeAdded = views => onUpdateControls({ added: views.length > 0 ? views : undefined });
+  const removeAdded = name => changeAdded(added.filter(view => view.name !== name));
+
   const filter = visualizationFilter.toLowerCase();
   const visualization_switches = visualizations_in_runs
     .filter(view => !filter || (view.label || view.name || view.path).toLowerCase().includes(filter))
@@ -238,28 +266,29 @@ const ViewOptionsPanel = ({
         onChange={onToggleShow(view.name)}
         labelElement={<>
           {view.label || view.name || view.path}
+          {view.automatic && <Tag minimal style={{ marginLeft: 6 }} title="Runs started from code show it without anything in qaboard.yaml">logged</Tag>}
+          {view.added && <Tooltip content={<span>Added from here: <code>{view.path}</code></span>} placement="left">
+            <Button
+              size="small"
+              variant="minimal"
+              icon="cross"
+              aria-label={`Remove ${view.name}`}
+              style={{ marginLeft: 2, minHeight: 0, minWidth: 0, padding: '0 2px' }}
+              onClick={event => { event.preventDefault(); removeAdded(view.name); }}
+            />
+          </Tooltip>}
           {nb_asking > 0 && <Tag minimal style={{ marginLeft: 6 }} title={`${nb_asking} run${nb_asking === 1 ? ' shows' : 's show'} it by default: their own view`}>{nb_asking} run{nb_asking === 1 ? '' : 's'}</Tag>}
         </>}
       />;
     });
 
   const viewer_switches = [
-    ...(has_images ? [<OptionHeader key="image_mode" style={{ marginBottom: 8 }}>
-      <Explained label="Compare images" explanation="How the image viewers show the new and reference images: side by side, with a wipe, one at a time (single), or their difference. You can also pick it above any image, or with the keys 1 to 4." />
-      <div className="option-actions">
-        <HTMLSelect
-          value={image_mode}
-          onChange={event => onUpdateControls({ image_mode: event.target.value, diff: undefined })}
-          aria-label="Compare images"
-          options={MODES.map(({ value, label }) => ({ value, label }))}
-        />
-      </div>
-    </OptionHeader>,
-    <Switch
+    // how images are compared (side by side, wipe...) is picked above the images, for all of them
+    ...(has_images && has_sheet ? [<Switch
       key="image_contact_sheet"
       checked={contact_sheet}
-      onChange={event => setContactSheet(event.currentTarget.checked)}
-      labelElement={<Explained label="Images as a contact sheet" explanation="The images of each run in one row, without their toolbar: scan down the page to compare the runs. The ⋯ button on the images shows the toolbar. Remembered in this browser." />}
+      onChange={event => setRunsLayout(event.currentTarget.checked ? 'sheet' : 'cards')}
+      labelElement={<Explained label="Images as a contact sheet" explanation="The images of each run in one row, without their toolbar: scan down the page to compare the runs. The images' Regular view button turns it off, ⋯ shows their toolbar. The same as Sheet, above the runs. Remembered in this browser." />}
     />] : []),
     ...controls_extra.map(control => <Switch
       key={control.name}
@@ -272,7 +301,7 @@ const ViewOptionsPanel = ({
   const dynamic_options_help = <div style={{ maxWidth: 300, padding: 12 }}>
     <p>Some visualizations have several files per run, like one per frame: their <code>path</code> in <em>qaboard.yaml</em> has
       parts that vary, like <code>:frame</code> in <code>frames/:frame.png</code>.</p>
-    <p>Pick the file to show. It applies to all runs, unless you choose it per run.</p>
+    <p>Pick the file to show. It applies to all runs, unless you choose it per run. You can also change it from any run's card.</p>
     <a href={`${docs_root}docs/visualizations#dynamic-visualizations`} target="_blank" rel="noopener noreferrer">Learn more</a>
   </div>;
 
@@ -347,23 +376,12 @@ const ViewOptionsPanel = ({
     );
   });
 
-  // The default sort, e.g. the project's main metric, or the batches when runs come from several, is marked as such
-  const default_by = default_sort_by ?? 'test_input_path';
-  const sort_value = sort_by ?? default_by;
-  const default_mark = key => key === default_by ? ' (default)' : '';
-  const [ascending_label, descending_label] = order_labels(sort_value);
-  const order = effective_sort_order(sort_value, sort_order);
-  // what runs can be sorted by: batches and databases when they differ, or when sorted by them
-  const run_values = key => new Set(Object.values(new_batch.outputs ?? {}).map(o => key === 'data.batch' ? o.data?.batch : o.test_input_database).filter(Boolean)).size;
-  const run_keys = Object.keys(run_sort_keys)
-    .filter(key => !['data.batch', 'test_input_database'].includes(key) || key === sort_value || run_values(key) > 1);
+  // the Metrics table has two columns per metric. With several references, people uncheck those they don't want
+  const can_hide_reference = selected_views.includes('metrics-table') && !compares_several && new_batch.metrics_with_refs?.size > 0;
 
   // What differs from the project's defaults, whatever the view: counted in the header, a dot on the rail's icons
-  const sort_label = key => sort_key_label(key, available_metrics);
-  const order_label = (order === 1 ? ascending_label : descending_label).toLowerCase();
-  const sort_changed = (sort_by !== undefined && sort_by !== default_by) || order !== default_sort_order(sort_value);
   const changes = {
-    visualizations: visualizations
+    visualizations: [...automatic, ...visualizations]
       .filter(view => isVisualizationEnabled(view) === !!view.default_hidden)
       .map(view => `${view.label || view.name || view.path} ${isVisualizationEnabled(view) ? 'shown' : 'hidden'}`)
       .concat(nb_runs_with_view > 0 && !run_views_on ? ["Each test's own view off"] : []),
@@ -386,25 +404,26 @@ const ViewOptionsPanel = ({
       ...(shared?.collapse && !hide_shared ? ['Shared settings shown in each run'] : []),
       ...(!shorten_long ? ['Long settings shown in full'] : []),
     ],
-    display: [],
+    display: can_hide_reference && controls.hide_reference ? ['Reference hidden in the table'] : [],
     files: file_options_on.map(option => `Output files: ${option}`),
-    sorting: sort_changed ? [`Sorted by ${sort_label(sort_value)}, ${order_label}`] : [],
   };
 
   const viewers_on = controls_extra.filter(control => !!controls[control.name]).map(control => control.label || humanize(control.name));
   const viewers_summary = [
-    ...(has_images ? [`Images ${image_mode_label.toLowerCase()}`] : []),
+    ...(has_images && has_sheet ? [contact_sheet ? 'Images as a contact sheet' : 'Contact sheet off'] : []),
+    ...(has_plots && plot_view !== 'auto' ? [`Plots ${plot_view === 'overlay' ? 'on the same axes' : 'side by side'}`] : []),
     ...(viewers_on.length > 0 ? [`${viewers_on.join(', ')} on`] : controls_extra.length > 0 ? ['others off'] : []),
   ].join(', ');
   const sections = [
     shows_visualizations && {
       id: 'visualizations',
       title: 'Visualizations',
+      short: 'Visuals',
       icon: 'media',
       summary: `${nb_shown} of ${visualizations_in_runs.length} shown`,
       meta: visualizations.length > 0 && <Meta>{nb_shown} of {visualizations_in_runs.length} shown</Meta>,
       content: <>
-        {visualizations.length === 0 && <Hint>None declared in <em>qaboard.yaml</em>. Runs started from code always show what they logged: series, test reports, benchmarks, profiles.</Hint>}
+        {visualizations.length === 0 && <Hint>None declared in <em>qaboard.yaml</em>. Runs started from code show what they logged: series, media, test reports, benchmarks, profiles, and their images. Add one below.</Hint>}
         {visualizations_in_runs.length > 8 && <InputGroup
           leftIcon="search"
           placeholder="Filter visualizations"
@@ -423,11 +442,20 @@ const ViewOptionsPanel = ({
             explanation={visualizations_without_files.map(view => view.label || view.name || view.path).join(', ')}
           />
         </Hint>}
+        <AddVisualization
+          project={project}
+          views={visualizations}
+          runs={(new_batch.filtered?.outputs ?? Object.keys(new_batch.outputs ?? {})).map(id => new_batch.outputs?.[id])}
+          added={added}
+          onChangeAdded={changeAdded}
+          docs_root={docs_root}
+        />
       </>,
     },
     shows_visualizations && option_rows.length > 0 && {
       id: 'dynamic_options',
       title: 'Files to show',
+      short: 'Files',
       icon: 'document',
       summary_has_changes: true,
       summary: option_infos.map(({ label, isSync, picked, selectedValue, default_label }) =>
@@ -437,16 +465,37 @@ const ViewOptionsPanel = ({
       </PopoverNext>,
       content: option_rows,
     },
-    shows_cards && viewer_switches.length > 0 && {
+    shows_cards && (viewer_switches.length > 0 || has_plots) && {
       id: 'viewers',
       title: 'Viewers',
+      short: 'Viewers',
       icon: 'eye-open',
       summary: viewers_summary,
-      content: viewer_switches,
+      content: <>
+        {viewer_switches}
+        {has_plots && <OptionGroup>
+          <OptionHeader>
+            <Explained
+              className="option-label"
+              label="Plots"
+              explanation="Overlay: on the same axes, the references' curves dashed. Side by side: a plot each, that zoom together. Auto: what qaboard.yaml says for each plot, else the same axes, unless plots would hide each other. Replaces what you chose above each plot. Remembered in this browser, for this project."
+            />
+          </OptionHeader>
+          <SegmentedControl
+            aria-label="Plots: overlay or side by side"
+            size="small"
+            fill
+            options={plot_view_options}
+            value={plot_view}
+            onValueChange={view => setPlotView(project, ALL_PLOTS, view === 'auto' ? undefined : view)}
+          />
+        </OptionGroup>}
+      </>,
     },
     shows_files && {
       id: 'files',
       title: 'Output files',
+      short: 'Outputs',
       icon: 'folder-close',
       summary: file_options_on.length > 0 ? file_options_on.join(', ') : 'Changed files only',
       content: <FileOptionSwitches options={file_options} toggle={onToggleFileOption} />,
@@ -454,6 +503,7 @@ const ViewOptionsPanel = ({
     shared?.tokens.length > 0 && {
       id: 'configuration',
       title: 'Configuration',
+      short: 'Config',
       icon: 'properties',
       summary: `${shared.tokens.length} settings shared by all ${shared.runs} runs${shared.collapse ? (hide_shared ? ', hidden in each run' : ', shown in each run') : ''}`,
       meta: <Meta>{shared.tokens.length} shared</Meta>,
@@ -469,24 +519,52 @@ const ViewOptionsPanel = ({
     {
       id: 'display',
       title: 'Display',
+      short: 'Display',
       icon: 'list-detail-view',
       summary: [
-        shows_cards && `${card_density === 'compact' ? 'Compact' : 'Comfortable'} cards`,
+        can_hide_reference && controls.hide_reference && 'reference hidden',
         `batch & database in names: ${run_name_origin_options.find(o => o.value === run_name_origin)?.label.toLowerCase()}`,
       ].filter(Boolean).join(', '),
       content: <>
-        {shows_cards && <OptionGroup>
+        {can_hide_reference && <OptionGroup>
+          <Switch
+            checked={!!controls.hide_reference}
+            onChange={() => onUpdateControls({ hide_reference: controls.hide_reference ? undefined : true })}
+            labelElement={<Explained label="Hide the reference" explanation="A column per metric instead of two in the Metrics table: only the new runs' values. The Diff view shows the changes." />}
+          />
+        </OptionGroup>}
+        {/* with 3 results or more shown (src/comparison/sides.js) */}
+        {shows_cards && compares_several && <OptionGroup>
           <OptionHeader>
-            <span className="option-label">Run cards</span>
-            <div className="option-actions"><OutputCardDensityControl/></div>
+            <Explained
+              className="option-label"
+              label="Comparison details"
+              explanation="One line: each result's main metric, and a warning when a result's run differs or is missing. Matrices: every metric of every result, and the settings that differ. A run's Details button shows them for that run."
+            />
+            <div className="option-actions">
+              <SegmentedControl
+                aria-label="Comparison details"
+                size="small"
+                options={comparison_details_options}
+                value={comparison_details}
+                onValueChange={setComparisonDetails}
+              />
+            </div>
           </OptionHeader>
+          <HTMLSelect
+            value={matrix_layout}
+            onChange={event => setMatrixLayout(event.target.value)}
+            aria-label="Metrics matrix layout"
+            options={matrix_layout_options}
+            fill
+          />
         </OptionGroup>}
         <OptionGroup>
           <OptionHeader>
             <Explained
               className="option-label"
               label="Batch & database in names"
-              explanation="Runs' names can start with the batch and the database of their input, e.g. when one batch runs several batches of qaboard.yaml on the same images. Hover a run's name to see them."
+              explanation="Runs' names can start with their batch and the database of their input. Hover a run's name to see them."
             />
           </OptionHeader>
           <HTMLSelect
@@ -500,74 +578,23 @@ const ViewOptionsPanel = ({
         </OptionGroup>
       </>,
     },
-    {
-      id: 'sorting',
-      title: 'Sort runs',
-      icon: 'sort',
-      summary_has_changes: true,
-      summary: sorting_applies ? `${sort_label(sort_value)}, ${order_label}` : 'Not used by the summary',
-      content: <>
-        {!sorting_applies && <Hint>Applies to the tables and the run cards, not to the summary.</Hint>}
-        <div style={{ display: 'flex', gap: 6 }}>
-          <HTMLSelect
-            value={sort_value}
-            onChange={onUpdate('sort_by')}
-            aria-label="Sort runs by"
-            fill
-          >
-            <optgroup label="Runs">
-              {run_keys.map(key => <option key={key} value={key}>{run_sort_keys[key].label}{default_mark(key)}</option>)}
-            </optgroup>
-            {has_tuning && <optgroup label="Tuning parameters">
-              {tuned_params.map(param =>
-                <option key={param} value={param}>
-                  {param} ({new_batch.extra_parameters[param].size} values)
-                </option>
-              )}
-            </optgroup>}
-            <optgroup label="Metrics">
-              {[...new_batch.used_metrics].filter(m => !!available_metrics[m]).map(m => available_metrics[m]).map(
-                m => (
-                  <option key={m.key} value={m.key}>
-                    {m.label}{default_mark(m.key)}
-                  </option>
-                )
-              )}
-            </optgroup>
-            {/* how much each run changed vs its reference run, better or worse: what the Metrics Diff shows */}
-            {new_batch.metrics_with_refs?.size > 0 && <optgroup label="Change vs reference">
-              {[...new_batch.metrics_with_refs].filter(m => !!available_metrics[m]).map(m => available_metrics[m]).map(
-                m => <option key={m.key} value={change_key(m.key)}>Change of {m.label}</option>
-              )}
-            </optgroup>}
-          </HTMLSelect>
-          <HTMLSelect
-            value={order}
-            onChange={onUpdate('sort_order')}
-            aria-label="Sort order"
-            style={{ minWidth: 118 }}
-          >
-            <option value={-1}>{descending_label}</option>
-            <option value={1}>{ascending_label}</option>
-          </HTMLSelect>
-        </div>
-      </>,
-    },
   ].filter(Boolean).map(section => ({ ...section, changes: changes[section.id], isOpen: expandedSections[section.id] }));
 
   return <SidePanel
     title="View options"
+    railLabel="Options"
     shortcut="o"
     top={top}
     expanded={expanded}
     setExpanded={setExpanded}
+    size={size}
     sections={sections}
     onToggleSection={toggleSection}
     onOpenSection={id => setExpandedSections(prev => ({ ...prev, [id]: true }))}
     changes={Object.values(changes).flat()}
     reset={has_changes ? {
       onClick: onResetControls,
-      tooltip: "Back to the project's defaults: visualizations, files to show, viewers and output files. The sorting stays.",
+      tooltip: "Back to the project's defaults: visualizations, files to show, viewers and output files.",
     } : undefined}
     scrollTo={scroll_to}
   >

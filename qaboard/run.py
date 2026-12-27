@@ -1,20 +1,50 @@
 import os
-import sys
 import json
 import copy
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
-from typing import List, Dict, Optional, Any
+from typing import Any
 
 import click
 
 from .conventions import serialize_config, output_dirs_for_input_part
 from .attempts import latest_dir
+from .payloads import sent_input_metadata
 from .utils import merge, input_metadata
+
+def _win_normalize(p: Path) -> Path:
+    """Strip Windows extended-length prefixes (`\\\\?\\UNC\\` -> `\\\\`, `\\\\?\\` -> ``) so resolved paths compare with .relative_to(); for path COMPARISON only (plain form may exceed MAX_PATH)."""
+    s = str(p)
+    if s.startswith('\\\\?\\UNC\\'):
+        return type(p)('\\\\' + s[8:])
+    if s.startswith('\\\\?\\'):
+        return type(p)(s[4:])
+    return p
+
+
+# The extra parameter that gives a run the region of its input it's about (RunContext.input_region)
+INPUT_REGION = 'input_region'
+
+
+def _bucket_location(database):
+    from .bucket_inputs import location
+    return location(database)
+
+
+def _fetch_bucket_input(database, input_path):
+    from . import bucket_inputs
+    if not bucket_inputs.is_downloaded(database):
+        return
+    import click
+    try:
+        bucket_inputs.fetch(database, input_path, echo=lambda message: click.echo(message, err=True))
+    except bucket_inputs.BucketInputsError as e:
+        from .ui import fail
+        fail(str(e))
 
 
 @dataclass
-class RunContext():
+class RunContext:
     """
     All the information describing a single `qa run`.
     It will be passed to the user's run(context) function.
@@ -25,13 +55,13 @@ class RunContext():
 
     platform: str               # defaults to linux/windows
 
-    configurations: List[Any]   # list of "configurations", meaning is user-defined 
-    extra_parameters: Dict[str, Any] = field(default_factory=dict)  # used for tuning
+    configurations: list[Any]   # list of "configurations", meaning is user-defined 
+    extra_parameters: dict[str, Any] = field(default_factory=dict)  # used for tuning
 
-    batch: Optional[str] = None # the name of the --batch it comes from
+    batch: str | None = None # the name of the --batch it comes from
 
-    input_metadata: Dict = field(default_factory=dict)
-    click_context: Optional[click.Context] = None
+    input_metadata: dict = field(default_factory=dict)
+    click_context: click.Context | None = None
 
     # If we're in a batch, how we want the job to be executed by an async job runner
     # TODO: At some point we may prefer to give users tuning parameters via "configurations" only,
@@ -39,22 +69,43 @@ class RunContext():
     # has_tuning: Bool       # whether the run was provided tuning parameters
     #       Then we'd need to introduce has_tuning as a database field, and change how the frontend displays results
     #       > Or IMHO it's simpler to stay backward compatible and restore configurations/extra_params in api.py...
-    job_options: Dict[str, Any] = field(default_factory=dict)   # TODO: use a "JobOptions"?
+    job_options: dict[str, Any] = field(default_factory=dict)   # TODO: use a "JobOptions"?
 
     # Where to save results
     output_dir: Path = Path()
 
     # How the run is translated into a command to be executed
-    command: Optional[str] = None
+    command: str | None = None
     # command: Optional[Union[str, List[str]]] = None  # maybe at some point?
 
     # QA-Board ID
-    id: Optional[str] = None
+    id: str | None = None
+    # what links name the run by (qaboard/public_ids.py): chosen by `qa run` before QA-Board knows the run, then the
+    # one QA-Board answered (a run it knew keeps its own). None with servers from before public ids
+    public_id: str | None = None
+
+    # When the input comes from a collection of the batch (`collections: [night/hard@2]`): the reference, as written,
+    # the version it resolved to when the batch started, and the collection's id: names can be reused after a rename
+    # (qaboard/input_collections.py). Set by `qa batch`, that sends them when it creates the run: not in `qa run`.
+    collection: str | None = None
+    collection_version: int | None = None
+    collection_id: int | str | None = None
+
+    @property
+    def input_region(self) -> dict | None:
+        """
+        The region of the input the run is about, {x, y, w, h} in the input's pixels (as shown: EXIF orientation
+        applied), when the batch ran on a collection's member about a region of its input (a crop), else None.
+        `qa batch` gives it in the run's extra parameters, `input_region` (INPUT_REGION): it's in `params` too, and
+        makes it another run than the whole input's, or another region's.
+        """
+        region = (self.extra_parameters or {}).get(INPUT_REGION)
+        return dict(region) if isinstance(region, dict) else None
 
     @property
     def rel_input_path(self):
         """Returns the input's relative path from the database"""
-        return self.input_path.relative_to(self.database)
+        return _win_normalize(self.input_path).relative_to(_win_normalize(self.database))
 
     @property
     def input(self) -> str:
@@ -96,27 +147,33 @@ class RunContext():
               is_failed = json.load(f).get('is_failed', True)
           except (OSError, ValueError): # empty/corrupt file (run killed before reporting), or a read race on the cluster
             if verbose:
-              click.secho(f'[ERROR] Failed run! Could not parse {metrics_path}. It usually means that your run/job was killed before it got a chance to update QA-Board', fg='red', err=True)
+              from .ui import error
+              error(f'Failed run of {self.rel_input_path}: could not parse {metrics_path}. The run was likely killed before it saved its metrics.')
             return True
 
           # report failure
           if verbose and is_failed:
-            click.secho(f"[ERROR] Failed run! More info at: {self.output_directory}/log.txt", fg='red', err=True)
+            from .ui import error
+            error(f"Failed run of {self.rel_input_path}. Its log: {self.output_directory}/log.txt")
           return is_failed
       else:
           if verbose:
             if not self.output_dir.exists():
-              click.secho(f'[ERROR] Failed run! The output directory does not exist. It usually implies that your disk/quota is full. ({self.output_dir})', fg='red', err=True)
+              from .ui import error
+              error(f"Failed run of {self.rel_input_path}: its folder doesn't exist ({self.output_dir}).",
+                    hint="The run may not have started (see its command's output above), or the disk or your quota is full.")
             else:
-              click.secho(f'[ERROR] Failed run! Could not find {metrics_path}. It usually means that your run/job was killed before it got a chance to update QA-Board', fg='red', err=True)
+              from .ui import error
+              error(f"Failed run of {self.rel_input_path}: no {metrics_path}. The run was likely killed before it saved its metrics.", hint=f"Its log: {self.output_dir / 'log.txt'}")
           return True
 
     @staticmethod
-    def from_api_output(output: Dict):
+    def from_api_output(output: dict):
         from qaboard.api import url_to_dir
         return RunContext(
             input_path=Path(output['test_input_path']),
-            database=output['test_input_database'],
+            # (in a bucket: the folder that stands for it here, qaboard/bucket_inputs.py)
+            database=_bucket_location(output['test_input_database']) or output['test_input_database'],
             input_metadata=output.get('test_input_metadata', {}),
             configurations=output['configurations'],
             extra_parameters=output['extra_parameters'],
@@ -144,22 +201,37 @@ class RunContext():
         if database_is_absolute:
             # for relative database paths we don't want an absolute path ending up in the QA-Board database...
             # note that right now .obj is the info that will get send there
-            ctx.obj["database"] = database
+            # (without the `\\?\UNC\` prefix resolve() can keep on Windows, or the server stores two names for one database)
+            ctx.obj["database"] = _win_normalize(database)
         input_path_absolute = (database / input_path).resolve()
+        # an input in a bucket: downloaded now, if this machine doesn't have it yet (qaboard/bucket_inputs.py)
+        _fetch_bucket_input(database, input_path)
         if not input_path_absolute.exists():
-            click.secho(f"[ERROR] {input_path_absolute} cannot be found", fg='red')
-            sys.exit(1)
+            from .ui import fail
+            fail(f"The input {input_path} doesn't exist: no {input_path_absolute}",
+                 hint=f"Inputs are relative to the database ({database}): give another --input, or --database.")
 
         if not ctx.params.get('output_path'):
-            assert input_path_absolute.relative_to(database)
+            try:
+                _win_normalize(input_path_absolute).relative_to(_win_normalize(database))
+            except ValueError:
+                from .ui import fail
+                fail(f"The input {input_path_absolute} is outside the database {database}.", hint="Give an input in the database, or --database, or --output.")
+
             output_dir = ctx.obj['batch_conf_dir'] / output_dirs_for_input_part(
                 input_path,
                 # we really prefer keeping relative paths as-is
                 database if database_is_absolute else ctx.obj['database'],
                 config,
             )
-            # we don't want people using ../ in the input causing issues 
-            assert output_dir.resolve().relative_to(ctx.obj['batch_conf_dir'].resolve())
+            # we don't want people using ../ in the input causing issues
+            # (normalized so the `\\?\UNC\` prefix Windows keeps for not-yet-existing paths doesn't break the comparison)
+            try:
+                _win_normalize(output_dir.resolve()).relative_to(_win_normalize(ctx.obj['batch_conf_dir'].resolve()))
+            except ValueError:
+                from .ui import fail
+                fail(f"The run's folder {output_dir} would be outside the batch's folder {ctx.obj['batch_conf_dir']}.", hint="Don't use `..` in --input, or give an --output.")
+
             # a run that was done again is in its latest attempt's directory: `qa run` reserves the next
             output_dir = latest_dir(output_dir)
         else:
@@ -185,11 +257,7 @@ class RunContext():
         #        It's an easy fix on SIRC's side, then we remove this special case.
         #        Nothing else in qaboard depends on it. Note that `qa batch` still calls metadata() for those inputs when filtering.
         if "/tv/" not in str(input_path):
-            metadata = input_metadata(run_context, config)
-            for k in list(metadata.keys()):
-                if k.startswith('_') or k == "input_path" or k == "rel_input_path":
-                    del metadata[k]
-            run_context.input_metadata = metadata
+            run_context.input_metadata = sent_input_metadata(input_metadata(run_context, config))
 
         # for backward compatibility we need obj to behave nicely as the run_context...
         # it's also what we send to the API for now...
@@ -201,7 +269,7 @@ class RunContext():
 
     @property
     def dryrun(self):
-        return self.click_context.obj['dryrun']
+        return self.click_context.obj['dryrun']  # ty: ignore[missing-union-attribute]: set once the run starts
 
     @property
     def forwarded_args(self):

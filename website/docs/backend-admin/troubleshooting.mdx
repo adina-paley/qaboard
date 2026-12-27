@@ -20,6 +20,8 @@ deployments/deploy.py deployments/production.env compose exec backend bash
 deployments/deploy.py deployments/production.env compose exec backend wget -qO- localhost:3001/api/v1/health
 ```
 
+What the backend logs, and how to get more details or JSON lines: [Logs](logs.mdx).
+
 `deploy.py ... compose` is `docker compose --env-file ...` with the images of the deployed version. Plain `docker compose --env-file deployments/production.env ...` works for anything that doesn't (re)create containers.
 
 :::tip
@@ -46,7 +48,7 @@ Problems with one feature have their own section:
 
 ## How to restart the containers
 Symptoms:
-- the web application doesn't load;
+- the web app doesn't load;
 - 500 errors;
 - often needed after the disk got full.
 
@@ -82,7 +84,7 @@ deployments/deploy.py deployments/production.env compose exec cantaloupe sh -c '
 ```
 
 Remove the decoded images that the pixel values are read from (they're decoded again when needed), or lower
-[`QABOARD_IMAGE_CACHE_GB`](../start-server.mdx):
+[`QABOARD_IMAGE_CACHE_GB`](/docs/backend-admin/settings#every-setting):
 ```bash
 deployments/deploy.py deployments/production.env compose exec backend sh -c 'rm -rf "${QABOARD_IMAGE_CACHE_DIR:-${QABOARD_DATA_DIR:-/var/qaboard}/cache/images}"/*'
 ```

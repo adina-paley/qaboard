@@ -7,9 +7,17 @@ description: Tell qa where your inputs are, and how to recognize them inside fol
 
 Inputs are what your code runs on: an image, a video, a recording, a load profile, a folder of files. `qa` finds them
 as paths, relative to a folder you set in *qaboard.yaml*: the **database**. This page sets it up, so that
-`qa run --input` and `qa batch` find your inputs.
+`qa run --input` and `qa batch` find your inputs. That's all QA-Board needs: the inputs your runs use show on the
+project's **Inputs** page by themselves, and metadata or collections are for later
+([managing data](/docs/data-lifecycle)).
 
-## Set where your inputs are {#the-database}
+:::note[The database is a folder]
+`database` is the root folder of your inputs, not a database in the SQL sense: a folder of files, in your repository
+or on a shared disk. Every input path starts from it, and QA-Board names an input by that path. The results QA-Board
+stores are elsewhere. How inputs fit with the rest: [Key concepts](/docs/get-started/concepts).
+:::
+
+## Set where your inputs are {/* #the-database */}
 The camera ISP example keeps its inputs in the project, in its `inputs/` folder:
 
 <RepoFile path="examples/image-quality/qaboard.yaml" title="qaboard.yaml" section="inputs" />
@@ -23,11 +31,30 @@ qa run --input charts/slanted-edge.png
 
 - `database` is relative to the project's root, where *qaboard.yaml* is, or absolute, e.g. `/mnt/datasets`. Give a
   `linux` and a `windows` path when the folder is mounted at different places. Without `database`, it's `/`.
+- A relative `database` keeps inputs in your repository: QA-Board doesn't keep them, a run's commit does. `qa run`
+  warns when an input isn't committed as it is (untracked, ignored by git, changed, or outside the repository): that
+  run can't be reproduced from its commit, and the web app tags it. Commit the inputs, or keep large data outside
+  the repository ([where to keep inputs](#where-to-keep-inputs)).
+- A URL keeps them in a bucket: `database: s3://team-datasets/camera`. It's the setup to choose when the QA-Board
+  server doesn't see your disks (a hosted server, runs in CI): `qa` downloads what each run needs, and QA-Board
+  reads the inputs too, for thumbnails and the viewers. See [inputs in a bucket](/docs/inputs-in-buckets).
 - `{project}`, `{subproject}` and environment variables like `$DATASETS` are replaced in it.
 - An absolute input path works too: `qa run --input /mnt/datasets/images/A.jpg`.
 - `qa --database <folder> run ...` uses another database for one command.
 
-## Recognize inputs inside folders {#identifying-inputs}
+### Where to keep inputs {/* #where-to-keep-inputs */}
+What matters is who can read them: the machines that run, and the QA-Board server, which shows them.
+
+| The database is | Runs find the inputs | QA-Board shows |
+|---|---|---|
+| A folder of the repository | wherever the commit is checked out | the previews runs send; no comparison with the input in the viewers |
+| An absolute folder, like `/mnt/datasets` | where it's mounted | the files, when its server mounts the folder too ([data folders](/docs/backend-admin/storage#data-folders)); else previews only |
+| A bucket, `s3://team-datasets/camera` | everywhere: `qa` downloads them | the files: thumbnails, the viewers' comparison with the input, the tests listed when starting runs from the web app |
+
+With a QA-Board that doesn't mount your disks, like a hosted one, keep the inputs you want to look at in a
+[bucket](/docs/inputs-in-buckets). Small inputs that belong with the code stay fine in the repository.
+
+## Recognize inputs inside folders {/* #identifying-inputs */}
 To run on every image of a folder, `qa` must know what an input looks like. Give it
 [glob patterns](https://docs.python.org/3/library/glob.html) in `inputs.globs`: above, the camera ISP's inputs are
 the PNG and TIFF images, and the YAML files that describe its videos. Batches can then list folders and wildcards, and
@@ -49,12 +76,15 @@ example, each slice of the test set is a folder with its images and a *labels.js
 qa run --input slices/indoor
 ```
 
+On the [Inputs page](/docs/user-guide/inputs-and-collections#kinds-of-inputs), a folder input shows [a picture of what's
+in it](/docs/user-guide/inputs-and-collections#folders), and opens its files one at a time.
+
 :::tip
 To see which inputs a batch finds, before running anything: `qa batch <batch> --list-inputs`. Inputs are sorted by
 path, so a batch runs them in the same order on every machine.
 :::
 
-## Inputs in the example projects {#examples}
+## Inputs in the example projects {/* #examples */}
 Each example project in the repository shows a kind of input, with its configurations and metrics:
 
 | Project | An input | Configurations | Metrics |
@@ -69,7 +99,7 @@ Each example project in the repository shows a kind of input, with its configura
 Batches list these inputs with their configurations, to run them together: see
 [Batches of inputs](/docs/batches-running-on-multiple-inputs).
 
-## Input metadata {#input-metadata}
+## Input metadata {/* #input-metadata */}
 Your entrypoint can give each input metadata: a label, tags, the regions where to measure... `run()` gets them in
 `context.input_metadata`, and batches can select inputs by their metadata. The camera ISP example reads them from a
 YAML file next to each photo:
@@ -79,7 +109,7 @@ YAML file next to each photo:
 See [Metadata and external databases](/docs/metadata-integration-external-databases), also for inputs that aren't
 files: unit tests, rows of a database...
 
-## Several types of inputs {#advanced-handling-multiple-input-types}
+## Several types of inputs {/* #advanced-handling-multiple-input-types */}
 Some projects have inputs of different kinds, recognized and processed differently, e.g. images and movies stored as
 folders of frames. Give each type its settings under `inputs.types`:
 

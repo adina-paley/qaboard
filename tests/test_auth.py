@@ -28,7 +28,7 @@ DEVICE_CODE = {
   "verification_uri": f"{SERVER}/device", "verification_uri_complete": f"{SERVER}/device?code=WDJB-MJHT",
   "expires_in": 900, "interval": 5,
 }
-APPROVED = {"access_token": "qab_pat_new", "token_type": "Bearer", "token_id": 12, "user_name": "alice",
+APPROVED = {"access_token": "qab_pat_new", "token_type": "Bearer", "token_id": 12, "token_public_id": "tokenpublicidqqq", "user_name": "alice",
             "scopes": ["read", "ingest", "act"], "expires_at": None, "idle_expiry_days": 180}
 
 
@@ -219,13 +219,14 @@ class TestCiIdToken(AuthTestCase):
 
   def test_gitlab(self):
     server = FakeServer({('POST', '/api/v1/auth/token-exchange'): [response(200, EXCHANGED)]})
-    with mock.patch.dict(os.environ, {'QABOARD_ID_TOKEN': 'the.id.token', 'QABOARD_SERVICE_ACCOUNT': 'ci'}):
+    with mock.patch.dict(os.environ, {'QABOARD_ID_TOKEN': 'the.id.token', 'QABOARD_SERVICE_ACCOUNT': 'ci'}), \
+         mock.patch('qaboard.config.project', Path('group/repo')):
       found, stderr = self.resolve(server)
       self.assertEqual(found, ('qab_tmp_ci', 'ci-id-token'))
       self.assertEqual(stderr, '')
       method, path, headers, body = server.calls[0]
       self.assertEqual(body, {'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange', 'subject_token': 'the.id.token',
-                              'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token', 'service_account': 'ci'})
+                              'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token', 'service_account': 'ci', 'project': 'group/repo'})
       # once per process, and for the processes it starts
       self.assertEqual(self.resolve(server)[0], ('qab_tmp_ci', 'ci-id-token'))
       self.assertEqual(len(server.calls), 1)
@@ -305,6 +306,19 @@ class TestLogin(AuthTestCase):
     self.assertEqual((me_call[1], me_call[2]['Authorization']), ('/api/v1/user/me/', 'Bearer qab_pat_new'))
     login = self.hosts()[SERVER]
     self.assertEqual((login['user'], login['token'], login['token_id'], login['minted_by']), ('alice', 'qab_pat_new', 12, 'device'))
+    self.assertEqual(login['token_public_id'], 'tokenpublicidqqq')
+
+  def test_server_as_argument(self):
+    """`qa auth login https://...`, like the docs and qa's messages say"""
+    result = self.qa_auth('login', SERVER, '--no-browser', server=self.device_server(response(200, APPROVED)))
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertIn(f'Signed in to {SERVER} as alice.', result.output)
+    self.assertEqual(self.hosts()[SERVER]['token'], 'qab_pat_new')
+    # the same server twice is fine, two are not
+    self.assertEqual(self.qa_auth('login', SERVER, '--server', f'{SERVER}/', '--no-browser', server=self.device_server(response(200, APPROVED))).exit_code, 0)
+    result = self.qa_auth('login', SERVER, '--server', 'https://other.example', '--no-browser')
+    self.assertEqual(result.exit_code, 2)
+    self.assertIn('Two servers', result.output)
 
   def test_denied(self):
     result = self.qa_auth('login', '--server', SERVER, '--no-browser', server=self.device_server(
@@ -316,10 +330,25 @@ class TestLogin(AuthTestCase):
     self.assertFalse(self.hosts_path.exists())
 
   def test_expired(self):
-    result = self.qa_auth('login', '--server', SERVER, '--no-browser', server=self.device_server(response(400, {"error": "expired_token"})))
+    server = self.device_server(response(400, {"error": "expired_token"}))
+    result = self.qa_auth('login', '--server', SERVER, '--no-browser', server=server)
     self.assertEqual(result.exit_code, 1)
     self.assertIn('The code expired before the sign-in was approved. Run `qa auth login` again.', result.output)
     self.assertFalse(self.hosts_path.exists())
+    # after an hour of new codes
+    self.assertEqual(server.paths('POST').count('/api/v1/auth/device/code'), 4)
+
+  def test_expired_codes_are_renewed(self):
+    """Signing up and confirming an email can take longer than a code lasts: qa shows a new one, the browser isn't opened again"""
+    server = self.device_server(response(400, {"error": "authorization_pending"}), response(400, {"error": "expired_token"}), response(200, APPROVED))
+    with mock.patch('webbrowser.open', return_value=True) as open_browser, mock.patch.object(self.auth, 'can_open_browser', return_value=True):
+      result = self.qa_auth('login', '--server', SERVER, server=server)
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertEqual(server.paths('POST').count('/api/v1/auth/device/code'), 2)
+    self.assertIn("The code expired before the sign-in was approved. Here is a new one: type it in the browser's page.", result.output)
+    self.assertEqual(result.output.count('Your one-time code: WDJB-MJHT'), 2)
+    open_browser.assert_called_once()
+    self.assertEqual(self.hosts()[SERVER]['token'], 'qab_pat_new')
 
   def test_ctrl_c(self):
     server = self.device_server(response(400, {"error": "authorization_pending"}))
@@ -367,7 +396,7 @@ class TestLogin(AuthTestCase):
     server = FakeServer({('GET', '/api/v1/user/me/'): [response(401, {"error": "This token was revoked.", "reason": "token_revoked"})]})
     result = self.qa_auth('login', '--server', SERVER, '--with-token', input='qab_pat_revoked\n', server=server)
     self.assertEqual(result.exit_code, 1)
-    self.assertIn('The token was not accepted: This token was revoked.\nCreate a new token in Settings → Access tokens.', result.output)
+    self.assertIn('error: The token was not accepted: This token was revoked.\nhint: Create a new token in Settings → Access tokens.', result.output)
     self.assertFalse(self.hosts_path.exists())
     # older servers ignore unknown tokens
     server = FakeServer({('GET', '/api/v1/user/me/'): [response(200, {"is_authenticated": False})]})
@@ -380,7 +409,7 @@ class TestLogin(AuthTestCase):
     with mock.patch('qaboard.config.is_ci', True):
       result = self.qa_auth('login', '--server', SERVER, server=server)
       self.assertEqual(result.exit_code, 1)
-      self.assertIn('qa auth login needs a browser. In CI, set QABOARD_TOKEN (Settings → Access tokens).', result.output)
+      self.assertIn('error: qa auth login needs a browser.\nhint: In CI, set QABOARD_TOKEN (Settings → Access tokens).', result.output)
       self.assertEqual(server.calls, [])
       result = self.qa_auth('login', '--server', SERVER, '--with-token', input='qab_pat_pasted', server=server)
       self.assertEqual(result.exit_code, 0, result.output)
@@ -427,6 +456,104 @@ class TestLogin(AuthTestCase):
     self.assertIn('$QABOARD_TOKEN is set: qa uses it instead of this sign-in', result.output)
 
 
+class TestAdminLogin(AuthTestCase):
+  """`qa auth login --scope admin`: a short-lived token for `qa api`, next to the sign-in"""
+  APPROVED_ADMIN = {**APPROVED, "access_token": "qab_pat_admin", "token_id": 40, "scopes": ["read", "ingest", "act", "admin"],
+                    "expires_at": "2099-01-02T03:04:05Z"}
+  ME_ADMIN = {**ME, "token": {**ME["token"], "id": 40, "scopes": ["read", "ingest", "act", "admin"], "expires_at": "2099-01-02T03:04:05Z"}}
+
+  def server(self, approved=None, me=None):
+    return FakeServer({
+      ('POST', '/api/v1/auth/device/code'): [response(200, DEVICE_CODE)],
+      ('POST', '/api/v1/auth/device/token'): [response(200, approved or self.APPROVED_ADMIN)],
+      ('GET', '/api/v1/user/me/'): [response(200, me or self.ME_ADMIN)],
+      ('DELETE', '/api/v1/user/tokens/40'): [response(200, {"id": 40, "status": "revoked"})],
+      ('DELETE', '/api/v1/user/tokens/12'): [response(200, {"id": 12, "status": "revoked"})],
+    })
+
+  def test_login_keeps_the_sign_in(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12, 'minted_by': 'device'})
+    server = self.server()
+    result = self.qa_auth('login', '--server', SERVER, '--no-browser', '--scope', 'admin', server=server)
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertIn('an admin of the server must approve it', result.output)
+    self.assertIn('with the "admin" scope, until', result.output)
+    self.assertEqual(server.calls[0][3]["scopes"], ["read", "ingest", "act", "admin"])
+    login = self.hosts()[SERVER]
+    # the sign-in is kept, not revoked
+    self.assertEqual(login['token'], 'qab_pat_saved')
+    self.assertNotIn('DELETE', [c[0] for c in server.calls])
+    self.assertEqual((login['admin']['token'], login['admin']['token_id'], login['admin']['expires_at']), ('qab_pat_admin', 40, '2099-01-02T03:04:05Z'))
+    from qaboard.auth import api_token
+    from qaboard.credentials import resolve_token
+    self.assertEqual(api_token(SERVER), ('qab_pat_admin', 'hosts.yaml (admin)'))
+    self.assertEqual(resolve_token(SERVER), ('qab_pat_saved', 'hosts.yaml'))
+
+  def test_a_new_sign_in_keeps_the_admin_one(self):
+    # else its token, still valid, would be lost without being revoked
+    admin = {'user': 'alice', 'token': 'qab_pat_admin', 'token_id': 40, 'minted_by': 'device', 'expires_at': '2099-01-02T03:04:05Z'}
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12, 'admin': admin})
+    from qaboard.credentials import save_login
+    save_login(SERVER, user='alice', token='qab_pat_new', token_id=13, minted_by='device')
+    login = self.hosts()[SERVER]
+    self.assertEqual((login['token'], login['admin']), ('qab_pat_new', admin))
+
+  def test_expired_admin_sign_ins_are_not_used(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12,
+               'admin': {'user': 'alice', 'token': 'qab_pat_admin', 'token_id': 40, 'expires_at': '2020-01-01T00:00:00Z'}})
+    from qaboard.auth import api_token
+    self.assertEqual(api_token(SERVER), ('qab_pat_saved', 'hosts.yaml'))
+
+  def test_env_tokens_win(self):
+    self.save({'admin': {'user': 'alice', 'token': 'qab_pat_admin', 'token_id': 40}})
+    from qaboard.auth import api_token
+    with mock.patch.dict(os.environ, {'QABOARD_TOKEN': 'qab_pat_env'}):
+      self.assertEqual(api_token(SERVER), ('qab_pat_env', 'QABOARD_TOKEN'))
+
+  def test_old_servers_ignore_the_scope(self):
+    server = self.server(approved=APPROVED, me=ME)
+    result = self.qa_auth('login', '--server', SERVER, '--no-browser', '--scope', 'admin', server=server)
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("doesn't give the \"admin\" scope", result.output)
+    self.assertIn('--with-token --scope admin', result.output)
+    self.assertEqual(self.hosts(), {})
+
+  def test_with_a_token_without_the_scope(self):
+    result = self.qa_auth('login', '--server', SERVER, '--with-token', '--scope', 'admin', input='qab_pat_x\n', server=self.server(me=ME))
+    self.assertNotEqual(result.exit_code, 0)
+    self.assertIn("doesn't have the \"admin\" scope", result.output)
+
+  def test_logout_admin_only(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12, 'minted_by': 'device',
+               'admin': {'user': 'alice', 'token': 'qab_pat_admin', 'token_id': 40, 'minted_by': 'device'}})
+    server = self.server()
+    result = self.qa_auth('logout', '--server', SERVER, '--admin', server=server)
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertEqual([(c[0], c[1], c[2]['Authorization']) for c in server.calls], [('DELETE', '/api/v1/user/tokens/40', 'Bearer qab_pat_admin')])
+    self.assertEqual(self.hosts()[SERVER]['token'], 'qab_pat_saved')
+    self.assertNotIn('admin', self.hosts()[SERVER])
+
+  def test_logout_revokes_both(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12, 'minted_by': 'device',
+               'admin': {'user': 'alice', 'token': 'qab_pat_admin', 'token_id': 40, 'minted_by': 'device'}})
+    server = self.server()
+    result = self.qa_auth('logout', '--server', SERVER, server=server)
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertEqual(sorted(c[1] for c in server.calls), ['/api/v1/user/tokens/12', '/api/v1/user/tokens/40'])
+    self.assertEqual(self.hosts(), {})
+
+  def test_status(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12,
+               'admin': {'user': 'alice', 'token': 'qab_pat_admin', 'token_id': 40, 'expires_at': '2099-01-02T03:04:05Z'}})
+    server = FakeServer({('GET', '/api/v1/user/me/'): [response(200, ME)]})
+    result = self.qa_auth('status', '--server', SERVER, server=server)
+    self.assertIn('Admin sign-in (`qa api`): alice, until', result.output)
+    result = self.qa_auth('status', '--server', SERVER, '--json', server=server)
+    self.assertEqual(json.loads(result.stdout)["admin"], {"user": "alice", "expires_at": "2099-01-02T03:04:05Z", "expired": False})
+    result = self.qa_auth('token', '--server', SERVER, '--admin')
+    self.assertEqual(result.stdout.strip(), 'qab_pat_admin')
+
+
 class TestStatusLogoutToken(AuthTestCase):
   def test_status(self):
     self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12})
@@ -451,17 +578,17 @@ class TestStatusLogoutToken(AuthTestCase):
 
   def test_status_expiry(self):
     self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12})
-    two_hours_ago = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=2, minutes=5)).isoformat()
+    two_hours_ago = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(hours=2, minutes=5)).isoformat()
     me = {**ME, 'token': {**ME['token'], 'idle_expiry_days': 180, 'last_used_at': two_hours_ago}}
     result = self.qa_auth('status', '--server', SERVER, server=FakeServer({('GET', '/api/v1/user/me/'): [response(200, me)]}))
     self.assertIn('Expires: after 180 days without use (last used 2 hours ago)', result.output)
     me['token'].update(expires_at='2026-12-01T10:00:00Z', last_used_at=None)
     result = self.qa_auth('status', '--server', SERVER, server=FakeServer({('GET', '/api/v1/user/me/'): [response(200, me)]}))
-    local = datetime.datetime(2026, 12, 1, 10, tzinfo=datetime.timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M')
+    local = datetime.datetime(2026, 12, 1, 10, tzinfo=datetime.UTC).astimezone().strftime('%Y-%m-%d %H:%M')
     self.assertIn(f'Expires: {local}, or after 180 days without use (not used yet)', result.output)
 
   def test_time_ago(self):
-    now = datetime.datetime(2026, 10, 20, 12, tzinfo=datetime.timezone.utc)
+    now = datetime.datetime(2026, 10, 20, 12, tzinfo=datetime.UTC)
     ago = lambda **kwargs: self.auth.time_ago(now - datetime.timedelta(**kwargs), now)
     self.assertEqual([ago(seconds=10), ago(minutes=1), ago(minutes=59), ago(hours=1), ago(hours=47), ago(days=3)],
                      ['just now', '1 minute ago', '59 minutes ago', '1 hour ago', '47 hours ago', '3 days ago'])
@@ -469,7 +596,7 @@ class TestStatusLogoutToken(AuthTestCase):
   def test_status_not_logged_in(self):
     result = self.qa_auth('status', '--server', SERVER)
     self.assertEqual(result.exit_code, 1)
-    self.assertIn(f'Not signed in to {SERVER}. Run `qa auth login --server {SERVER}`.', result.output)
+    self.assertIn(f'error: Not signed in to {SERVER}.\nhint: Run `qa auth login --server {SERVER}`.', result.output)
     self.assertNotIn('other servers', result.output)
 
   def test_status_with_several_servers(self):
@@ -479,10 +606,12 @@ class TestStatusLogoutToken(AuthTestCase):
       result = self.qa_auth('status')
     self.assertEqual(result.exit_code, 1)
     self.assertIn('QA-Board server: http://localhost:5151 (the default: QABOARD_URL is not set)', result.output)
-    self.assertIn('Not signed in to http://localhost:5151. Run `qa auth login`.', result.output)
-    self.assertIn('You are signed in to other servers:\n', result.output)
-    self.assertIn('\n  https://qa.example as alice\n', result.output)
-    self.assertIn('\n  http://qa-staging:5151 as alice.d\n', result.output)
+    self.assertIn('error: Not signed in to http://localhost:5151.', result.output)
+    self.assertIn('hint: Run `qa auth login`.', result.output)
+    self.assertIn('hint: You are signed in to other servers:\n', result.output)
+    lines = [line.strip() for line in result.output.splitlines()]
+    self.assertIn('https://qa.example as alice', lines)
+    self.assertIn('http://qa-staging:5151 as alice.d', lines)
     self.assertIn('To use one, set QABOARD_URL to it, or add e.g. --server http', result.output)
 
   def test_status_rejected(self):
@@ -490,14 +619,14 @@ class TestStatusLogoutToken(AuthTestCase):
     server = FakeServer({('GET', '/api/v1/user/me/'): [response(401, {"error": "This token expired on 2026-09-01.", "reason": "token_expired"})]})
     result = self.qa_auth('status', '--server', SERVER, server=server)
     self.assertEqual(result.exit_code, 1)
-    self.assertIn('The token was not accepted: This token expired on 2026-09-01.\n  Run `qa auth login` to sign in again.', result.output)
+    self.assertIn('error: The token was not accepted: This token expired on 2026-09-01.\nhint: Run `qa auth login` to sign in again.', result.output)
 
   def test_status_rejected_in_ci(self):
     server = FakeServer({('GET', '/api/v1/user/me/'): [response(401, {"error": "This token expired after 180 days without use.", "reason": "token_idle_expired"})]})
     with mock.patch.dict(os.environ, {'QABOARD_TOKEN': 'from-ci'}), mock.patch('qaboard.config.is_ci', True):
       result = self.qa_auth('status', '--server', SERVER, server=server)
     self.assertEqual(result.exit_code, 1)
-    self.assertIn('This token expired after 180 days without use.\n  Replace $QABOARD_TOKEN with a valid token (Settings → Access tokens).', result.output)
+    self.assertIn('This token expired after 180 days without use.\nhint: Replace $QABOARD_TOKEN with a valid token (Settings → Access tokens).', result.output)
     self.assertNotIn('qa auth login', result.output)
 
   def test_status_with_a_legacy_token(self):
@@ -522,6 +651,38 @@ class TestStatusLogoutToken(AuthTestCase):
       self.assertNotIn('x' * 100, result.output)  # not the page (temporary paths can have "xxx")
       self.assertNotIn('not accepted', result.output)
 
+  def test_status_json(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12})
+    result = self.qa_auth('status', '--server', SERVER, '--json', server=FakeServer({('GET', '/api/v1/user/me/'): [response(200, ME)]}))
+    self.assertEqual(result.exit_code, 0, result.output)
+    status = json.loads(result.stdout)
+    self.assertEqual(status, {
+      "server": SERVER, "server_from": "--server", "signed_in": True, "token_from": "hosts.yaml",
+      "user": {"user_name": "alice", "full_name": "Alice Doe"},
+      "token": {"name": "qa CLI on host-12", "prefix": "qab_pat_Xk3f", "scopes": ["read", "ingest", "act"], "projects": [],
+                "expires_at": None, "idle_expiry_days": None, "last_used_at": None},
+      "error": None, "reason": None, "fix": None, "other_logins": [], "admin": None,
+    })
+
+  def test_status_json_not_signed_in(self):
+    self.auth.save_login('https://qa.example', user='alice', token='qab_pat_example')
+    result = self.qa_auth('status', '--server', SERVER, '--json')
+    self.assertEqual(result.exit_code, 1)
+    status = json.loads(result.stdout)
+    self.assertFalse(status['signed_in'])
+    self.assertEqual(status['error'], f'Not signed in to {SERVER}.')
+    self.assertEqual(status['fix'], f'Run `qa auth login --server {SERVER}`.')
+    self.assertEqual(status['other_logins'], [{"server": "https://qa.example", "user": "alice"}])
+
+  def test_status_json_rejected(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12})
+    server = FakeServer({('GET', '/api/v1/user/me/'): [response(401, {"error": "This token expired on 2026-09-01.", "reason": "token_expired"})]})
+    result = self.qa_auth('status', '--server', SERVER, '--json', server=server)
+    self.assertEqual(result.exit_code, 1)
+    status = json.loads(result.stdout)
+    self.assertEqual((status['signed_in'], status['error'], status['reason']), (False, 'This token expired on 2026-09-01.', 'token_expired'))
+    self.assertEqual(status['fix'], 'Run `qa auth login` to sign in again.')
+
   def test_status_server_down(self):
     self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12})
     refused = requests.ConnectionError("HTTPConnectionPool(host='qa.test', port=80): Max retries exceeded (Caused by NewConnectionError(...: [Errno 111] Connection refused'))")
@@ -543,6 +704,20 @@ class TestStatusLogoutToken(AuthTestCase):
     self.assertIn('Revoked the token on the server.', result.output)
     self.assertIn(f'Signed out of {SERVER}.', result.output)
     self.assertEqual(self.hosts(), {})
+
+  def test_logout_names_the_token_by_its_public_id(self):
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12, 'token_public_id': 'tokenpublicidqqq', 'minted_by': 'device'})
+    server = FakeServer({('DELETE', '/api/v1/user/tokens/tokenpublicidqqq'): [response(200, {"id": 12, "status": "revoked"})]})
+    result = self.qa_auth('logout', '--server', SERVER, server=server)
+    self.assertEqual(result.exit_code, 0, result.output)
+    self.assertEqual(server.paths('DELETE'), ['/api/v1/user/tokens/tokenpublicidqqq'])
+    self.assertIn('Revoked the token on the server.', result.output)
+    # a server rolled back to a version without public ids: its integer id
+    self.save({'user': 'alice', 'token': 'qab_pat_saved', 'token_id': 12, 'token_public_id': 'tokenpublicidqqq', 'minted_by': 'device'})
+    server = FakeServer({('DELETE', '/api/v1/user/tokens/12'): [response(200, {"id": 12, "status": "revoked"})]})
+    result = self.qa_auth('logout', '--server', SERVER, server=server)
+    self.assertEqual(server.paths('DELETE'), ['/api/v1/user/tokens/tokenpublicidqqq', '/api/v1/user/tokens/12'])
+    self.assertIn('Revoked the token on the server.', result.output)
 
   def test_logout_of_a_token_qa_did_not_create(self):
     # --with-token, or older hosts.yaml that don't say
@@ -576,7 +751,7 @@ class TestStatusLogoutToken(AuthTestCase):
     server = FakeServer({('DELETE', '/api/v1/user/tokens/12'): [response(500, {"error": "Internal error"})]})
     result = self.qa_auth('logout', '--server', SERVER, server=server)
     self.assertEqual(result.exit_code, 0, result.output)
-    self.assertIn('Could not revoke the token on the server (500: Internal error). Revoke it in Settings → Access tokens.', result.output)
+    self.assertIn('warning: Could not revoke the token on the server (500: Internal error).\nhint: Revoke it in Settings → Access tokens.', result.output)
     self.assertEqual(list(self.hosts()), ['https://other.example'])
     with mock.patch('requests.Session.request', side_effect=requests.ConnectionError('unreachable')):
       result = CliRunner().invoke(self.auth.auth, ['logout', '--revoke', '--server', 'https://other.example'])
@@ -627,6 +802,10 @@ class TestStatusLogoutToken(AuthTestCase):
 class TestIngestMessages(AuthTestCase):
   def setUp(self):
     super().setUp()
+    # e.g. the servers that answered
+    from qaboard._testing import reset_process_state
+    reset_process_state()
+    self.addCleanup(reset_process_state)
     for patcher in [
       mock.patch('qaboard.api.qa_token', None),
       mock.patch('qaboard.api.qa_token_source', None),
@@ -639,7 +818,7 @@ class TestIngestMessages(AuthTestCase):
   def notify(self, r, object_type='output'):
     from qaboard.api import notify_qa_database
     stderr = io.StringIO()
-    with mock.patch('requests.post', **({'side_effect': r} if isinstance(r, Exception) else {'return_value': r})) as post, redirect_stderr(stderr):
+    with mock.patch('requests.Session.post', **({'side_effect': r} if isinstance(r, Exception) else {'return_value': r})) as post, redirect_stderr(stderr):
       result = notify_qa_database(object_type=object_type, share=True, batch_label='default', user='alice')
     self.assertIsNotNone(post.call_args.kwargs.get('timeout'))
     return result, stderr.getvalue()
@@ -658,8 +837,8 @@ class TestIngestMessages(AuthTestCase):
     with mock.patch('qaboard.api.qa_token_source', 'hosts.yaml'):
       result, stderr = self.notify(response(401, {"error": "This token expired on 2026-09-01.", "reason": "token_expired"}))
     self.assertIsNone(result)
-    self.assertEqual(stderr, 'WARNING: QA-Board refused the results: This token expired on 2026-09-01.\n'
-                             '         Run `qa auth login` to sign in again.\n')
+    self.assertEqual(stderr, 'warning: QA-Board refused the results: This token expired on 2026-09-01.\n'
+                             'hint: Run `qa auth login` to sign in again.\n')
     # outside CI, it's only a warning
     self.assertEqual(self.exit_if_results_refused(), (None, ''))
 
@@ -695,26 +874,89 @@ class TestIngestMessages(AuthTestCase):
       with self.subTest(body['reason']), mock.patch('qaboard.auth._warnings_shown', set()):
         _, stderr = self.notify(response(status, body))
         lines = stderr.splitlines()
-        self.assertEqual(lines[0], f"WARNING: QA-Board refused the results: {body['error']}")
-        self.assertEqual(lines[1:], [f"         {fix}"] if fix else [])
+        self.assertEqual(lines[0], f"warning: QA-Board refused the results: {body['error']}")
+        self.assertEqual(lines[1:], [f"hint: {fix}"] if fix else [])
 
   def test_in_ci(self):
     with mock.patch('qaboard.config.is_ci', True):
       _, stderr = self.notify(response(401, {"error": "This token expired on 2026-09-01.", "reason": "token_expired"}), object_type='batch')
       # what to do is said once, at the end
-      self.assertEqual(stderr, 'WARNING: QA-Board refused the results: This token expired on 2026-09-01.\n')
+      self.assertEqual(stderr, 'warning: QA-Board refused the results: This token expired on 2026-09-01.\n')
       code, stderr = self.exit_if_results_refused()
     self.assertEqual(code, 1)
-    self.assertEqual(stderr, 'ERROR: QA-Board refused the results (token_expired): they were not saved. '
-                             'Set QABOARD_TOKEN to a valid token with the ingest scope for group/repo.\n')
+    self.assertEqual(stderr, 'error: QA-Board refused the results (token_expired): they were not saved.\n'
+                             'hint: Set QABOARD_TOKEN to a valid token with the ingest scope for group/repo.\n')
+
+  def test_storage_refusals(self):
+    """Refusals of where runs save their files: each with its own fix, failing in CI"""
+    no_shared_storage = {"error": "This QA-Board server has no storage shared with runs: they send it their files. "
+                                  "Set `storage: upload` in qaboard.yaml (or QA_STORAGE=upload).", "reason": "no_shared_storage"}
+    # backend/uploads.py disabled_message
+    uploads_disabled = {"error": "This server doesn't accept uploaded files (QABOARD_UPLOAD_ROOT is off). Save results in a storage shared with it "
+                                 "(`storage` in qaboard.yaml), or ask its administrators to turn uploads on: https://samsung.github.io/qaboard/docs/backend-admin/uploads",
+                        "reason": "uploads_disabled"}
+    cases = [
+      (no_shared_storage, {}, 'Set `storage: upload` in qaboard.yaml (or QA_STORAGE=upload): runs then send their files to the server.'),
+      (no_shared_storage, {'QA_STORAGE': '/mnt/qaboard'}, 'Unset QA_STORAGE, or set QA_STORAGE=upload: runs then send their files to the server.'),
+      (uploads_disabled, {}, 'Set `storage` in qaboard.yaml (or QA_STORAGE) to a folder the server reads too'),
+    ]
+    for body, environ, fix in cases:
+      with self.subTest(body['reason'], **environ), mock.patch.dict(os.environ, environ), mock.patch('qaboard.api.results_refused', None), mock.patch('qaboard.auth._warnings_shown', set()):
+        os.environ.pop('QA_AUTH_WARNING_SHOWN', None)
+        if not environ:
+          os.environ.pop('QA_STORAGE', None)
+        result, stderr = self.notify(response(400, body))
+        self.assertIsNone(result)
+        lines = stderr.splitlines()
+        # the server's error, but the fix it says: qa's own follows, not two
+        said = "This QA-Board server has no storage shared with runs: they send it their files." if body is no_shared_storage else \
+               "This server doesn't accept uploaded files (QABOARD_UPLOAD_ROOT is off)."
+        self.assertEqual(lines[0], f"warning: QA-Board refused the results: {said}")
+        self.assertTrue(lines[1].startswith(f"hint: {fix}"), lines)
+        self.assertEqual(stderr.count('storage: upload'), 1 if body is no_shared_storage and not environ else 0, stderr)
+        with mock.patch('qaboard.config.is_ci', True):
+          code, stderr = self.exit_if_results_refused()
+        self.assertEqual(code, 1)
+        self.assertEqual(stderr.splitlines()[0], f"error: QA-Board refused the results ({body['reason']}): they were not saved.")
+        self.assertTrue(stderr.splitlines()[1].startswith(f"hint: {fix}"), stderr)
 
   def test_in_ci_other_failures_stay_warnings(self):
-    with mock.patch('qaboard.config.is_ci', True):
+    from qaboard.http_client import FINAL_RETRY_DELAYS
+    # as many tries, without waiting between them
+    no_wait = mock.patch('qaboard.http_client.FINAL_RETRY_DELAYS', (0.0,) * len(FINAL_RETRY_DELAYS))
+    with mock.patch('qaboard.config.is_ci', True), no_wait:
       for failure in [requests.ConnectionError('Connection refused'), response(500, {"error": "Internal error"}), response(401, {"error": "You need to be logged-in to do this."})]:
-        result, stderr = self.notify(failure)
+        os.environ.pop('QA_AUTH_WARNING_SHOWN', None)
+        with mock.patch('qaboard.auth._warnings_shown', set()):
+          result, stderr = self.notify(failure)
         self.assertIsNone(result)
-        self.assertIn('Failed to update QA-Board.', stderr)
+        if isinstance(failure, Exception):
+          # in one line, without requests' long message
+          self.assertEqual(stderr.splitlines()[-2], 'warning: Could not reach QA-Board at http://qa.test: connection refused. The results were not sent.')
+        else:
+          self.assertIn('Failed to update QA-Board', stderr)
+        self.assertNotIn('Traceback', stderr)
         self.assertEqual(self.exit_if_results_refused(), (None, ''))
+
+  def test_unreachable_is_said_once(self):
+    """A run's last results are tried again: "can't reach QA-Board" is said once, not each time it tries"""
+    os.environ.pop('QA_AUTH_WARNING_SHOWN', None)
+    refused = requests.ConnectionError('Connection refused')
+    unavailable = response(503, {})
+    unavailable.close = lambda: None
+    with mock.patch('qaboard.auth._warnings_shown', set()), mock.patch('qaboard.api._said_unreachable', set()), mock.patch('time.sleep'):
+      _, stderr = self.notify(refused)
+      self.assertEqual(stderr.splitlines(), [
+        'warning: Could not reach QA-Board at http://qa.test: connection refused. The results were not sent.',
+        'hint: Check that the server is up and that QABOARD_URL is right, or use `qa --offline`. `qa doctor` checks the connection.',
+      ])
+      # e.g. the server answers again, but is restarting: qa already said it can't reach it
+      _, stderr = self.notify(unavailable)
+      self.assertNotIn("trying again", stderr)
+    with mock.patch('qaboard.api._said_unreachable', set()), mock.patch('time.sleep'):
+      _, stderr = self.notify(unavailable)
+    self.assertIn("warning: QA-Board didn't take the results (503), trying again in 1s...", stderr)
+    os.environ.pop('QA_AUTH_WARNING_SHOWN', None)
 
   def test_once_per_batch(self):
     expired = response(401, {"error": "This token expired on 2026-09-01.", "reason": "token_expired"})
@@ -736,7 +978,7 @@ class TestIngestMessages(AuthTestCase):
 
   def test_older_servers(self):
     _, stderr = self.notify(response(401, {"error": "You need to be logged-in to do this."}))
-    self.assertIn('Failed to update QA-Board.', stderr)
+    self.assertIn('Failed to update QA-Board', stderr)
     self.assertIn('401: {"error": "You need to be logged-in to do this."}', stderr)
     # no hint: older servers don't say why. (The data dump has the commit message, which can mention anything.)
     self.assertNotIn('Run `qa auth login`', stderr)
@@ -746,7 +988,7 @@ class TestIngestMessages(AuthTestCase):
     warning = {'X-QABoard-Warning': 'This run was sent without a token: it is saved as unverified.'}
     result, stderr = self.notify(response(200, {"id": 1}, headers=warning))
     self.assertEqual(result, {"id": 1})
-    self.assertEqual(stderr, 'WARNING: This run was sent without a token: it is saved as unverified.\n')
+    self.assertEqual(stderr, 'warning: This run was sent without a token: it is saved as unverified.\n')
     # once per process
     _, stderr = self.notify(response(200, {"id": 2}, headers=warning))
     self.assertEqual(stderr, '')

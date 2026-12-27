@@ -4,6 +4,7 @@ Tests for the files runs send over HTTP: backend/uploads.py, and its endpoints i
 import hashlib
 import importlib.util
 import io
+import logging
 import os
 import sys
 from pathlib import Path
@@ -120,6 +121,9 @@ def test_storage_settings_that_say_upload():
   assert sends_files({"storage": "upload"}) and sends_files({"ci_root": " Upload "}) and sends_files(None) and sends_files({})
   assert sends_files({"storage": "/mnt/qaboard"}, qa_storage="upload")
   assert storage_setting({"storage": "/a", "ci_root": "/b"}) == "/b"
+  # how long results are kept isn't where they are
+  assert sends_files({"storage": {"garbage": {"after": "1month"}}})
+  assert not sends_files({"storage": {"garbage": {"after": "1month"}, "linux": "/mnt/qaboard"}})
   for settings in ({"storage": "/mnt/upload"}, {"storage": {"linux": "upload"}}):
     assert not sends_files(settings)
 
@@ -185,6 +189,31 @@ def test_save_refuses_large_files(run_dir, monkeypatch):
   with pytest.raises(UploadError) as e:
     send(run_dir, "log.txt", b"x" * 3, offset=8)
   assert e.value.status == 413
+
+
+def test_files_too_large_say_what_to_do_on_this_server(monkeypatch):
+  from backend import storage
+  from backend.uploads import too_large_message
+  monkeypatch.setattr(config, "upload_max_file_size", 1024 ** 3)
+  monkeypatch.setenv('QABOARD_URL', 'https://qa.example.com')
+  monkeypatch.delenv('QABOARD_PROJECT_BUCKETS', raising=False)
+  size, shared = 3 * 1024 ** 3 // 2, "in a storage shared with the server"
+  for has_shared_storage in (True, False):
+    monkeypatch.setattr(storage, 'shared_folders', lambda: has_shared_storage)
+    said = too_large_message('core.1', size)
+    assert said.startswith("core.1 is 1.5 GB: this server takes files up to 1 GB, so it wasn't kept.")
+    assert "remove it or write it outside the run's folder" in said
+    assert "a project owner can connect the project's own bucket (https://qa.example.com/docs/storage/buckets)" in said
+    assert (shared in said) is has_shared_storage and said.endswith("or QA-Board's administrators can raise QABOARD_UPLOAD_MAX_FILE_MB.")
+  for policy in ('admins', 'off'):
+    monkeypatch.setenv('QABOARD_PROJECT_BUCKETS', policy)
+    said = too_large_message('core.1', size)
+    assert "own bucket" not in said and "If it belongs with the results, QA-Board's administrators can raise" in said
+  monkeypatch.delenv('QABOARD_PROJECT_BUCKETS')
+  # the server keeps logs also with a bucket; artifacts are chosen in qaboard.yaml; older qa send through us what goes to a bucket
+  assert "own bucket" not in too_large_message('log.txt', size) and "Write less in it" in too_large_message('log.txt', size)
+  assert "leave it out of `artifacts` in qaboard.yaml" in too_large_message('build/tool', size, artifact=True)
+  assert "pip install -U qaboard" in too_large_message('core.1', size, relayed=True)
 
 
 def test_save_refuses_when_the_disk_is_full(run_dir, monkeypatch):
@@ -282,6 +311,18 @@ def test_authorize_upload(outputs_api, dummy_app):
   assert ask(SimpleNamespace(user="u", token=None)) == 204
 
 
+def test_authorize_upload_never_accepts_a_file_nginx_didnt_receive(outputs_api, dummy_app):
+  """@qaboard_upload_refused answers the client with this: a 204 would mean its file is saved (snippets/qaboard-files-server.conf)"""
+  from flask import g
+  def ask(actor):
+    with dummy_app.test_request_context("/api/v1/uploads/authorize", method="PUT", environ_base={"QABOARD_UPLOAD_REFUSED": "1"}):
+      g.actor = actor
+      response, status, *_ = outputs_api.authorize_upload()
+      return status, response.get_json()["reason"]
+  assert ask(SimpleNamespace(user="u", token=None)) == (503, "unavailable")
+  assert ask(None) == (401, "login_required")
+
+
 def test_authorize_upload_tells_nginx_it_checked(outputs_api, dummy_app):
   """nginx passes the header of the answer on with the file (snippets/qaboard-uploads-auth.conf)"""
   from flask import g
@@ -346,6 +387,21 @@ def test_append_at_the_wrong_offset_says_the_size(run_dir, offset):
   assert (run_dir / "log.txt").read_bytes() == b"one\n"
 
 
+def test_append_to_a_file_removed_while_it_waited_is_refused(run_dir, monkeypatch):
+  """The file moved to the run's bucket (backend/bucket_moves.py) while the append waited for its lock: nothing is lost"""
+  send(run_dir, "log.txt", b"one\n")
+  flock = uploads.fcntl.flock
+
+  def moved_meanwhile(f, operation):
+    os.unlink(run_dir / "log.txt")
+    flock(f, operation)
+
+  monkeypatch.setattr(uploads.fcntl, "flock", moved_meanwhile)
+  with pytest.raises(UploadError) as e:
+    send(run_dir, "log.txt", b"two\n", offset=4)
+  assert e.value.status == 409 and e.value.reason == 'offset_mismatch' and e.value.details == {"size": 0}
+
+
 def test_append_that_fails_leaves_the_file_as_it_was(run_dir):
   send(run_dir, "log.txt", b"one\n")
   with pytest.raises(UploadError):
@@ -405,7 +461,7 @@ def outputs_api(monkeypatch, upload_root):
     module.required_tokens.append(require_token)
     return ({"user_id": 1, "user_name": "ci"} if require_token else module.token_user), None
   monkeypatch.setattr(module, "ingest_access", ingest_access)
-  monkeypatch.setattr(module, "is_authorized_user", lambda user, project_id: True)
+  monkeypatch.setattr(module, "hidden_refusal", lambda project_id, not_found: None)
   monkeypatch.setattr(module, "invalid_project", lambda project_id: None)
   ci_commit = module.CiCommit.get_or_create.return_value
   ci_commit.project.latest_output_datetime = None
@@ -414,8 +470,9 @@ def outputs_api(monkeypatch, upload_root):
   ci_commit.hexsha = COMMIT
   ci_commit.get_or_create_batch.return_value.label = "default"
   output = SimpleNamespace(
-    id=7, data={}, deleted=False, is_failed=False, is_pending=False, is_running=False, metrics={},
-    output_dir_override=None, batch=SimpleNamespace(ci_commit=ci_commit),
+    id=7, batch_id=3, data={}, deleted=False, is_failed=False, is_pending=False, is_running=False, metrics={},
+    output_dir_override=None, storage_url=None, batch=SimpleNamespace(ci_commit=ci_commit), queued_at=None,
+    started_at=None,
   )
   output.to_dict = lambda: {"id": output.id, "output_dir": output.output_dir_override}
   output.set_status = lambda is_pending, is_running, **kwargs: output.__dict__.update(is_pending=bool(is_pending or is_running), is_running=bool(is_running))
@@ -470,6 +527,18 @@ def test_uploads_need_the_server_to_accept_them(outputs_api, dummy_app, monkeypa
   assert status == 400 and response.get_json()["reason"] == "uploads_disabled"
   body, status = put(outputs_api, dummy_app, "log.txt")
   assert status == 400 and body["reason"] == "uploads_disabled"
+
+
+def test_servers_without_a_shared_storage_only_take_uploads(outputs_api, dummy_app, upload_root, monkeypatch):
+  """storage.shared_folders off: a run that says where its files are is told to send them"""
+  monkeypatch.setattr(outputs_api, "shared_folders", lambda: False)
+  response, status = start(outputs_api, dummy_app, storage=None, output_directory="/algo/group/repo/x")
+  assert status == 400 and response.get_json()["reason"] == "no_shared_storage"
+  assert "storage: upload" in response.get_json()["error"]
+  # runs that upload, and clients that name no folder, are taken as before
+  assert start(outputs_api, dummy_app, output_directory="/etc")[1] == 200
+  response, _ = start(outputs_api, dummy_app, storage=None, output_directory=None)
+  assert (response.get_json() or {}).get("reason") != "no_shared_storage"
 
 
 def test_starting_again_removes_the_previous_files(outputs_api, dummy_app, upload_root):
@@ -541,6 +610,9 @@ def test_authorize_upload_with_a_batch_token(outputs_api, dummy_app):
   own, other = a_batch_token(), a_batch_token("nightly")
   assert ask(own, "/api/v1/output/7/files/log.txt?offset=4") == 204
   assert ask(other, "/api/v1/output/7/files/log.txt") == 403
+  # runs named by their public id (with api.hide_integer_ids, `qa` knows no other)
+  assert ask(own, "/api/v1/output/flvzxwr6rjpi3hw4/files/log.txt") == 204
+  assert ask(other, "/api/v1/output/flvzxwr6rjpi3hw4/files/log.txt") == 403
   # artifacts: only `qa save-artifacts` sends them
   assert ask(own, f"/api/v1/commit/{COMMIT}/artifacts/files/qaboard.yaml?project=group/repo") == 403
   # its own log only (tokens.batch_token_for)
@@ -640,10 +712,11 @@ def test_put_needs_access_to_the_project(outputs_api, dummy_app, monkeypatch):
   monkeypatch.setattr(outputs_api, "ingest_access", lambda project_id, require_token=False: (None, ("refused", 403)))
   with dummy_app.test_request_context("/api/v1/output/7/files/a.txt", method="PUT", data=b"x"):
     assert outputs_api.upload_output_file(7, "a.txt") == ("refused", 403)
-  monkeypatch.setattr(outputs_api, "is_authorized_user", lambda user, project_id: False)
-  monkeypatch.setattr(outputs_api, "forbidden_project", lambda project_id: ("hidden", 403))
+  # who can't see the project gets what runs that don't exist get
+  monkeypatch.setattr(outputs_api, "hidden_refusal", lambda project_id, not_found: not_found)
   with dummy_app.test_request_context("/api/v1/output/7/files/a.txt", method="PUT", data=b"x"):
-    assert outputs_api.upload_output_file(7, "a.txt") == ("hidden", 403)
+    response, status = outputs_api.upload_output_file(7, "a.txt")
+    assert status == 404 and response.get_json()["reason"] == "not_found"
   assert not (directory / "a.txt").exists()
 
 
@@ -816,25 +889,101 @@ def manifest_api(outputs_api, tmp_path, monkeypatch):
   return outputs_api
 
 
-def get_manifest(api, dummy_app, query="", actor=None):
+def get_manifest(api, dummy_app, query="", actor=None, method="GET"):
   from flask import g
-  with dummy_app.test_request_context(f"/api/v1/output/7/manifest{query}"):
+  with dummy_app.test_request_context(f"/api/v1/output/7/manifest{query}", method=method):
     g.actor = actor
-    response = api.get_output_manifest(7)
+    response = (api.refresh_output_manifest if method == "POST" else api.get_output_manifest)(7)
   response, status = response if isinstance(response, tuple) else (response, 200)
   return response.get_json(), status
 
 
+def an_ended_run(output):
+  output.is_pending = output.is_running = False
+  (output.output_dir / "manifest.outputs.json").write_text('{"out.txt": {"st_size": 3, "md5": "abc"}}')
+
+
+def test_reading_a_manifest_writes_nothing(manifest_api, dummy_app):
+  output = manifest_api.test_output
+  manifest_path = output.output_dir / "manifest.outputs.json"
+  # none saved, or while it runs: its folder listed now
+  assert get_manifest(manifest_api, dummy_app) == ({"out.txt": {"st_size": 3}}, 200)
+  output.is_running = True
+  manifest_path.write_text('{"saved": {}}')
+  assert set(get_manifest(manifest_api, dummy_app)[0]) == {"out.txt", "manifest.outputs.json"}
+  output.is_running = False
+  assert get_manifest(manifest_api, dummy_app)[0] == {"saved": {}}
+  # older qa refreshed with a GET: ignored
+  user = SimpleNamespace(user="alice", token=None)
+  assert get_manifest(manifest_api, dummy_app, "?refresh=1", actor=user) == ({"saved": {}}, 200)
+  # half written: its folder listed now, and the file stays as it is
+  manifest_path.write_text('{"saved": {')
+  assert set(get_manifest(manifest_api, dummy_app)[0]) == {"out.txt", "manifest.outputs.json"}
+  assert manifest_path.read_text() == '{"saved": {'
+  output.update_manifest.assert_not_called()
+
+
 def test_only_signed_in_users_refresh_manifests(manifest_api, dummy_app):
   user = SimpleNamespace(user="alice", token=None)
-  body, status = get_manifest(manifest_api, dummy_app, "?refresh=1")
-  assert status == 401
+  assert get_manifest(manifest_api, dummy_app, method="POST")[1] == 401
+  assert get_manifest(manifest_api, dummy_app, actor=SimpleNamespace(user=None, token=None), method="POST")[1] == 401
+  an_ended_run(manifest_api.test_output)
   manifest_api.test_output.update_manifest.assert_not_called()
-  assert get_manifest(manifest_api, dummy_app, "?refresh=1", actor=SimpleNamespace(user=None, token=None))[1] == 401
-  assert get_manifest(manifest_api, dummy_app, "?refresh=1", actor=user) == ({"rewritten": {}}, 200)
-  # runs saved in a shared storage, without a manifest: as before
-  manifest_api.test_output.update_manifest.reset_mock()
-  assert get_manifest(manifest_api, dummy_app)[0] == {"rewritten": {}}
+  assert get_manifest(manifest_api, dummy_app, actor=user, method="POST") == ({"rewritten": {}}, 200)
+  manifest_api.test_output.update_manifest.assert_called_once_with(compute_hashes=False)
+
+
+def test_refreshing_never_creates_a_manifest_without_hashes(manifest_api, dummy_app):
+  """
+  `qa batch` creates its runs as pending, and people open them. What asks for a refresh when the manifest is missing
+  must not replace the one `qa run` saves meanwhile, with hashes
+  """
+  output = manifest_api.test_output
+  manifest_path = output.output_dir / "manifest.outputs.json"
+  user = SimpleNamespace(user="alice", token=None)
+  listed = ({"out.txt": {"st_size": 3}}, 200)
+  # not started or running, as far as we know, then ended without a manifest we can see
+  for output.is_pending, output.is_running in ((True, False), (True, True), (False, False)):
+    assert get_manifest(manifest_api, dummy_app, actor=user, method="POST") == listed
+    assert not manifest_path.exists()
+  # the run saved it before we heard that it ended
+  output.is_pending = True
+  manifest_path.write_text('{"out.txt": {"st_size": 3, "md5": "abc"}}')
+  assert get_manifest(manifest_api, dummy_app, actor=user, method="POST")[0] == {"out.txt": {"st_size": 3, "md5": "abc"}}
+  # half written
+  output.is_pending = False
+  manifest_path.write_text('{"out.txt": {')
+  assert get_manifest(manifest_api, dummy_app, actor=user, method="POST")[1] == 200
+  assert manifest_path.read_text() == '{"out.txt": {'
+  output.update_manifest.assert_not_called()
+
+
+def test_viewers_and_read_only_tokens_dont_rewrite_manifests(manifest_api, dummy_app, monkeypatch):
+  """A manifest saved by its run (with hashes) stays: only who sends results to the project lists the files again"""
+  from flask import jsonify
+  asked = []
+  def require_project_access(user_info, project_id, permission='runs.act'):
+    asked.append((project_id, permission))
+    return jsonify({"error": "Forbidden", "reason": "forbidden_project"}), 403
+  monkeypatch.setattr(manifest_api, "require_project_access", require_project_access)
+  viewer = SimpleNamespace(user="carol", token=None)
+  assert get_manifest(manifest_api, dummy_app, actor=viewer, method="POST")[1] == 403
+  assert asked == [("group/repo", "runs.ingest")]
+  manifest_api.test_output.update_manifest.assert_not_called()
+
+
+def test_batch_tokens_refresh_their_batchs_manifests_only(manifest_api, dummy_app):
+  """run.log_artifact() in a batch the server started"""
+  output = manifest_api.test_output
+  output.batch.label = "default"
+  output.batch.ci_commit.project_id, output.batch.ci_commit.hexsha = "group/repo", COMMIT
+  an_ended_run(output)
+  own = SimpleNamespace(user="alice", token=a_batch_token())
+  assert get_manifest(manifest_api, dummy_app, actor=own, method="POST") == ({"rewritten": {}}, 200)
+  other = SimpleNamespace(user="alice", token=a_batch_token("nightly"))
+  body, status = get_manifest(manifest_api, dummy_app, actor=other, method="POST")
+  assert status == 403 and body["reason"] == "batch_token_limited"
+  output.update_manifest.assert_called_once()
 
 
 def test_manifests_of_uploaded_runs_that_ended_stay_as_sent(manifest_api, dummy_app):
@@ -842,15 +991,35 @@ def test_manifests_of_uploaded_runs_that_ended_stay_as_sent(manifest_api, dummy_
   output.data["uploads_files"] = True
   user = SimpleNamespace(user="alice", token=None)
   # none sent: listed, not written
-  body, status = get_manifest(manifest_api, dummy_app, "?refresh=1", actor=user)
+  body, status = get_manifest(manifest_api, dummy_app, actor=user, method="POST")
   assert status == 200 and set(body) == {"out.txt"}
   assert not (output.output_dir / "manifest.outputs.json").exists()
   (output.output_dir / "manifest.outputs.json").write_text('{"out.txt": {"md5": "sent"}}')
-  assert get_manifest(manifest_api, dummy_app, "?refresh=1", actor=user)[0] == {"out.txt": {"md5": "sent"}}
+  assert get_manifest(manifest_api, dummy_app, actor=user, method="POST")[0] == {"out.txt": {"md5": "sent"}}
   output.update_manifest.assert_not_called()
-  # while it runs: from its files
+  # while it runs: its files now, not saved
   output.is_running = True
-  assert get_manifest(manifest_api, dummy_app)[0] == {"rewritten": {}}
+  assert set(get_manifest(manifest_api, dummy_app, actor=user, method="POST")[0]) == {"out.txt", "manifest.outputs.json"}
+  output.update_manifest.assert_not_called()
+
+
+def test_manifests_of_runs_with_a_bucket_list_both_places_and_save_nothing(manifest_api, dummy_app, monkeypatch):
+  """Runs that keep files in their project's bucket: never listed from the folder alone (backend/CLAUDE.md, Buckets)"""
+  output = manifest_api.test_output
+  output.storage_url = "s3://bucket/runs/7/"
+  listed = MagicMock(return_value={"out.txt": {"st_size": 3}, "big.bin": {"st_size": 10 ** 9}})
+  monkeypatch.setattr(manifest_api.bucket_files, "run_manifest", listed)
+  # none saved, or while it runs: the folder's and the bucket's files
+  assert get_manifest(manifest_api, dummy_app)[0] == listed.return_value
+  output.is_running = True
+  assert get_manifest(manifest_api, dummy_app)[0] == listed.return_value
+  assert not (output.output_dir / "manifest.outputs.json").exists()
+  # uploaded runs that ended: what they sent, else both places, still not saved
+  output.is_running, output.data["uploads_files"] = False, True
+  user = SimpleNamespace(user="alice", token=None)
+  assert get_manifest(manifest_api, dummy_app, actor=user, method="POST")[0] == listed.return_value
+  assert not (output.output_dir / "manifest.outputs.json").exists()
+  output.update_manifest.assert_not_called()
 
 
 def test_a_run_that_starts_again_during_an_upload_isnt_a_server_error(run_dir, monkeypatch):
@@ -864,10 +1033,11 @@ def test_a_run_that_starts_again_during_an_upload_isnt_a_server_error(run_dir, m
   assert e.value.status == 409 and e.value.reason == "path_conflict" and "start again" in str(e.value)
 
 
-def test_put_logs_each_file(outputs_api, dummy_app, capsys):
+def test_put_logs_each_file(outputs_api, dummy_app, caplog):
   start(outputs_api, dummy_app)
-  put(outputs_api, dummy_app, "plots/a.png", b"data")
-  assert "[uploads] output 7: plots/a.png, 4 bytes in " in capsys.readouterr().out
+  with caplog.at_level(logging.DEBUG, logger="backend"):
+    put(outputs_api, dummy_app, "plots/a.png", b"data")
+  assert "Uploaded to output 7: plots/a.png, 4 bytes in " in caplog.text
 
 
 def test_stale_temporary_files_are_removed(run_dir, upload_root, tmp_path):

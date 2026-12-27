@@ -3,18 +3,19 @@
 // Grants on all projects are for users and groups that need every project, private ones included.
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Callout, Classes, FormGroup, HTMLSelect, HTMLTable, Intent } from "@blueprintjs/core";
+import { Alert, Button, Classes, FormGroup, HTMLSelect, HTMLTable, Intent } from "@blueprintjs/core";
 import styled from "styled-components";
 
 import { errorMessage } from "../api/http";
 import { toaster } from "../toaster";
 import { Time } from "../settings/format";
-import { Loading } from "../settings/states";
+import { Loading } from "../components/states";
 import { SubjectPicker } from "../access/SubjectPicker";
 import { RoleTag, SubjectName, subjectText, role_options, roleLabel, visibilities } from "../access/roles";
 import { SettingValue, SourceTag } from "./Settings";
 import { AdminError } from "./states";
 import { instanceGrantsQuery, addInstanceGrant, deleteInstanceGrant, settingsQuery, saveSetting } from "./api";
+import { Callout, Heading } from "../components/headings";
 
 
 const showSuccess = message => toaster.show({ message, intent: Intent.SUCCESS, icon: 'tick', timeout: 3000 });
@@ -110,7 +111,7 @@ export const InstanceRoles = () => {
     .filter(item => item.setting);
 
   return <section aria-label="Roles on all projects" style={{ marginBottom: 28 }}>
-    <h4 className={Classes.HEADING}>Roles on all projects</h4>
+    <Heading look={4}>Roles on all projects</Heading>
     {shown_settings.length > 0 && <SettingsGrid>
       {shown_settings.map(({ key, ...item }) => <AccessSetting key={key} {...item}/>)}
     </SettingsGrid>}
@@ -122,11 +123,12 @@ export const InstanceRoles = () => {
     {error && <AdminError error={error} refetch={refetch} what="the roles on all projects"/>}
     {!isPending && !error && grants.length > 0 && <div style={{ overflowX: 'auto', marginBottom: 12 }}>
       <HTMLTable compact style={{ width: '100%' }} aria-label="Roles on all projects">
-        <thead><tr><th>Member</th><th>Role</th><th>Added</th><th><span className={Classes.TEXT_MUTED} style={{ fontWeight: 'normal' }}>Actions</span></th></tr></thead>
+        <thead><tr><th>Member</th><th>Role</th><th>Expires</th><th>Added</th><th><span className={Classes.TEXT_MUTED} style={{ fontWeight: 'normal' }}>Actions</span></th></tr></thead>
         <tbody>
           {grants.map(grant => <tr key={grant.id} data-testid={`instance-grant-${grant.id}`}>
             <td><SubjectName subject={grant.subject}/></td>
             <td><RoleTag role={grant.role}/></td>
+            <td><Time iso={grant.expires_at} never="Never"/></td>
             <td><Time iso={grant.granted_at} never="—"/></td>
             <td><Button variant="minimal" icon="trash" intent={Intent.DANGER} aria-label={`Remove ${subjectText(grant.subject)}`} onClick={() => setRemoving(grant)}/></td>
           </tr>)}

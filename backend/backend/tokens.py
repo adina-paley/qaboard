@@ -3,15 +3,17 @@ API tokens: their format, how we store and check them.
 
 Format: `qab_pat_` + 40 random base62 characters + a 6-character base62 checksum (crc32 of the random part).
 Service accounts' tokens start with `qab_svc_` (backend/service_accounts.py), and the short-lived tokens the server
-issues (CI jobs' token exchange, backend/ci_trust.py) with `qab_tmp_`.
+issues (CI jobs' token exchange, backend/ci_trust.py; the apps users allow, backend/oauth.py) with `qab_tmp_`.
 - The prefix tells what it is, so secret scanners (and people) recognize leaked QA-Board tokens.
 - The checksum rejects typos and random strings without a database lookup.
 We only store sha256(token): it has ~238 random bits, a salt or a slow hash wouldn't make it harder to guess.
 Tokens created before this format (64 hex characters) still work, they're hashed the same way.
 """
+import logging
 import re
 import hashlib
 import datetime
+from backend import clock
 import secrets
 import zlib
 from fnmatch import fnmatchcase
@@ -19,13 +21,15 @@ from typing import Optional, List
 
 from qaboard.conventions import BATCH_TOKEN_PREFIX, Reason
 
+logger = logging.getLogger(__name__)
+
 PREFIX = 'qab_pat_'
 SERVICE_PREFIX = 'qab_svc_'
 TEMPORARY_PREFIX = 'qab_tmp_'
 # the token of a batch QA-Board starts (tokens.mint_for_batch): runners forward it to the runs' pods
 BATCH_PREFIX = BATCH_TOKEN_PREFIX
 # token kinds that the server issues for a short time
-TEMPORARY_KINDS = ('ci', 'batch')
+TEMPORARY_KINDS = ('ci', 'batch', 'oauth', 'images', 'export')
 BASE62 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
 RANDOM_LENGTH = 40
 CHECKSUM_LENGTH = 6
@@ -38,6 +42,8 @@ SCOPES = {
   'ingest': "Send runs, batches and commits (qa run, qa batch)",
   'act': "Redo runs, start or delete batches, save milestones",
   'admin': "Use the admin API (admins only)",
+  # alone on a service account's token: it is refused everywhere else (backend/agents.py)
+  'agent': "Run the batches people start, as an agent (qa agent run): nothing else",
 }
 # What tokens created before scopes can do: everything but the admin API, which came later
 LEGACY_SCOPES = ['read', 'ingest', 'act']
@@ -82,7 +88,7 @@ def display_prefix(token: str) -> str:
 
 
 def utcnow() -> datetime.datetime:
-  return datetime.datetime.utcnow()
+  return clock.utcnow()
 
 
 def status(token, now: Optional[datetime.datetime] = None) -> str:
@@ -143,7 +149,7 @@ def clean_project_patterns(patterns) -> List[str]:
 
 def serialize(token, with_user=False) -> dict:
   info = {
-    "id": token.id,
+    "id": token.id, "public_id": token.public_id,
     "name": token.name,
     "kind": token.kind,
     "prefix": token.prefix,
@@ -161,7 +167,7 @@ def serialize(token, with_user=False) -> dict:
   }
   if with_user:
     user = token.user
-    info["user"] = {"id": user.id, "user_name": user.user_name, "full_name": user.full_name} if user else None
+    info["user"] = {"id": user.id, "public_id": user.public_id, "user_name": user.user_name, "full_name": user.full_name} if user else None
   return info
 
 
@@ -176,11 +182,12 @@ def iso(date: Optional[datetime.datetime]) -> Optional[str]:
 
 def mint(user, name: str, scopes: List[str], kind: str = 'personal', projects: Optional[List[str]] = None,
          expires_at: Optional[datetime.datetime] = None, idle_expiry_days: Optional[int] = None,
-         created_by=None, data: Optional[dict] = None, actor=None, audit_action: str = 'token.create',
+         created_by=None, data: Optional[dict] = None, actor=None, audit_action: Optional[str] = 'token.create',
          audit_meta: Optional[dict] = None):
   """
   Creates a token for the user, added to the database session (the caller commits) and audited (`audit_action`, e.g.
-  token.exchange for CI jobs' tokens, with `audit_meta`). Returns (token, secret): the secret is only known now.
+  token.exchange for CI jobs' tokens, with `audit_meta`; None for routine tokens, like an app's hourly refresh, the
+  caller audited their first). Returns (token, secret): the secret is only known now.
   """
   from backend import db_session
   from .models import Token
@@ -204,10 +211,11 @@ def mint(user, name: str, scopes: List[str], kind: str = 'personal', projects: O
   )
   db_session.add(token)
   db_session.flush()
-  audit(audit_action, 'token', token.id, name, meta={
-    "user": user.user_name, "kind": kind, "scopes": token.scopes, "projects": token.projects,
-    "expires_at": iso(expires_at), "idle_expiry_days": idle_expiry_days, **(audit_meta or {}),
-  }, actor=actor)
+  if audit_action is not None:
+    audit(audit_action, 'token', token.id, name, meta={
+      "user": user.user_name, "kind": kind, "scopes": token.scopes, "projects": token.projects,
+      "expires_at": iso(expires_at), "idle_expiry_days": idle_expiry_days, **(audit_meta or {}),
+    }, actor=actor)
   return token, secret
 
 
@@ -231,7 +239,7 @@ def batch_needs_token(ci_commit) -> bool:
 
 
 def mint_for_batch(actor, ci_commit, command_id: str, runner: str, *, batch_label: str, log_dir=None, until_stopped: bool = False,
-                   optimize: bool = False) -> Optional[str]:
+                   optimize: bool = False, runs: Optional[List[int]] = None, outputs_dir=None) -> Optional[str]:
   """
   The token of the runs of a batch QA-Board starts (tuning, redo, `qa batch --commit`) with `runner`, if they need
   one (batch_needs_token), else None. None too for RUNNERS_WITHOUT_TOKEN: artifacts.runner_unsupported refuses them
@@ -247,6 +255,9 @@ def mint_for_batch(actor, ci_commit, command_id: str, runner: str, *, batch_labe
     secrets: its prefix says what it is (qaboard/runners/env.py). Who reads a namespace's ConfigMaps can use it while
     it is valid: a namespace is a trust domain (docs/design/kubernetes-runner.md).
   `log_dir`: the batch's folder of scripts and logs, where its driver may send its log (PUT .../submissions/<id>/log).
+  `runs`: a redo's, the ids of the runs it does again: the only ones it changes (run_allowed).
+  `outputs_dir`: on a storage shared with the server, where the batch saves its runs (QA_OUTPUTS_COMMIT): they
+  can't say they are elsewhere (output_dir_allowed).
   Saved in the database. Raises ValueError without a signed-in user.
   """
   if runner in RUNNERS_WITHOUT_TOKEN or not batch_needs_token(ci_commit):
@@ -262,6 +273,7 @@ def mint_for_batch(actor, ci_commit, command_id: str, runner: str, *, batch_labe
       "command_id": command_id, **({"log_dir": str(log_dir)} if log_dir else {}), **({"until_stopped": True} if until_stopped else {}),
       # its batch (batch_allows)
       "project": ci_commit.project_id, "commit": ci_commit.hexsha, "batch": batch_label, **({"optimize": True} if optimize else {}),
+      **({"runs": [int(i) for i in runs]} if runs is not None else {}), **({"outputs_dir": str(outputs_dir)} if outputs_dir else {}),
     },
   )
   db_session.commit()
@@ -274,6 +286,115 @@ BATCH_TOKEN_REFUSAL = Reason.BATCH_TOKEN_LIMITED
 
 def is_batch_token(token) -> bool:
   return getattr(token, 'kind', None) == 'batch'
+
+
+# How long a viewer outside the web app streams the images it was given
+IMAGES_TOKEN_LIFETIME = datetime.timedelta(hours=1)
+# ... and how many images at once: an image and what it's compared with
+MAX_IMAGES = 8
+
+
+def mint_for_images(actor, paths: List[str]):
+  """
+  A token that reads these image files from the image server (/iiif/), and nothing else, for IMAGES_TOKEN_LIFETIME:
+  for viewers that run where the user's session isn't, like the app of `qa mcp` in a chat client's frame, which must
+  never hold a token that reads what the user can. Returns (secret, expires_at).
+  - It is the user's: what they can't read anymore, it can't either (files.authorize_files checks again, each time).
+  - Refused everywhere but there (actor.resolve_actor), and there for any other file (images_allow).
+  - With the projects of the token that asks for it, if any.
+  The caller checked that the user can read `paths` (absolute, normalized), and commits. Not audited: one per image
+  people look at, and it reads nothing they didn't just read.
+  """
+  expires_at = utcnow() + IMAGES_TOKEN_LIFETIME
+  asking = actor.token
+  _, secret = mint(
+    actor.user, name=f"Viewing {len(paths)} image{'s' if len(paths) > 1 else ''}", scopes=['read'], kind='images',
+    projects=list(asking.projects or []) if asking is not None else None, expires_at=expires_at,
+    created_by=actor.user, actor=actor, audit_action=None, data={"paths": list(paths)},
+  )
+  return secret, expires_at
+
+
+# How long expired temporary tokens stay listed (Admin → Tokens, a service account's tokens), by kind, before the jobs
+# worker deletes them (clean_up). Batch tokens stay: runs' `submitted_by` say which, and their data says which agent
+# ran the batch (agents.ran_by_agent). Apps' tokens: oauth.clean_up.
+EXPIRED_KEPT = {
+  # one per image someone opens outside the web app: nothing refers to them, they're never audited
+  'images': datetime.timedelta(days=1),
+  # one per CI job (backend/ci_trust.py): the audit log keeps their exchange, with the job and its claims
+  'ci': datetime.timedelta(days=90),
+  # one per export an agent claims (mint_for_export), revoked when it ends: the audit log keeps the claim
+  'export': datetime.timedelta(days=7),
+}
+
+
+def clean_up(now: Optional[datetime.datetime] = None) -> dict:
+  """
+  Deletes the temporary tokens that expired, or were revoked, over EXPIRED_KEPT ago (the jobs worker calls it hourly).
+  Nothing here works anymore, and the audit log keeps its own events: not audited. Returns how many of each kind,
+  the caller commits.
+  """
+  from sqlalchemy import or_
+  from .models import Token
+  now = now or utcnow()
+  return {
+    kind: Token.query.filter(Token.kind == kind, or_(Token.expires_at < now - kept, Token.revoked_at < now - kept)).delete(synchronize_session=False)
+    for kind, kept in EXPIRED_KEPT.items()
+  }
+
+
+def is_images_token(token) -> bool:
+  return getattr(token, 'kind', None) == 'images'
+
+
+# How long the token of an export an agent claims works, at most: an export that takes longer is failed by its silence first
+EXPORT_TOKEN_LIFETIME = datetime.timedelta(days=2)
+
+
+def mint_for_export(user, export, agent_name: str, claim_id: str, projects: List[str]) -> str:
+  """
+  The token an agent gets when it claims an export (backend/export_agents.py), of who asked (`user`): it reads that
+  export's plan, files and report's files only (actor.EXPORT_TOKEN_ENDPOINTS, api/export_agents.py claimed), as long
+  as the claim is the agent's. Limited to `projects`, those of the export's runs, to reading. Revoked when the
+  export ends (revoke_export_tokens); unused for a day it expires, and after EXPORT_TOKEN_LIFETIME in any case.
+  Not audited: the claim is (storage.claim_export). The caller commits. Returns the secret, only known now.
+  """
+  from .actor import Actor
+  _, secret = mint(
+    user, name=f"Export {export.public_id or export.id} by the agent {agent_name}", scopes=['read', 'act'], kind='export',
+    projects=projects, expires_at=utcnow() + EXPORT_TOKEN_LIFETIME, idle_expiry_days=1, created_by=user, actor=Actor(user),
+    audit_action=None, data={"export_id": export.id, "claim_id": claim_id, "agent": agent_name},
+  )
+  return secret
+
+
+def is_export_token(token) -> bool:
+  """The token an agent gets when it claims an export (mint_for_export): for that export's files only"""
+  return getattr(token, 'kind', None) == 'export'
+
+
+def revoke_export_tokens(export_id: int, reason: str) -> int:
+  """
+  Revokes the tokens agents got with an export (e.g. it ended, or was deleted), and commits. Returns how many. Never
+  raises: it comes after what people asked for
+  """
+  from backend import db_session
+  from .models import Token
+  try:
+    found = Token.query.filter(Token.kind == 'export', Token.revoked.isnot(True), Token.data['export_id'].astext == str(export_id)).all()
+    revoked = [token for token in found if revoke(token, reason=reason)]
+    if revoked:
+      db_session.commit()
+    return len(revoked)
+  except Exception as e:
+    logger.warning("Could not revoke the tokens of the export %s: %s: %s", export_id, type(e).__name__, e)
+    db_session.rollback()
+    return 0
+
+
+def images_allow(token, path: Optional[str]) -> bool:
+  """Whether an images token is for the image file at `path` (normalized)"""
+  return bool(path) and path in ((token.data or {}).get('paths') or [])
 
 
 def batch_label_allowed(data: dict, batch_label: Optional[str]) -> bool:
@@ -310,6 +431,29 @@ def batch_allows(token, project_id: Optional[str], hexsha: Optional[str], batch_
   if not data.get('project') or not project_id or not matches_project([data['project']], project_id):
     return False
   return any_batch or batch_label_allowed(data, batch_label)
+
+
+def run_allowed(token, output) -> bool:
+  """
+  Whether a batch token changes this run of its batch (batch_allows checked the batch): a redo's, only the runs it
+  does again, not the others of its batch (e.g. the CI's, still running), nor new ones.
+  """
+  runs = (token.data or {}).get('runs')
+  return runs is None or getattr(output, 'id', None) in runs
+
+
+def output_dir_allowed(token, output_directory) -> bool:
+  """
+  Whether a run of a batch token on a storage shared with the server may say its files are in `output_directory`:
+  inside the folder the server gave its batch (mint_for_batch's `outputs_dir`), not anywhere under the storage roots,
+  where the server would later delete them with the run.
+  """
+  outputs_dir = (token.data or {}).get('outputs_dir')
+  if not outputs_dir or not output_directory:
+    return True
+  from pathlib import Path
+  from os.path import realpath
+  return Path(realpath(output_directory)).is_relative_to(realpath(outputs_dir))
 
 
 def batch_description(token) -> str:
@@ -352,7 +496,7 @@ def revoke_batch_tokens(command_ids: List[str], reason: str, actor=None) -> int:
       db_session.commit()
     return len(revoked)
   except Exception as e:
-    print(f"WARNING: could not revoke the tokens of the batches {command_ids}: {type(e).__name__}: {e}")
+    logger.warning("Could not revoke the tokens of the batches %s: %s: %s", command_ids, type(e).__name__, e)
     db_session.rollback()
     return 0
 
@@ -379,12 +523,15 @@ def end_batch_token(session, command_id: Optional[str]) -> None:
       token.expires_at = min(token.expires_at, expires_at) if token.expires_at else expires_at
     session.commit()
   except Exception as e:
-    print(f"WARNING: could not end the token of the batch {command_id}: {type(e).__name__}: {e}")
+    logger.warning("Could not end the token of the batch %s: %s: %s", command_id, type(e).__name__, e)
     session.rollback()
 
 
 def revoke(token, by=None, reason: Optional[str] = None, actor=None):
-  """Revokes a token (added to the session, the caller commits) and audits it"""
+  """
+  Revokes a token (added to the session, the caller commits) and audits it. An app's access token (kind oauth) also
+  revokes what the user allowed the app: its refresh tokens would get it new ones.
+  """
   from .audit import audit
   if status(token) == 'revoked':
     return False
@@ -392,4 +539,16 @@ def revoke(token, by=None, reason: Optional[str] = None, actor=None):
   token.revoked_at = utcnow()
   token.revoked_by_id = by.id if by is not None else None
   audit('token.revoke', 'token', token.id, token.name, meta={"user": token.user.user_name if token.user else None, **({"reason": reason} if reason else {})}, actor=actor)
+  if token.kind == 'oauth':
+    from .oauth import revoke_grant_of
+    revoke_grant_of(token, by=by, actor=actor)
   return True
+
+
+def revoke_all(session, user, by=None, reason: Optional[str] = None, actor=None) -> int:
+  """Revokes all of a user's tokens (the caller commits), with an event for each and one for them all. Returns how many"""
+  from .audit import audit
+  from .models import Token
+  revoked = sum(revoke(token, by=by, reason=reason, actor=actor) for token in session.query(Token).filter(Token.user_id == user.id).all())
+  audit('token.revoke_all', 'user', user.id, user.user_name, meta={"revoked": revoked, **({"reason": reason} if reason else {})}, actor=actor)
+  return revoked

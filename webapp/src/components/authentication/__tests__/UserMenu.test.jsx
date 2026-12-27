@@ -38,9 +38,25 @@ test('admins see the admin panel', async () => {
   expect(screen.getByRole('menuitem', { name: 'Admin' })).toHaveAttribute('href', '/admin');
 });
 
-test('in the sidebar, the menu is a submenu', async () => {
+test.each([
+  [{ requests: [{ id: 5 }], storage_requests: 2 }, '3 access and storage requests to review', '/admin/requests'],
+  [{ requests: [], storage_requests: 1 }, '1 storage request to review', '/admin/storage/quotas'],
+])('admins see how many requests wait for them, and where', async (answer, title, href) => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(url => Promise.resolve(new Response(JSON.stringify(url.includes('/admin/access-requests') ? answer : {}))));
+  renderWithProviders(<AuthButton/>, { user: { ...alice, is_admin: true }, siteConfig: {} });
+  expect(await screen.findByTitle(title)).toBeInTheDocument();
+  await openMenu();
+  expect(screen.getByRole('menuitem', { name: /Admin/ })).toHaveAttribute('href', href);
+});
+
+test('in the sidebar, a click shows its links in a panel', async () => {
   vi.spyOn(globalThis, 'fetch').mockImplementation(() => Promise.resolve(new Response('{}')));
-  renderWithProviders(<AuthButton appSider/>, { user: alice, siteConfig: {} });
-  fireEvent.mouseEnter(screen.getByText('Alice'));
-  expect(await screen.findByRole('menuitem', { name: 'Settings' })).toBeInTheDocument();
+  renderWithProviders(<ul><AuthButton appSider/></ul>, { user: alice, siteConfig: {} });
+  const button = screen.getByRole('button', { name: 'Alice: your account' });
+  expect(button).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(button);
+  expect(button).toHaveAttribute('aria-expanded', 'true');
+  const settings = await screen.findByRole('link', { name: 'Settings' });
+  expect(settings).toHaveAttribute('href', '/settings');
+  expect(screen.getByRole('button', { name: 'Sign out' })).toBeInTheDocument();
 });

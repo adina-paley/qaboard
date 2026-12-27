@@ -6,9 +6,10 @@
 // - the step is the same for all the cards of the page (controls.media_step, in the URL), the key and sample users are
 //   on, and the evolution strip, are the card's (controls.media_focus, with the run's id): the address shares them
 // While the run goes on, new steps show up.
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { is_running } from "../../runStatus";
 import { useInView } from "react-intersection-observer";
-import { Button, Callout, Classes, Dialog, DialogBody, Tag, Tooltip } from "@blueprintjs/core";
+import { Button, Classes, Dialog, DialogBody, Tag, Tooltip } from "@blueprintjs/core";
 
 import { useLabels } from "../../hooks";
 import { plot_colors } from "../../sideColors";
@@ -19,13 +20,16 @@ import { parse_series, sorted_keys } from "../series/series";
 import { useWidth } from "../audio/hooks";
 import { useMediaContext } from "./context";
 import { slotSize } from "./ImageGrid";
+import { SERIES_VIEW_NAME } from "../runView";
 import Timeline from "./Timeline";
 import Contents, { FILTER_FROM, KeysFilter } from "./Contents";
 import { MediaKey } from "./keys";
-import { cleanFocus, formatStep, groupKeys, itemAt, mediaStepFor, mediaSteps, nextStep, orderedItems, sampleKey, summary } from "./media";
+import { cleanFocus, formatStep, groupKeys, itemAt, mediaStepFor, mediaSteps, nextStep, orderedItems, previewAt, sampleKey, summary } from "./media";
 import { useMediaModel, useRunText } from "./useMediaModel";
 import { MEDIA_SHORTCUTS, useMediaKeys } from "./useMediaKeys";
+import { fullscreenWhenThere } from "./fullscreen";
 import "./media.css";
+import { Callout } from "../../components/headings";
 
 // cards at least that wide show the contents on the side
 const WIDE = 900;
@@ -33,9 +37,9 @@ const no_pins = {};
 const SERIES_FILES = ['series.json', 'series.jsonl'];
 const selector = (name, value) => `[data-${name}="${globalThis.CSS?.escape ? CSS.escape(value) : String(value).replace(/["\\]/g, '\\$&')}"]`;
 
-// The run's series, to draw one behind the timeline: the loss by default
-const useRunSeries = (output, manifest) => {
-  const path = manifest ? SERIES_FILES.find(file => manifest[file]) : undefined;
+// The run's series, to draw one behind the timeline: the loss by default. Not asked for when people hid them (`hidden`)
+const useRunSeries = (output, manifest, hidden) => {
+  const path = manifest && !hidden ? SERIES_FILES.find(file => manifest[file]) : undefined;
   const query = useRunText(path ? output : undefined, path);
   return useMemo(() => {
     if (typeof query.data !== 'string') return null;
@@ -88,8 +92,9 @@ const estimated_height = (entry, ref) => {
 // media_step: the step chosen for all the runs' cards (controls.media_step), media_focus: the key, sample and evolution
 // strip of one card (controls.media_focus, with its run's id). onControlsChange tells the page; without it, e.g. in a
 // preview, the card keeps its own. By default: the last step, also while the run goes on.
+// show: the views people showed or hid in the View options (controls.show): without the logged series, none on the timeline.
 // The other props are the card's, for the viewers of the items: the visual controls, config, fullscreen...
-const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, labels: labels_, media_step, media_focus, onControlsChange, style, manifests, project, name: _name, automatic: _automatic, id: _id, ...props }) => {
+const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, labels: labels_, media_step, media_focus, show, onControlsChange, style, manifests, project, name: _name, automatic: _automatic, id: _id, ...props }) => {
   const { fileUrl } = useMediaContext();
   const labels = useLabels(labels_);
   const is_dark = useIsDark();
@@ -102,7 +107,8 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
   const [own_focus, setOwnFocus] = useState({});
   const [filter, setFilter] = useState('');
   const [help, setHelp] = useState(false);
-  const [flipped, setFlipped] = useState(false);
+  // space: one key's samples one image at a time, new or reference in the same spot ({ key, side }), null: both
+  const [flip, setFlip] = useState(null);
   const [series_choice, setSeriesChoice] = useState(undefined);
   const [contents_open, setContentsOpen] = useState(false);
   const [root, width, root_element] = useWidth(900);
@@ -112,7 +118,8 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
   const { model: model_new, query: query_new } = useMediaModel(output_new, undefined, path);
   // without the reference's media (or an error), we show the new run's alone
   const { model: model_ref, query: query_ref } = useMediaModel(compared ? output_ref : undefined, undefined, path_ref ?? path);
-  const series = useRunSeries(output_new, manifests?.new);
+  // like the card's plots of them: OutputCard.jsx is_shown
+  const series = useRunSeries(output_new, manifests?.new, show?.[SERIES_VIEW_NAME] === false);
 
   const steps = model_new?.steps;
   // the steps either run logged at: each key shows its own nearest earlier step, in each run
@@ -120,7 +127,8 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
   const chosen = onControlsChange ? media_step : own_step;
   const step = mediaStepFor(model_new, model_ref, chosen);
   // from the address: anything
-  const focus = onControlsChange ? (media_focus?.run === output_new?.id ? cleanFocus(media_focus) : {}) : own_focus;
+  const focus_of_this_run = media_focus?.run === output_new?.id; // a variable: the React Compiler doesn't compile `?.` in a ternary's test
+  const focus = onControlsChange ? (focus_of_this_run ? cleanFocus(media_focus) : {}) : own_focus;
 
   // the images of the steps around are fetched before users go there
   useEffect(() => {
@@ -148,15 +156,25 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
   const focus_key = focus.key && model_new?.keys[focus.key] ? focus.key : image_keys[0];
   const focus_items = focus_key ? orderedItems(model_new.keys[focus_key], itemAt(model_new, focus_key, step).step) : [];
   const focus_sample = focus.key === focus_key && focus.sample ? focus.sample : focus_items[0] ? sampleKey(focus_items[0], focus_items) : null;
+  // without a reference, there is nothing to flip
+  const onFlip = (key, side) => setFlip(side && compared ? { key, side } : null);
+  // f: the sample opens under its row, then takes the screen
+  const stopFullscreen = useRef(null);
+  const fullscreen = (key, sample) => {
+    stopFullscreen.current?.();
+    stopFullscreen.current = fullscreenWhenThere(root_element, () => root_element?.querySelector(`${selector('key', key)} ${selector('media-opened', sample)}`));
+  };
+  useEffect(() => () => stopFullscreen.current?.(), []);
   const keys_props = useMediaKeys({
     root: root_element, steps: all_steps, step, choose, focus, setFocus, focus_key, focus_items, focus_sample, selector,
-    flip: () => setFlipped(f => !f), openHelp: () => setHelp(true),
+    flip, onFlip, fullscreen, openHelp: () => setHelp(true),
   });
 
   if (query_new.isError) return <ViewerError path={path} error={query_new.error}/>;
-  if (!model_new || (compared && query_ref.isPending)) return <ViewerLoading height={style?.height}/>;
+  // isLoading, not isPending: a reference whose file can't be asked for (no URL) is never fetched, and stays pending
+  if (!model_new || (compared && query_ref.isLoading)) return <ViewerLoading height={style?.height}/>;
   const new_keys = Object.keys(model_new.keys);
-  if (new_keys.length === 0) return <EmptyState running={output_new?.is_running}/>;
+  if (new_keys.length === 0) return <EmptyState running={is_running(output_new)}/>;
   // the keys of both runs: those only the reference logged are shown too, they're what the new run stopped logging
   const ref_only = Object.keys(model_ref?.keys ?? {}).filter(key => !model_new.keys[key]);
   const keys = [...new_keys, ...ref_only];
@@ -173,15 +191,25 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
   const shown_keys = [...[...pinned].filter(key => matching.includes(key)), ...groups.flatMap(({ group, keys }) => collapsed[group] ? [] : keys)];
   const series_names = series ? sorted_keys(Object.keys(series.series)) : [];
   const series_name = series_choice === undefined ? defaultSeries(series_names) : series_choice;
-  const shown_images = shown_keys.filter(key => model_new.keys[key]?.kind === 'image');
 
+  // hovering a step: the image of the key users are on (else the first logged there), the new run's next to the reference's
   const preview = at => {
-    for (const key of shown_images) {
-      const items = model_new.keys[key].by_step.get(at);
-      if (items) return { src: fileUrl(output_new, items[0].path), label: `${key}${items[0].caption ? ` · ${items[0].caption}` : ''}` };
+    const found = previewAt(model_new, compared ? model_ref : null, shown_keys, at, { key: focus_key, sample: focus.key === focus_key ? focus.sample : undefined });
+    if (!found) {
+      const logged = shown_keys.filter(key => entries[key].by_step.has(at) || model_ref?.keys[key]?.by_step.has(at));
+      return { label: logged.length ? logged.join(', ') : 'nothing logged' };
     }
-    const logged = shown_keys.filter(key => entries[key].by_step.has(at));
-    return { label: logged.length ? logged.join(', ') : 'nothing logged' };
+    // alone, the image needs no name
+    const side = (which, output, name, color) => found[which]
+      ? { name, color, src: fileUrl(output, found[which].item.path), step: found[which].step, width: found[which].item.width, height: found[which].item.height }
+      : { name, color, missing: which === 'new' ? `Not in ${name} by then` : `Not in ${name}` };
+    const only_ref = !!entries[found.key]?.only_ref;
+    const sides = [
+      !only_ref && side('new', output_new, compared ? names.new : null, colors.new),
+      compared && side('reference', output_ref, names.reference, colors.reference),
+    ].filter(Boolean);
+    const item = found.new?.item ?? found.reference?.item;
+    return { sides, label: `${found.key}${item?.caption ? ` · ${item.caption}` : ''}` };
   };
   const jump = key => {
     if (pinned.has(key) || !collapsed[groupKeys([key])[0].group]) {
@@ -198,7 +226,7 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
   />;
   const key_props = {
     model_new, model_ref, step, output_new, output_ref: compared ? output_ref : undefined, labels, names, colors, onStep: choose,
-    focus, setFocus, flipped, onPin: key => togglePin(project_key, key), width: wide ? width - 236 : width,
+    focus, setFocus, flip, onFlip, onPin: key => togglePin(project_key, key), width: wide ? width - 236 : width,
     viewer_props: { ...props, labels: labels_, manifests, style, onControlsChange },
   };
   const following = chosen === undefined;
@@ -222,7 +250,7 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
     {...keys_props}
   >
     <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12, marginBottom: 4 }}>
-      {output_new?.is_running && <Tag minimal intent="primary" icon="pulse">Live</Tag>}
+      {is_running(output_new) && <Tag minimal intent="primary" icon="pulse">Live</Tag>}
       <span className={Classes.TEXT_MUTED} data-testid="media-summary">{summary(model_new)}</span>
       {compared && !model_ref?.items.length && <span className={Classes.TEXT_MUTED}>· nothing logged in {names.reference}</span>}
       {ref_only.length > 0 && <Tooltip content={ref_only.join(', ')} compact>
@@ -260,7 +288,7 @@ const LoggedMedia = ({ output_new, output_ref, path = 'media.jsonl', path_ref, l
         <table className={`${Classes.HTML_TABLE} ${Classes.COMPACT}`} style={{ width: '100%' }}>
           <tbody>{MEDIA_SHORTCUTS.map(([keys, what]) => <tr key={keys}><td><kbd className={Classes.KEY}>{keys}</kbd></td><td>{what}</td></tr>)}</tbody>
         </table>
-        <p className={Classes.TEXT_MUTED} style={{ marginTop: 8, fontSize: 12 }}>Click in the section, then use the keys. The step is the same for every run of the page, and the address shares it, with the sample you're on.</p>
+        <p className={Classes.TEXT_MUTED} style={{ marginTop: 8, fontSize: 12 }}>Click in the section, then use the keys. Every run on the page shows the same step, and the page's link keeps it, with the sample you're on.</p>
       </DialogBody>
     </Dialog>
   </div>;

@@ -10,18 +10,20 @@ Note:
 - Windows compatibility is not guaranteed since we rely on shell features (heredocs) and 
 """
 import os
+import re
 import sys
 import random
+import secrets
+import shlex
 import shutil
 import string
 import subprocess
 import time
 from pathlib import Path
 from dataclasses import dataclass, fields, replace, asdict
-from typing import Optional, List, Dict, Any, Tuple, cast
+from typing import Any, cast
 
-from click import secho
-
+from .. import stopped, ui
 from .base import BaseRunner
 from .job import Job
 from ..run import RunContext
@@ -36,17 +38,17 @@ class LsfPriority:
 
 
 @dataclass
-class LsfOptions():
+class LsfOptions:
   # When not set, we don't pass the flag and bsub uses LSF's defaults:
   # $LSB_DEFAULTPROJECT / "default" for the project, $LSB_DEFAULTQUEUE / DEFAULT_QUEUE (lsb.params) for the queue.
-  project: Optional[str] = None
-  queue: Optional[str] = None
+  project: str | None = None
+  queue: str | None = None
   # Default: LsfPriority.NORMAL, or LsfPriority.LOW for tuning runs
-  priority: Optional[int] = None
+  priority: int | None = None
   max_threads: int = 0
   max_memory: int = 0 #in MB
-  resources: Optional[str] = None
-  options: Optional[str] = None
+  resources: str | None = None
+  options: str | None = None
   # Max number of jobs from the same `qa batch` running at the same time. 0 = unlimited.
   concurrency: int = 0
   # How we enforce `concurrency`:
@@ -56,9 +58,9 @@ class LsfOptions():
   #            Stragglers block the next wave, use only if job arrays don't work for you.
   concurrency_strategy: str = "array"
   # Where we keep job arrays' bookkeeping. Set by `qa batch` to its batch directory.
-  batch_dir: Optional[str] = None
+  batch_dir: str | None = None
   # not strictly LSF options, but important to send jobs
-  user: Optional[str] = getenvs(('USERNAME', 'USER'))
+  user: str | None = getenvs(('USERNAME', 'USER'))
   cwd: Path = Path() # current working directory
   # The QA-Board server will try to start or kill jobs,
   # but it runs in a container, and does not have direct access to LSF.
@@ -66,10 +68,11 @@ class LsfOptions():
   # To implement this logic in a not-too-hardcoded way, users can provide a 
   bridge: str = os.environ.get('QA_RUNNERS_LSF_BRIDGE', '')
   # as a format string, e.g.
-  #   "ssh my-bridge-host {bsub_command}"
+  #   "ssh my-bridge-host '{bsub_command}'"
   #   "ssh account@my-bridge-host 'qaboard-as-user {user} {bsub_command}'"
   # where qaboard-as-user is a site wrapper that runs the rest of its arguments as {user},
   # see website/docs/lsf-cluster-integration.mdx (`su {user} {bsub_command}` does NOT work: su runs it as a script file)
+  # Values in quotes in the template are escaped for them: see fill_bridge
     
 
 # We'll filter user-provided options, keeping only known ones
@@ -82,6 +85,56 @@ def dict_to_LsfOptions(job_options):
   return replace(options, **filtered_options)
 
 
+def _quote_state(text: str, state: str | None) -> str | None:
+  """The shell quotes open after `text` ("'", '"' or None), starting with `state`"""
+  escaped = False
+  for char in text:
+    if escaped:
+      escaped = False
+    elif state == "'":
+      if char == "'":
+        state = None
+    elif char == '\\':
+      escaped = True
+    elif state == '"':
+      if char == '"':
+        state = None
+    elif char in "'\"":
+      state = char
+  return state
+
+
+def fill_bridge(template: str, command: str, values: dict[str, Any]) -> str:
+  """
+  The bridge's template (QA_RUNNERS_LSF_BRIDGE) with `{bsub_command}` and the options (`{user}`...) filled in. A value
+  in quotes in the template, as in `ssh host 'qaboard-as-user {user} {bsub_command}'`, is escaped for them: the bridge
+  host gets the command as it is, whatever quotes it has. Unquoted, the template's shell reads it as it is.
+  """
+  from string import Formatter
+  formatter = Formatter()
+  parts = []
+  state = None
+  for literal, field, spec, conversion in formatter.parse(template):
+    parts.append(literal)
+    state = _quote_state(literal, state)
+    if field is None:
+      continue
+    value = command if field == 'bsub_command' else formatter.get_field(field, (), values)[0]
+    value = formatter.format_field(formatter.convert_field(value, conversion), spec or '')
+    if state == "'":
+      value = value.replace("'", "'\\''")
+    elif state == '"':
+      value = re.sub(r'([\\$`"])', r'\\\1', value)
+    parts.append(value)
+  return ''.join(parts)
+
+
+def heredoc(script: str) -> str:
+  """`script` as the here-document of a command: its end marker is random, a line of the script can't end it"""
+  marker = f"QABOARD_EOF_{secrets.token_hex(6)}"
+  return f'<< "{marker}"\n{script}\n{marker}'
+
+
 def redirect_to_log(output_dir: Path) -> str:
   """
   Shell line sending the job's output to <output_dir>/log.lsf.txt as it runs.
@@ -90,7 +143,7 @@ def redirect_to_log(output_dir: Path) -> str:
   Note: `qa run` cleans its output directory, but keeps the file its output is redirected to.
   """
   output_dir = output_dir.resolve()
-  return f'mkdir -p "{output_dir}" && exec > "{output_dir}/log.lsf.txt" 2>&1'
+  return f'mkdir -p {shlex.quote(str(output_dir))} && exec > {shlex.quote(str(output_dir / "log.lsf.txt"))} 2>&1'
 
 
 class LsfRunner(BaseRunner):
@@ -102,7 +155,7 @@ class LsfRunner(BaseRunner):
   def __init__(self, run_context : RunContext):
     self.run_context = run_context
     # aliases for  quick access
-    self.output_dir: Optional[Path] = run_context.output_dir
+    self.output_dir: Path | None = run_context.output_dir
     self.command = run_context.command
 
     self.options = dict_to_LsfOptions(run_context.job_options)
@@ -120,11 +173,11 @@ class LsfRunner(BaseRunner):
     # we generate a random string for the run
     # We used to include self.output_dir in the name, but it's too long and not super readable anyway
     # if you need to know what job runs what, it is better to print the command or the log file
-    random_str = ''.join((random.choice(string.ascii_lowercase) for _ in range(12)))
+    random_str = ''.join(random.choice(string.ascii_lowercase) for _ in range(12))
     return f"{batch_prefix}_{random_str}"
 
 
-  def start(self, blocking=True, name: Optional[str] = None, flags: str = ''):
+  def start(self, blocking=True, name: str | None = None, flags: str = ''):
     """Sends a job to the LSF queue and returns the results of the subprocess call that sent the command to LSF.
     Use `flags` for extra bsub flags, e.g. dependencies like `-w "ended(my_job_name)"`.
     """
@@ -149,7 +202,7 @@ class LsfRunner(BaseRunner):
     )
 
 
-  def bsub_options(self) -> List[str]:
+  def bsub_options(self) -> list[str]:
     """bsub flags describing where/how a job runs. Jobs with identical options can be grouped in a job array."""
     return [
       f"-P '{self.options.project}'" if self.options.project else "",
@@ -163,7 +216,7 @@ class LsfRunner(BaseRunner):
     ]
 
 
-  def bsub(self, script: str, name: str, log_file: Optional[Path] = None, blocking=False, flags: str = ''):
+  def bsub(self, script: str, name: str, log_file: Path | None = None, blocking=False, flags: str = ''):
     """Runs bsub (via the bridge if any), with retries. `script` is sent via a heredoc."""
     bsub_command = " ".join(
       [
@@ -175,28 +228,26 @@ class LsfRunner(BaseRunner):
         "bsub",
         # Not needed since LSF is configured to re-use the current working directory,
         # Mounted and available from all hosts on the network.
-        f'-cwd "{os.getcwd()}"' if self.options.bridge else '',
+        f'-cwd {shlex.quote(os.getcwd())}' if self.options.bridge else '',
         # Note: for our current use-cases, -K should be enough, but it's still nice to get STDOUT logs
         "-I" if blocking else "",
         f'-J "{name}"',
-        f'-o "{log_file}"' if log_file else '',
+        f'-o {shlex.quote(str(log_file))}' if log_file else '',
         # -o appends to the file (-oo would overwrite)
         *self.bsub_options(),
         flags,
-        '<< "EOF"\n'
-        f"{script}",
-        "\nEOF",
+        heredoc(script),
       ]
     )
     if 'QA_BATCH_VERBOSE' in os.environ:
-      secho(bsub_command, dim=True, err=True)
+      ui.echo(bsub_command, dim=True)
 
     # This needs to be set at the cluster level
     # Anyway it's easier to handle live logs ourselves
     # https://www.ibm.com/support/knowledgecenter/en/SSWRJV_10.1.0/lsf_config_ref/lsf.conf.lsb_stdout_direct.5.html
     # os.environ['LSB_STDOUT_DIRECT'] = 'Y'
 
-    bridge_bsub_command = self.options.bridge.format(**asdict(self.options), bsub_command=bsub_command)
+    bridge_bsub_command = fill_bridge(self.options.bridge, bsub_command, asdict(self.options)) if self.options.bridge else ''
     if not bridge_bsub_command and not shutil.which('bsub'):
       raise Exception("Can't send jobs to LSF: `bsub` was not found. Use another runner (e.g. --runner=local), or set QA_RUNNERS_LSF_BRIDGE.")
 
@@ -209,20 +260,19 @@ class LsfRunner(BaseRunner):
       bsub_command if not bridge_bsub_command else bridge_bsub_command,
       shell=True,
       encoding="utf-8",
-      stdout=subprocess.PIPE,
-      stderr=subprocess.PIPE,
+      capture_output=True,
       )
       if 'QA_BATCH_VERBOSE' in os.environ:
-        secho(out.stdout, dim=True, err=True)
-        secho(out.stderr, dim=True, err=True)
-      
+        ui.echo(out.stdout, dim=True)
+        ui.echo(out.stderr, dim=True)
+
       try:
         out.check_returncode()
         break
       except Exception:
-        secho(out.stdout, err=True)
-        secho(out.stderr, err=True)
-        print(f"Failed to send job to LSF ({attempt+1}). Retry... ")
+        said = '\n'.join(s.strip() for s in (out.stdout, out.stderr) if s and s.strip())
+        more = f" Retrying in {retry_delay}s." if attempt + 1 < retry_count else ''
+        ui.warning(f"Could not send the job to LSF (attempt {attempt+1}/{retry_count}, exit code {out.returncode}).{more}" + (f"\n{said}" if said else ''))
         time.sleep(retry_delay)
     else:
       # Retry attempts exhausted, raise an exception
@@ -232,7 +282,7 @@ class LsfRunner(BaseRunner):
 
 
   @classmethod
-  def submit_detached(cls, script: str, name: str, log_file: Path, job_options: Dict[str, Any]) -> Dict[str, Any]:
+  def submit_detached(cls, script: str, name: str, log_file: Path, job_options: dict[str, Any]) -> dict[str, Any]:
     """
     Sends `script` as one LSF job (via the bridge if any), see BaseRunner.submit_detached.
     Its output goes to `log_file` as it runs, then LSF appends its job report (-o).
@@ -242,7 +292,7 @@ class LsfRunner(BaseRunner):
     log_file = Path(log_file).resolve()
     out = runner.bsub(
       script="\n".join([
-        f'mkdir -p "{log_file.parent}" && exec > "{log_file}" 2>&1',
+        f'mkdir -p {shlex.quote(str(log_file.parent))} && exec > {shlex.quote(str(log_file))} 2>&1',
         # the click python package hates ascii locales, and we force a non-interactive matplotlib backend
         "export LC_ALL=en_US.utf8 LANG=en_US.utf8 MPLBACKEND=agg",
         script,
@@ -256,7 +306,7 @@ class LsfRunner(BaseRunner):
 
 
   @staticmethod
-  def start_jobs_as_arrays(jobs: List[Job], batch_prefix: str, concurrency: int, max_array_size: int = 1000, batch_dir: Optional[str] = None):
+  def start_jobs_as_arrays(jobs: list[Job], batch_prefix: str, concurrency: int, max_array_size: int = 1000, batch_dir: str | None = None):
     """
     Jobs with identical bsub options are sent as 1 job array with a slot limit: `-J "name[1-n]%concurrency"`.
     Each array element picks its command from $LSB_JOBINDEX. Since the name starts with `batch_prefix`,
@@ -267,14 +317,14 @@ class LsfRunner(BaseRunner):
     each element's job report in its run's log.lsf.txt, we use -o "{links_dir}/%I/log.lsf.txt",
     where {links_dir}/{index} is a symlink to the element's output directory.
     """
-    groups: Dict[Any, List[Job]] = {}
+    groups: dict[Any, list[Job]] = {}
     for job in jobs:
       runner = cast(LsfRunner, job.runner)
       groups.setdefault(tuple(runner.bsub_options()), []).append(job)
     # LSF's default MAX_JOB_ARRAY_SIZE is 1000
     chunks = [g[i:i+max_array_size] for g in groups.values() for i in range(0, len(g), max_array_size)]
     if len(chunks) > 1:
-      secho(f"WARNING: The runs need {len(chunks)} LSF job arrays (different LSF options, or >{max_array_size} runs). The concurrency limit ({concurrency}) applies to each array.", fg='yellow', err=True)
+      ui.warning(f"The runs need {len(chunks)} LSF job arrays (different LSF options, or >{max_array_size} runs). The concurrency limit ({concurrency}) applies to each array.")
     for chunk in chunks:
       runner = cast(LsfRunner, chunk[0].runner)
       array_name = f"{batch_prefix}_{runner.name.split('_', 1)[1]}"
@@ -289,7 +339,7 @@ class LsfRunner(BaseRunner):
             assert output_dir
             (links_dir / str(index)).symlink_to(output_dir.resolve(), target_is_directory=True)
         except OSError as e:
-          secho(f"WARNING: Could not create {links_dir} ({e}). LSF job reports won't be saved.", fg='yellow', err=True)
+          ui.warning(f"Could not create {links_dir} ({e}): LSF's job reports won't be saved.")
           links_dir = None
 
       cases = []
@@ -315,7 +365,7 @@ class LsfRunner(BaseRunner):
 
 
   @staticmethod
-  def start_jobs_in_waves(jobs: List[Job], batch_prefix: str, concurrency: int):
+  def start_jobs_in_waves(jobs: list[Job], batch_prefix: str, concurrency: int):
     """
     Jobs are sent in waves of `concurrency` jobs, named "{batch_prefix}_W{k}_{random}".
     Each wave waits for the previous one to end. Note the "_" after the wave number: "W1_*" does not match "W10_...".
@@ -329,7 +379,7 @@ class LsfRunner(BaseRunner):
 
 
   @staticmethod
-  def start_jobs(jobs: List[Job], job_options: Dict[str, Any], blocking=True, waves_prefix: Optional[str] = None):
+  def start_jobs(jobs: list[Job], job_options: dict[str, Any], blocking=True, waves_prefix: str | None = None):
     """`waves_prefix` names the waves of jobs, by default the batch prefix."""
     # start asynchronously the jobs 
     options = dict_to_LsfOptions(job_options)
@@ -350,7 +400,8 @@ class LsfRunner(BaseRunner):
       # We will cancel all the jobs we sent
       import signal
       def sigterm_handler(_signo, _stackframe):
-        print('Aborted.')
+        stopped.note(_signo)
+        ui.echo('Aborted.')
         LsfRunner.stop_jobs(jobs, job_options)
         sys.exit(1)
       signal.signal(signal.SIGTERM, sigterm_handler)
@@ -366,7 +417,7 @@ class LsfRunner(BaseRunner):
 
 
   @classmethod
-  def start_groups(cls, groups: List[Tuple[Dict[str, Any], List[Job]]], blocking=True):
+  def start_groups(cls, groups: list[tuple[dict[str, Any], list[Job]]], blocking=True):
     """Sends all the groups, each with its concurrency, then waits for all of them: wait_jobs waits for all the batch's jobs."""
     for index, (job_options, jobs) in enumerate(groups):
       is_last = index == len(groups) - 1
@@ -386,30 +437,30 @@ class LsfRunner(BaseRunner):
     """
     bwait = f'bwait -w "ended({batch_prefix}_*)"'
     if options.bridge:
-      bwait = options.bridge.format(**asdict(options), bsub_command=bwait)
+      bwait = fill_bridge(options.bridge, bwait, asdict(options))
     if 'QA_BATCH_VERBOSE' in os.environ:
-      secho(bwait, dim=True, err=True)
+      ui.echo(bwait, dim=True)
     for attempt in range(retry_count):
       # bwait prints nothing unless something goes wrong, so we let its output go to the terminal
       out = subprocess.run(bwait, shell=True)
       if out.returncode == 0:
         return
       if attempt + 1 < retry_count:
-        secho(f"Failed to wait for the LSF jobs ({attempt+1}). Retry... ", err=True)
+        ui.warning(f"Could not wait for the LSF jobs (attempt {attempt+1}/{retry_count}, exit code {out.returncode}). Retrying in {retry_delay}s.")
         time.sleep(retry_delay)
     raise Exception(f"Failed to wait for the LSF jobs: `{bwait}` exited with {out.returncode}. They may still be running, see `bjobs -J \"{batch_prefix}_*\"`.")
 
 
   @staticmethod
-  def stop_jobs(jobs: List[Job], job_options: Dict[str, Any]):
+  def stop_jobs(jobs: list[Job], job_options: dict[str, Any]):
       # We could dot this to be sure we explicitly kill all jobs 
       #   command = " && ".join([f"bkill -J {job.name} 0" for job in jobs])
       # But we're only sending jobs as part of a single command...
       batch_prefix = job_options["command_id"][:8]
       bkill = f'bkill -J "{batch_prefix}*"'
       if job_options.get('bridge'):
-        bkill = job_options.get('bridge', '').format(**job_options, bsub_command=bkill)
-      secho(bkill, bold=True, err=True)
+        bkill = fill_bridge(job_options['bridge'], bkill, job_options)
+      ui.echo(bkill, bold=True)
       out = subprocess.run(
           bkill,
           shell=True,
@@ -431,7 +482,7 @@ class LsfRunner(BaseRunner):
 
 
   @classmethod
-  def doctor(cls, job_options: Dict[str, Any], test_job: bool = False):
+  def doctor(cls, job_options: dict[str, Any], test_job: bool = False):
     """bsub (or the bridge) works, the cluster answers, the queue exists. With test_job, a job runs and we see its results."""
     import shlex
     from ..checks import Check, OK, WARNING, ERROR
@@ -443,11 +494,11 @@ class LsfRunner(BaseRunner):
       return
 
     def lsf(command: str) -> str:
-      return options.bridge.format(**asdict(options), bsub_command=command) if options.bridge else command
+      return fill_bridge(options.bridge, command, asdict(options)) if options.bridge else command
 
     if options.bridge:
       bridge_fix = ("QA_RUNNERS_LSF_BRIDGE is a command with {bsub_command} where the LSF command goes, e.g.\n"
-                    "  export QA_RUNNERS_LSF_BRIDGE='ssh lsf-host {bsub_command}'\n"
+                    "  export QA_RUNNERS_LSF_BRIDGE=\"ssh lsf-host '{bsub_command}'\"\n"
                     f"It can also use {', '.join('{' + n + '}' for n in sorted(lsf_option_names) if n != 'bridge')}.")
       try:
         lsf('bsub')
@@ -515,7 +566,7 @@ class LsfRunner(BaseRunner):
 
 
   @classmethod
-  def doctor_test_job(cls, job_options: Dict[str, Any], lsf, use_bwait: bool = True, timeout: float = 300):
+  def doctor_test_job(cls, job_options: dict[str, Any], lsf, use_bwait: bool = True, timeout: float = 300):
     """Sends a job that says where it runs, as who, if it sees `qa` and the batch's folder, and waits for it (`timeout` seconds at most)."""
     from ..checks import Check, OK, WARNING, ERROR
     from ..doctor import tail, make_test_dir, remove_test_dir

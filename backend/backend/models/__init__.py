@@ -4,7 +4,9 @@ from .TestInput import *
 from .Output import *
 from .Batch import *
 from .CiCommit import *
+from .GitRef import GitRef, CommitRef
 from .Project import *
+from .Namespace import *
 from .User import *
 from .Milestone import *
 from .BatchNotification import *
@@ -20,3 +22,15 @@ from .StorageScan import *
 from .ProjectView import *
 from .UsageEvent import *
 from .StorageLocation import *
+from .Collection import *
+from .OAuth import *
+from .Bucket import *
+from .Quota import *
+from .BatchRequest import *
+from .AgentDispatch import *
+from .ProjectSecret import *
+from .InputMetadata import *
+from .RunCounter import *
+from .Fact import *
+from .InputEmbedding import *
+from .DeletedBatch import DeletedBatch

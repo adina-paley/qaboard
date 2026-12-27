@@ -1,7 +1,7 @@
 // The commit page's Logs view (docs-media/shots.yaml: logs/*).
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import path from 'node:path';
-import { test, type APIRequestContext } from '@playwright/test';
+import { test } from '@playwright/test';
 import { clip, shot, type Demo, type Page } from './lib';
 
 const IQ = 'image-quality';
@@ -73,6 +73,8 @@ shot('logs/batch-commands', {
   },
   target: page => [
     page.getByRole('heading', { name: 'Logs', exact: true }),
+    // the title's row is as wide as the sections, the others only as their text
+    page.getByRole('heading', { name: 'Commands', exact: true }).locator('xpath=..'),
     // the runs' filters, under the Runs title
     page.getByRole('radio', { name: /^All · / }),
   ],
@@ -129,24 +131,16 @@ async function stopLiveRun() {
   liveRun = undefined;
 }
 
-// Deletes the live batch, with its output files (it's not part of the demo snapshot)
-async function deleteLiveBatch(request: APIRequestContext, d: Demo) {
-  const commit = await request.get(`${d.baseUrl}/api/v1/commit/${d.sha(SL, 'tuned-batching')}`, { params: { project: d.slug(SL) } });
-  const batch = commit.ok() ? (await commit.json()).batches?.[LIVE] : undefined;
-  if (!batch?.id) return;
-  const login = await request.post(`${d.baseUrl}/api/v1/user/auth/`, { form: { username: 'adaeze', password: 'kitefin-demo' } });
-  if (!login.ok()) throw new Error(`[logs.spec] could not log in to delete the ${LIVE} batch: ${login.status()}`);
-  const deleted = await request.delete(`${d.baseUrl}/api/v1/batch/${batch.id}/`);
-  if (!deleted.ok()) throw new Error(`[logs.spec] could not delete the ${LIVE} batch: ${deleted.status()} ${await deleted.text()}`);
+// Deletes the live batch, with its output files and what the server remembers of it (it's not part of the demo snapshot)
+function deleteLiveBatch() {
+  execFileSync('uv', ['run', '-q', path.join(REPO, 'docs-media', 'demo', 'webapp_runs.py'), 'delete-batch',
+    '--project', SL, '--commit', 'tuned-batching', '--label', LIVE], { stdio: 'inherit', timeout: 120_000 });
 }
 
-test.afterAll(async ({ playwright }) => {
+test.afterAll(async () => {
   if (!liveRun) return;
   await stopLiveRun();
-  const { demo } = await import('./lib/demo');
-  const request = await playwright.request.newContext();
-  await deleteLiveBatch(request, demo());
-  await request.dispose();
+  deleteLiveBatch();
 });
 
 clip('logs/live-tail', {
@@ -165,7 +159,7 @@ clip('logs/live-tail', {
     // gateway-bench, built once per checkout (cargo, about 2 minutes): before the run, which would build it first
     test.setTimeout(900_000);
     execFileSync('uv', ['run', '-q', 'qa/build.py'], { cwd: path.join(REPO, 'examples', SL), stdio: 'ignore', timeout: 600_000 });
-    await deleteLiveBatch(ui.page.request, ui.demo);
+    deleteLiveBatch();
     startLiveRun(ui.demo);
     // the batch shows once qa has started the run
     const running = ui.page.getByText(/^Running · 1$/);
@@ -179,8 +173,8 @@ clip('logs/live-tail', {
     // its log
     await ui.click(ui.page.getByText('profiles/bursty-high.yaml', { exact: true }).first());
     await ui.page.locator('input[placeholder="Search…"]').first().waitFor();
-    // the Logs title right below the commit bar: more of the log shows
-    await ui.page.getByRole('heading', { name: 'Logs', exact: true }).evaluate(h => window.scrollBy(0, h.getBoundingClientRect().top - 100));
+    // the Logs title right below the commit bar and its reference: more of the log shows
+    await ui.page.getByRole('heading', { name: 'Logs', exact: true }).evaluate(h => window.scrollBy(0, h.getBoundingClientRect().top - 136));
     await ui.settle();
     await ui.cursor.moveTo({ x: 1300, y: 860 });
   },
@@ -196,18 +190,23 @@ clip('logs/live-tail', {
 });
 
 // The runs of a batch, one line each (webapp/src/components/BatchLogs.jsx): the camera ISP's one-tile commit, whose
-// 113 MP test wall LSF stopped, and its 18 other runs
+// 113 MP test wall LSF stopped, and its 18 other runs. The runs are in the commit page's order: by default, by the
+// project's default metric, which the failed run doesn't have (it comes last). Sorted by status, it comes first, then
+// the others by name. Its "LSF: out of memory" tag shows once it's on screen (webapp/src/components/logs/RunLogs.jsx).
 shot('logs/runs', {
   project: IQ,
   login: 'tobias',
-  url: d => d.commitUrl(IQ, 'one-tile', { view: 'logs' }),
-  alt: 'The Logs view\'s filters, All · 19, Failed · 1, Running · 0, Successful · 18, then a line per run: the 113 MP '
-    + 'test wall first, failed, tagged "LSF: out of memory", then charts and photos, each with its configuration, how '
-    + 'long it ran and its buttons.',
-  caption: 'Each run on one line: failed runs come first, tagged with why they failed, and the filters above count '
-    + 'the runs of each status.',
+  url: d => d.commitUrl(IQ, 'one-tile', { view: 'logs', query: { sort_by: 'status' } }),
+  alt: 'The Logs view\'s runs sorted by status: the filters All · 19, Failed · 1, Running · 0, Successful · 18, then a '
+    + 'line per run: the 113 MP test wall first, failed, tagged "LSF: out of memory", then the charts, each with its '
+    + 'configuration, how long it ran and its buttons.',
+  caption: 'Each run on one line: sorted by status, failed runs come first, tagged with why they failed, and the '
+    + 'filters above count the runs of each status.',
   actions: async ui => {
     await ui.page.getByText('LSF: out of memory').first().waitFor();
+    // the Runs title right below the commit bar and its reference: the commands and the failed runs' callout above push the eighth run
+    // out of the viewport, and a box isn't scrolled to
+    await ui.page.getByRole('heading', { name: 'Runs', exact: true }).evaluate(h => window.scrollBy(0, h.getBoundingClientRect().top - 136));
     await ui.cursor.moveTo({ x: 1300, y: 880 });
     await ui.settle();
   },
@@ -221,9 +220,11 @@ shot('logs/runs', {
     };
     const filters = await box(page.getByText(/^All · \d+$/).first());
     const openFailed = await box(page.getByRole('button', { name: 'Open failed runs' }));
-    const last = await box(page.getByText('photos/facade.png', { exact: true }).first());
+    // the eighth run's line: the header around its "Show the logs" button (the commands above have one too)
+    const runs = page.getByRole('heading', { name: 'Runs', exact: true });
+    const last = await box(runs.locator('xpath=following::button[@aria-label="Show the logs"]').nth(7).locator('..'));
     const x = filters.x - 16;
     const y = filters.y - 12;
-    return { x, y, width: openFailed.x + openFailed.width + 24 - x, height: last.y + last.height + 14 - y };
+    return { x, y, width: openFailed.x + openFailed.width + 24 - x, height: last.y + last.height + 1 - y };
   },
 });

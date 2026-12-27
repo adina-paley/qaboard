@@ -2,14 +2,14 @@
 id: runners
 title: Choose where runs execute
 sidebar_label: Where runs execute
-description: Pick the runner that sends the runs of qa batch to your computer, an HPC cluster, Kubernetes, Celery workers or Windows hosts, and know what each one needs.
+description: Pick the runner that sends the runs of qa batch to your computer, an HPC cluster, Kubernetes, Celery workers or your organization's own systems, and know what each one needs.
 ---
 
 `qa batch` hands its runs to a *runner*: your computer, an HPC cluster, Kubernetes, a pool of workers. Pick the
 runner that matches the compute you already have, set it in *qaboard.yaml*, and every batch goes there. Whatever the
 runner, the runs are the same `qa run` commands, and the web app shows their results the same way.
 
-## Pick a runner {#pick-a-runner}
+## Pick a runner {/* #pick-a-runner */}
 
 | Where you have compute | Runner | Each run is | Read |
 |---|---|---|---|
@@ -20,15 +20,17 @@ runner, the runs are the same `qa run` commands, and the web app shows their res
 | A Kubernetes cluster | `kubernetes` | a pod of a Kubernetes Job, or several runs one after the other in each pod | [Kubernetes](/docs/kubernetes-runner) |
 | A Kubernetes cluster, with many short runs | `dask` | a task on Dask workers that run as pods | [Dask on Kubernetes](/docs/dask-integration#kubernetes) |
 | Machines that are always on (GPU boxes, lab machines) | `celery` | a task that a Celery worker picks up | [Celery](/docs/celery-integration) |
-| Windows machines, through Jenkins | `windows` | a build of a Jenkins job | [Windows with Jenkins](/docs/jenkins-integration) |
+| Your organization's own systems | a runner of your [site package](/docs/installation#site-runners), e.g. `windows` | what the site's runner does, e.g. a build of a Jenkins job on Windows | Your site's docs; [Windows with Jenkins](/docs/jenkins-integration) |
 
 Already running batches with MLflow, W&B Launch, ClearML, Slurm job arrays or Kubernetes Jobs? See
 [Coming from another tool](/docs/coming-from-other-tools): each one, mapped to *qaboard.yaml*.
 
-:::info What every runner needs
-- **The same files at the same paths.** The machines that do the runs read your code in the folder where you start
-  `qa batch`, your inputs, and write to the results storage, at the same paths as the machine where you start it,
-  e.g. on an NFS share. With Kubernetes, you mount them in the pods.
+:::info[What every runner needs]
+- **The same files at the same paths.** The machines that do the runs read your code (in the folder where you start
+  `qa batch`) and your inputs, and write the runs' files in your project's `output/`, or in its
+  [shared `storage`](/docs/storage/where-is-the-data#set-the-results-storage). They need them at the same paths as the
+  machine where you start `qa batch`, e.g. on an NFS share. With Kubernetes, you mount them in the pods, or use
+  [an image per commit](/docs/kubernetes-runner#image-per-commit).
 - **The same environment.** They run `qa run` with your code's dependencies: the same Python environment on a shared
   drive, or an image that has them.
 - **Your environment variables.** Runners forward them to the runs. Celery and Kubernetes leave out secrets (names
@@ -40,7 +42,7 @@ Already running batches with MLflow, W&B Launch, ClearML, Slurm job arrays or Ku
 Some runners need optional packages, where you run `qa`: `pip install "qaboard[kubernetes]"`,
 `"qaboard[dask]"` (`"qaboard[dask-kubernetes]"` for Dask workers on Kubernetes) or `"qaboard[celery]"`.
 
-## Set the runner {#set-the-runner}
+## Set the runner {/* #set-the-runner */}
 Set the default runner in *qaboard.yaml*, with its settings:
 
 <Tabs groupId="runner" queryString>
@@ -141,7 +143,7 @@ doesn't work. To use another runner for one command: `qa batch --runner local ci
 
 </details>
 
-## Compare the runners {#compare-the-runners}
+## Compare the runners {/* #compare-the-runners */}
 What changes from one runner to the other: whether `qa batch --no-wait` returns once the runs are sent, and what the
 web app can do with them.
 
@@ -152,10 +154,16 @@ web app can do with them.
 | `dask` | Yes: a driver job keeps the runs going | Yes, except with `cluster.type: local`. Slurm, PBS, SGE, HTCondor and OAR need their commands on the server; an existing cluster, its scheduler in the server's settings | Yes |
 | `kubernetes` | Yes | Yes: deletes the batch's Jobs | Yes, as the user who starts them |
 | `celery` | Yes | Yes: revokes the tasks, when they were sent to the server's broker, with Celery 5.3 or later | Yes |
-| `windows` | Yes | No | Redo isn't supported |
+| A site package's, e.g. `windows` | `windows`: yes | No | No |
 
 Stopping and starting runs from the web app needs settings on the server: your QA-Board admins follow
 [Run batches from the web app](/docs/backend-admin/runners).
+
+**When the server can't reach your compute**, like a QA-Board server in the cloud and a cluster behind your
+firewall, run an agent next to your scheduler: `qa agent run`, on a machine that can submit its jobs. It asks
+QA-Board for the batches people start, from the web app or with `qa batch --commit`, checks out the commit, and runs
+`qa batch` there with the runner of the commit's *qaboard.yaml*. See
+[When the server can't reach your compute](/docs/tuning-from-the-webapp#agents).
 
 <details>
 <summary>Logs of each runner</summary>

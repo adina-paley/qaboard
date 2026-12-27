@@ -6,13 +6,21 @@ import os
 import sys
 import re
 import time
+import shutil
 import tempfile
 import unittest
 import subprocess
 from pathlib import Path
 import io
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 from unittest import mock
+
+
+def heredoc_of(command: str) -> str:
+  """The script bsub gets as its here-document"""
+  match = re.search(r'<< "(QABOARD_EOF_[0-9a-f]+)"\n(.*)\n\1$', command, re.S)
+  assert match, command
+  return match.group(2)
 
 
 def make_jobs(runner_type, commands, output_root: Path, **job_options):
@@ -34,7 +42,7 @@ def make_jobs(runner_type, commands, output_root: Path, **job_options):
   return jobs
 
 
-class FakeBsub():
+class FakeBsub:
   """Records the commands sent to bsub."""
   def __init__(self):
     self.commands = []
@@ -90,6 +98,38 @@ class TestLsfOptions(unittest.TestCase):
     run.assert_not_called()
 
 
+class TestLsfBridge(unittest.TestCase):
+  """QA_RUNNERS_LSF_BRIDGE: the commands reach the bridge host as they are, whatever quotes they have"""
+  AWKWARD = "echo 'single' \"double\" $HOME `id` \\ ; echo end"
+
+  def test_quoted_templates(self):
+    from qaboard.runners.lsf import fill_bridge
+    for template in ["printf %s '{bsub_command}'", 'printf %s "{bsub_command}"', "printf %s '{user}:{bsub_command}'"]:
+      filled = fill_bridge(template, self.AWKWARD, {"user": "o'neil"})
+      out = subprocess.run(filled, shell=True, stdout=subprocess.PIPE, encoding='utf-8')
+      expected = f"o'neil:{self.AWKWARD}" if '{user}' in template else self.AWKWARD
+      self.assertEqual(out.stdout, expected, template)
+    # unquoted, the template's shell reads it as it is (e.g. ssh's stdin gets the here-document)
+    self.assertEqual(fill_bridge('ssh host {bsub_command}', 'bwait -w "ended(x_*)"', {}), 'ssh host bwait -w "ended(x_*)"')
+
+  def test_jobs_through_a_bridge(self):
+    """A job whose command has quotes, a here-document's usual end marker, through a template in single quotes"""
+    from qaboard.runners.lsf import LsfRunner
+    tmp = Path(tempfile.mkdtemp())
+    self.addCleanup(shutil.rmtree, tmp)
+    # a bsub that keeps the script it gets
+    bin_dir = tmp / 'bin'
+    bin_dir.mkdir()
+    (bin_dir / 'bsub').write_text(f'#!/bin/sh\ncat > {tmp}/script.sh\necho "Job <1> is submitted"\n')
+    (bin_dir / 'bsub').chmod(0o755)
+    command = f"{self.AWKWARD}\nEOF\necho escaped > {tmp}/escaped"
+    job = make_jobs('lsf', [command], tmp, bridge="bash -c '{bsub_command}'")[0]
+    with mock.patch.dict(os.environ, {'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+      LsfRunner(job.run_context).start(blocking=False)
+    self.assertIn(f"{command}\n", (tmp / 'script.sh').read_text())
+    self.assertFalse((tmp / 'escaped').exists())
+
+
 class TestLsfConcurrency(unittest.TestCase):
   def start(self, nb_jobs, **job_options):
     from qaboard.runners.lsf import LsfRunner
@@ -132,9 +172,9 @@ class TestLsfConcurrency(unittest.TestCase):
     self.assertIn("-q 'q'", command)
     # LSF writes each element's report via a symlink to the element's output directory
     links_dir = self.output_root.resolve() / 'lsf' / name.split('[')[0]
-    self.assertIn(f'-o "{links_dir}/%I/log.lsf.txt"', command)
+    self.assertIn(f'-o {links_dir}/%I/log.lsf.txt', command)
     # Each array element runs its own command, and logs in its own output directory
-    script = command.split('<< "EOF"\n', 1)[1].rsplit('\nEOF', 1)[0]
+    script = heredoc_of(command)
     for index in range(5):
       out = subprocess.run(['sh', '-c', script], env={**os.environ, 'LSB_JOBINDEX': str(index + 1)})
       self.assertEqual(out.returncode, 0)
@@ -148,7 +188,7 @@ class TestLsfConcurrency(unittest.TestCase):
     with tempfile.TemporaryDirectory() as batch_dir:
       bsub = self.start(3, concurrency=2, batch_dir=batch_dir)
       links_dir = Path(batch_dir).resolve() / 'lsf' / bsub.names()[0].split('[')[0]
-      self.assertIn(f'-o "{links_dir}/%I/log.lsf.txt"', bsub.commands[0])
+      self.assertIn(f'-o {links_dir}/%I/log.lsf.txt', bsub.commands[0])
       self.assertEqual((links_dir / '2').resolve(), (self.output_root / 'output1').resolve())
 
   def test_live_log(self):
@@ -156,8 +196,8 @@ class TestLsfConcurrency(unittest.TestCase):
     bsub = self.start(1)
     command = bsub.commands[0]
     output_dir = (self.output_root / 'output0').resolve()
-    self.assertIn(f'-o "{output_dir}/log.lsf.txt"', command)
-    script = command.split('<< "EOF"\n', 1)[1].rsplit('\nEOF', 1)[0]
+    self.assertIn(f'-o {output_dir}/log.lsf.txt', command)
+    script = heredoc_of(command)
     out = subprocess.run(['sh', '-c', script], stdout=subprocess.PIPE, encoding='utf-8')
     self.assertEqual(out.returncode, 0)
     self.assertEqual(out.stdout, '')
@@ -178,7 +218,7 @@ class TestLsfConcurrency(unittest.TestCase):
     bsub = FakeBsub()
     with mock.patch('qaboard.runners.lsf.subprocess.run', bsub), has_bsub():
       LsfRunner.start_jobs(jobs, jobs[0].run_context.job_options, blocking=False)
-    script = bsub.commands[0].split('<< "EOF"\n', 1)[1].rsplit('\nEOF', 1)[0]
+    script = heredoc_of(bsub.commands[0])
     out = subprocess.run(['bash', '-c', script], env={**os.environ, 'LSB_JOBINDEX': '1'})
     self.assertEqual(out.returncode, 0)
     self.assertEqual(sorted(p.name for p in output_dir.iterdir()), ['log.lsf.txt'])
@@ -193,7 +233,7 @@ class TestLsfConcurrency(unittest.TestCase):
     def run(command, **kwargs):
       commands.append(command)
       return subprocess.CompletedProcess(command, returncode if 'bwait' in command else 0, stdout='', stderr='')
-    with mock.patch('qaboard.runners.lsf.subprocess.run', run), has_bsub(), mock.patch('signal.signal'), mock.patch('qaboard.runners.lsf.time.sleep'), mock.patch('qaboard.runners.lsf.secho'):
+    with mock.patch('qaboard.runners.lsf.subprocess.run', run), has_bsub(), mock.patch('signal.signal'), mock.patch('qaboard.runners.lsf.time.sleep'), mock.patch('qaboard.runners.lsf.ui'):
       LsfRunner.start_jobs(jobs, jobs[0].run_context.job_options, blocking=True)
     return commands
 
@@ -212,7 +252,7 @@ class TestLsfConcurrency(unittest.TestCase):
     from qaboard.runners.lsf import LsfRunner, LsfOptions
     with self.assertRaisesRegex(Exception, 'Failed to wait'):
       self.start_blocking(1, returncode=255)
-    with mock.patch('qaboard.runners.lsf.subprocess.run', return_value=subprocess.CompletedProcess('', 255)) as run, mock.patch('qaboard.runners.lsf.time.sleep'), mock.patch('qaboard.runners.lsf.secho'):
+    with mock.patch('qaboard.runners.lsf.subprocess.run', return_value=subprocess.CompletedProcess('', 255)) as run, mock.patch('qaboard.runners.lsf.time.sleep'), mock.patch('qaboard.runners.lsf.ui'):
       with self.assertRaises(Exception):
         LsfRunner.wait_jobs('abcdefgh', LsfOptions())
     self.assertEqual(run.call_count, 3)
@@ -224,7 +264,7 @@ class TestLsfConcurrency(unittest.TestCase):
     jobs = make_jobs('lsf', ['a', 'b', 'c'], Path(tmp.name), queue='q', concurrency=1)
     jobs += make_jobs('lsf', ['d', 'e'], Path(tmp.name) / 'big', queue='q', concurrency=1, max_memory=1000)
     bsub = FakeBsub()
-    with mock.patch('qaboard.runners.lsf.subprocess.run', bsub), has_bsub(), mock.patch('qaboard.runners.lsf.secho'):
+    with mock.patch('qaboard.runners.lsf.subprocess.run', bsub), has_bsub(), mock.patch('qaboard.runners.lsf.ui'):
       LsfRunner.start_jobs(jobs, jobs[0].run_context.job_options, blocking=False)
     self.assertEqual(len(bsub.commands), 2)
     self.assertRegex(bsub.names()[0], r'\[1-3\]%1$')
@@ -339,14 +379,15 @@ class TestJobGroups(unittest.TestCase):
     from qaboard.runners.lsf import LsfRunner
     killed, done, other = make_jobs('lsf', ['a', 'b', 'c'], self.root.resolve(), queue='q')
     done.run_context.output_dir.mkdir()
-    (done.run_context.output_dir / 'metrics.json').write_text(json.dumps({"is_failed": False}))
+    (done.run_context.output_dir / 'metrics.json').write_text(json.dumps({"is_failed": False, "loss": 0.5}))
     outputs = {
       1: {"output_dir_url": dir_to_url(killed.run_context.output_dir), "is_pending": True, "is_failed": False},
       2: {"output_dir_url": dir_to_url(done.run_context.output_dir), "is_pending": True, "is_failed": False},
       3: {"output_dir_url": dir_to_url(other.run_context.output_dir), "is_pending": False, "is_failed": False},
     }
     group = JobGroup(jobs=[killed, done, other], job_options={"type": "lsf", "command_id": "abcdefgh-1234", "queue": "q"})
-    for stop in (SystemExit(1), KeyboardInterrupt()):
+    # also when waiting for the jobs fails, e.g. Celery lost a worker, or bwait gave up: else they'd stay pending forever
+    for stop in (SystemExit(1), KeyboardInterrupt(), RuntimeError("bwait gave up")):
       with mock.patch.object(LsfRunner, 'start_groups', side_effect=stop), \
            mock.patch('qaboard.runners.job.get_outputs', return_value=outputs), \
            mock.patch('qaboard.runners.job.notify_qa_database') as notify:
@@ -356,6 +397,9 @@ class TestJobGroups(unittest.TestCase):
       self.assertEqual(updates, {killed.run_context.output_dir: True, done.run_context.output_dir: False})
       for call in notify.call_args_list:
         self.assertFalse(call.kwargs['is_pending'])
+      # the metrics it saved, else the server would save none
+      sent = {call.kwargs['output_dir']: call.kwargs.get('metrics') for call in notify.call_args_list}
+      self.assertEqual(sent, {killed.run_context.output_dir: None, done.run_context.output_dir: {"is_failed": False, "loss": 0.5}})
     # `qa batch --no-wait` doesn't wait for the runs: they're still running
     with mock.patch.object(LsfRunner, 'start_groups', side_effect=KeyboardInterrupt), \
          mock.patch('qaboard.runners.job.notify_qa_database') as notify:
@@ -420,10 +464,53 @@ class TestJobGroups(unittest.TestCase):
     group = JobGroup(jobs=[killed], job_options={"type": "lsf", "command_id": "abcdefgh-1234", "queue": "q"})
     with mock.patch.object(LsfRunner, 'start_groups'), mock.patch('qaboard.config.uploads_files', True), \
          mock.patch('qaboard.runners.job.get_outputs', return_value=outputs), \
-         mock.patch('qaboard.runners.job.notify_qa_database') as notify, redirect_stdout(io.StringIO()) as stdout:
+         mock.patch('qaboard.runners.job.notify_qa_database') as notify, redirect_stderr(io.StringIO()) as stderr:
       self.assertTrue(group.start(blocking=True, qa_context={"share": True}))
     self.assertEqual((notify.call_args.kwargs['is_pending'], notify.call_args.kwargs['is_failed']), (False, True))
-    self.assertIn('may not have all its files', stdout.getvalue())
+    self.assertIn('may not have all its files', stderr.getvalue())
+
+  def test_runs_the_server_doesnt_have_entirely(self):
+    """Runs that send their files, and passed: in CI, the batch fails when files or their end didn't reach the server"""
+    import json
+    from qaboard.api import dir_to_url
+    from qaboard.runners import JobGroup
+    from qaboard.runners.celery import CeleryRunner
+    from qaboard.runners.local import LocalRunner
+
+    def batch(runner, outputs_data, returncodes=(None, None), is_ci=True, uploads=True, context=None):
+      """The batch's result and what it says is missing. `outputs_data`: by run, the `data` QA-Board has, or None when it doesn't answer"""
+      jobs = make_jobs(runner.type, ['a', 'b'], self.root.resolve())
+      for job, returncode in zip(jobs, returncodes):
+        job.run_context.output_dir.mkdir(exist_ok=True)
+        (job.run_context.output_dir / 'metrics.json').write_text(json.dumps({"is_failed": False}))
+        job.returncode = returncode
+      outputs = {i: {"id": i, "output_dir_url": dir_to_url(jobs[i].run_context.output_dir), "is_pending": False, "is_failed": False, "data": data}
+                 for i, data in (outputs_data or {}).items()}
+      group = JobGroup(jobs=jobs, job_options={"type": runner.type, "command_id": "abcdefgh-1234"})
+      with mock.patch.object(runner, 'start_groups'), mock.patch('qaboard.config.uploads_files', uploads), mock.patch('qaboard.config.is_ci', is_ci), \
+           mock.patch('qaboard.runners.job.get_outputs', return_value=outputs), mock.patch('time.sleep'), redirect_stderr(io.StringIO()):
+        failed = group.start(blocking=True, qa_context={"share": True} if context is None else context)
+      self.assertEqual(group.failed_jobs, [])
+      return failed, [(str(job.run_context.input_path), what) for job, what in group.unsent_jobs]
+
+    unconfirmed = "QA-Board didn't confirm that it has its results"
+    for runner in (LocalRunner, CeleryRunner):
+      with self.subTest(runner=runner.type):
+        # the server knows: whatever ran the jobs
+        self.assertEqual(batch(runner, {0: {}, 1: {'files_missing': None}}), (False, []))
+        self.assertEqual(batch(runner, {0: {}, 1: {'files_missing': 3}}), (True, [('input1', '3 files missing')]))
+        # outside CI, the files are still there: said, not a failure
+        self.assertEqual(batch(runner, {0: {}, 1: {'files_missing': 1}}, is_ci=False), (False, [('input1', '1 file missing')]))
+        # nothing is sent: nothing can be missing
+        self.assertEqual(batch(runner, None, uploads=False), (False, []))
+        self.assertEqual(batch(runner, None, context={"share": True, "offline": True}), (False, []))
+    # the server doesn't answer, or doesn't know a run: `qa run`'s exit code says whether it has everything
+    self.assertEqual(batch(LocalRunner, None, returncodes=(0, 0)), (False, []))
+    self.assertEqual(batch(LocalRunner, None, returncodes=(0, 1)), (True, [('input1', unconfirmed)]))
+    self.assertEqual(batch(LocalRunner, {0: {}}, returncodes=(0, 1)), (True, [('input1', unconfirmed)]))
+    # other runners don't give it
+    self.assertEqual(batch(CeleryRunner, None), (True, [('input0', unconfirmed), ('input1', unconfirmed)]))
+    self.assertEqual(batch(CeleryRunner, None, is_ci=False), (False, []))
 
   def test_runs_are_found_by_their_id_when_they_moved(self):
     """A run that is done again gets a new directory: if its `qa run` didn't use the one `qa batch` expected
@@ -457,307 +544,93 @@ class TestJobGroups(unittest.TestCase):
     self.assertEqual((notify.call_args.kwargs['is_pending'], notify.call_args.kwargs['is_failed']), (False, False))
 
 
-class TestBuildPowershellEnv(unittest.TestCase):
-  def env_lines(self, **context_env):
-    from qaboard.runners.jenkins_windows import build_powershell_env
-    return build_powershell_env(context_env)
-
-  def test_plain_env_vars(self):
-    self.assertEqual(self.env_lines(FOO='bar'), ["$Env:FOO = 'bar'"])
-
-  def test_single_quotes_are_escaped(self):
-    # PowerShell escapes single quotes by doubling them
-    self.assertEqual(self.env_lines(MSG="it's here"), ["$Env:MSG = 'it''s here'"])
-
-  def test_prepend_path_string(self):
-    # a plain string is a single directory prepended to the inherited PATH
-    self.assertEqual(self.env_lines(prepend_path='C:\\tools\\bin'), ["$Env:PATH = 'C:\\tools\\bin;' + $env:PATH"])
-
-  def test_prepend_path_list(self):
-    lines = self.env_lines(prepend_path=['C:\\a', 'C:\\b'])
-    self.assertEqual(lines, ["$Env:PATH = 'C:\\a;C:\\b;' + $env:PATH"])
-
-  def test_prepend_path_tuple(self):
-    lines = self.env_lines(prepend_path=('C:\\a', 'C:\\b'))
-    self.assertEqual(lines, ["$Env:PATH = 'C:\\a;C:\\b;' + $env:PATH"])
-
-  def test_prepend_path_with_other_vars(self):
-    lines = self.env_lines(prepend_path='C:\\tools', FOO='bar')
-    self.assertEqual(lines, ["$Env:PATH = 'C:\\tools;' + $env:PATH", "$Env:FOO = 'bar'"])
-
-  def test_prepend_path_escaped(self):
-    self.assertEqual(self.env_lines(prepend_path="C:\\it's"), ["$Env:PATH = 'C:\\it''s;' + $env:PATH"])
-
-  def test_prepend_path_ignores_custom_path(self):
-    # a regular PATH key would overwrite the prepended value since it's rendered after
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      lines = self.env_lines(prepend_path='C:\\tools', PATH='C:\\evil')
-    self.assertEqual(lines, ["$Env:PATH = 'C:\\tools;' + $env:PATH"])
-    self.assertTrue(any('PATH' in str(call) for call in secho.call_args_list))
-
-  def test_prepend_path_falsy_is_ignored(self):
-    self.assertEqual(self.env_lines(prepend_path=None), [])
-    self.assertEqual(self.env_lines(prepend_path=''), [])
-    self.assertEqual(self.env_lines(prepend_path=[]), [])
+class TestLocalRunsUseThisQa(unittest.TestCase):
+  """`.venv/bin/qa batch` (or `uv run qa batch`) without the venv on the PATH: the runs' `qa run` is the same qa"""
+  def test_path(self):
+    from unittest import mock
+    from qaboard.runners.local import env_with_this_qa
+    with tempfile.TemporaryDirectory() as tmp:
+      bin_dir = Path(tmp)
+      python = bin_dir / 'python'
+      with mock.patch.object(sys, 'executable', str(python)):
+        # no qa next to this Python: nothing changes
+        self.assertIsNone(env_with_this_qa({'PATH': '/usr/bin'}))
+        (bin_dir / ('qa.exe' if os.name == 'nt' else 'qa')).touch()
+        self.assertEqual(env_with_this_qa({'PATH': '/usr/bin', 'X': '1'}), {'PATH': os.pathsep.join([str(bin_dir), '/usr/bin']), 'X': '1'})
+        self.assertEqual(env_with_this_qa({})['PATH'], str(bin_dir))
+        # already first
+        self.assertIsNone(env_with_this_qa({'PATH': os.pathsep.join([str(bin_dir), '/usr/bin'])}))
 
 
-class TestJenkinsWindowsRunner(unittest.TestCase):
-  def setUp(self):
-    self.tmp = tempfile.TemporaryDirectory()
-    self.addCleanup(self.tmp.cleanup)
-    self.output_root = Path(self.tmp.name)
-    # other tests may leave us in a deleted directory
-    self.addCleanup(os.chdir, Path(__file__).resolve().parent.parent)
-    os.chdir(self.tmp.name)
-    # make sure an env var set in another test doesn't leak into the defaults
-    os.environ.pop('QA_RUNNER_ERROR_ACTION', None)
-
-  def run_ps1(self, **job_options):
-    from qaboard.runners.jenkins_windows import JenkinsWindowsRunner
-    job = make_jobs('windows', ['echo hi'], self.output_root, **job_options)[0]
-    with mock.patch('qaboard.runners.jenkins_windows.trigger_run', return_value={}):
-      JenkinsWindowsRunner(job.run_context).start(blocking=False)
-    return (job.run_context.output_dir / 'run.ps1').read_text()
-
-  def test_context_with_custom_env_vars(self):
-    # external callers (e.g. the delivery flow) pass custom node env vars via the
-    # run context's `env` mapping; start() must write them as $Env:KEY = 'value' lines
-    from qaboard.runners.jenkins_windows import JenkinsWindowsRunner
-
-    class EnvRunContext:
-      def __init__(self, output_dir):
-        self.output_dir = output_dir
-        self.command = 'echo hi'
-        self.env = {'CI': 'true'}
-
-    output_dir = self.output_root / 'custom-env'
-    with mock.patch('qaboard.runners.jenkins_windows.trigger_run', return_value={}):
-      JenkinsWindowsRunner(EnvRunContext(output_dir)).start(blocking=False)
-    content = (output_dir / 'run.ps1').read_text()
-    self.assertIn("$Env:CI = 'true'", content)
-
-  def test_context_with_prepend_path(self):
-    # the delivery flow can pass `prepend_path` in the run context's env mapping:
-    # start() must prepend the directories to the inherited PATH, before the command
-    from qaboard.runners.jenkins_windows import JenkinsWindowsRunner
-
-    class EnvRunContext:
-      def __init__(self, output_dir):
-        self.output_dir = output_dir
-        self.command = 'echo hi'
-        self.env = {'prepend_path': 'C:\\tools\\bin', 'CI': 'true'}
-
-    output_dir = self.output_root / 'prepend-path'
-    with mock.patch('qaboard.runners.jenkins_windows.trigger_run', return_value={}):
-      JenkinsWindowsRunner(EnvRunContext(output_dir)).start(blocking=False)
-    content = (output_dir / 'run.ps1').read_text()
-    self.assertIn("$Env:PATH = 'C:\\tools\\bin;' + $env:PATH", content)
-    self.assertIn("$Env:CI = 'true'", content)
-    # the PATH must be prepended before the command runs, and never set to the literal text
-    self.assertLess(content.index("$Env:PATH ="), content.index('echo hi'))
-    self.assertNotIn("$env:PATH'", content)
-
-  def test_default_error_action(self):
-    self.assertIn('$ErrorActionPreference = "Stop"', self.run_ps1())
-
-  def test_env_error_action(self):
-    os.environ['QA_RUNNER_ERROR_ACTION'] = 'Continue'
-    self.addCleanup(os.environ.pop, 'QA_RUNNER_ERROR_ACTION', None)
-    self.assertIn('$ErrorActionPreference = "Continue"', self.run_ps1())
-
-  def test_invalid_env_error_action_falls_back(self):
-    os.environ['QA_RUNNER_ERROR_ACTION'] = 'Bogus'
-    self.addCleanup(os.environ.pop, 'QA_RUNNER_ERROR_ACTION', None)
-    with mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      content = self.run_ps1()
-    self.assertIn('$ErrorActionPreference = "Stop"', content)
-    self.assertTrue(any('Bogus' in str(c) for c in secho.call_args_list))
-
-  def test_context_without_job_options_attribute(self):
-    # regression: external callers (e.g. CI scripts) may pass a duck-typed
-    # context without a job_options attribute; start() must not raise
-    from qaboard.runners.jenkins_windows import JenkinsWindowsRunner
-
-    class BareRunContext:
-      def __init__(self, output_dir):
-        self.output_dir = output_dir
-        self.command = 'echo hi'
-
-    output_dir = self.output_root / 'bare'
-    with mock.patch('qaboard.runners.jenkins_windows.trigger_run', return_value={}):
-      JenkinsWindowsRunner(BareRunContext(output_dir)).start(blocking=False)
-    content = (output_dir / 'run.ps1').read_text()
-    self.assertIn('$ErrorActionPreference = "Stop"', content)
+class TestLocalRunsColors(unittest.TestCase):
+  """Local runs write no colors where `qa batch` writes none (qaboard/terminal.py PLAIN_OUTPUT)"""
+  def test_follow_the_batch(self):
+    from qaboard.runners.local import runs_environment
+    from qaboard.terminal import PLAIN_OUTPUT
+    def plain(**environ):
+      return PLAIN_OUTPUT in (runs_environment({'PATH': '/usr/bin', **environ}) or {})
+    self.assertTrue(plain())
+    self.assertTrue(plain(NO_COLOR='1', FORCE_COLOR='1'))
+    self.assertTrue(plain(QA_COLOR='never'))
+    for name, value in (('FORCE_COLOR', '1'), ('QA_COLOR', 'always'), ('CI', 'true')):
+      self.assertFalse(plain(**{name: value}), name)
+    # the user's variables stay as they are
+    self.assertEqual((runs_environment({'PATH': '/usr/bin', 'NO_COLOR': '1'}) or {})['NO_COLOR'], '1')
 
 
-class TestJenkinsTrigger(unittest.TestCase):
-  def test_the_trigger_says_who_and_which_project(self):
-    # Without a token, the server only starts the Jenkins jobs of the project's qaboard.yaml
-    import requests
-    from qaboard.runners import jenkins_windows
-    answer = mock.MagicMock(status_code=200)
-    answer.json.return_value = {"status": "pending", "url": "http://jenkins/queue/item/7/"}
-    with mock.patch.object(requests, 'post', return_value=answer) as post, \
-         mock.patch.object(jenkins_windows, 'get_jenkins_config', return_value={"build_url": "http://jenkins/job/windows", "token": None}), \
-         mock.patch.object(jenkins_windows, 'api_headers', {"Content-Type": "application/json", "Authorization": "Bearer qab_pat_x"}), \
-         mock.patch.object(jenkins_windows, 'project_name', return_value="group/repo"), \
-         mock.patch.object(sys.modules['qaboard.config'], 'commit_id', "abc123"):
-      jenkins_windows.trigger_run("echo hi")
-    self.assertTrue(post.call_args.args[0].endswith("/jenkins/build/trigger/"))
-    self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer qab_pat_x")
-    data = post.call_args.kwargs["json"]
-    self.assertEqual((data["project"], data["commit"], data["build_url"], data["params"]), ("group/repo", "abc123", "http://jenkins/job/windows", {"task": "echo hi"}))
-    self.assertIn("token", data)
+class TestSiteRunners(unittest.TestCase):
+  """Site packages add runners with entry points of the qaboard.runners group (e.g. SIRC's windows runner)"""
+  def site_runners(self, *entry_points, ignore_site=''):
+    from qaboard.runners import site_runners
+    with mock.patch('qaboard.site_config.site_entry_points', return_value=list(entry_points)), \
+         mock.patch.dict(os.environ, {'QABOARD_IGNORE_SITE': ignore_site}):
+      return site_runners()
 
+  def test_entry_points(self):
+    from importlib.metadata import EntryPoint
+    from qaboard.runners.local import LocalRunner
+    from qaboard.runners.lsf import LsfRunner
+    mine = EntryPoint(name='mine', value='qaboard.runners.local:LocalRunner', group='qaboard.runners')
+    self.assertEqual(self.site_runners(mine), {'mine': LocalRunner})
+    # not with QABOARD_IGNORE_SITE (qaboard's tests), and they don't replace qaboard's
+    self.assertEqual(self.site_runners(mine, ignore_site='1'), {})
+    self.assertEqual(self.site_runners(EntryPoint(name='lsf', value='qaboard.runners.local:LocalRunner', group='qaboard.runners')), {})
+    from qaboard.runners import runners
+    self.assertIs(runners['lsf'], LsfRunner)
+    # one that can't load: the others are there, with a warning
+    broken = EntryPoint(name='broken', value='no_such_module:Runner', group='qaboard.runners')
+    with mock.patch('qaboard.ui.warning') as warning:
+      self.assertEqual(self.site_runners(broken, mine), {'mine': LocalRunner})
+    self.assertIn('broken', warning.call_args.args[0])
 
-class TestJenkinsPolling(unittest.TestCase):
-  POLL_ENV_VARS = ('QA_JENKINS_TIMEOUT', 'QA_JENKINS_STATUS_INTERVAL')
+  def test_unknown_runner(self):
+    from qaboard.runners import runner_class, JobGroup
+    with self.assertRaises(ValueError) as raised:
+      runner_class('windows')
+    self.assertIn("There is no runner named 'windows'", str(raised.exception))
+    self.assertIn('site package can add runners', str(raised.exception))
+    with self.assertRaises(ValueError):
+      JobGroup(job_options={'type': 'windows'})
 
-  def setUp(self):
-    # env vars set in another test or in the environment must not leak into the defaults
-    for var in self.POLL_ENV_VARS:
-      os.environ.pop(var, None)
-      self.addCleanup(os.environ.pop, var, None)
+  def test_the_windows_runner_moved(self):
+    """Code that imports it from qaboard without the site package is told where it went"""
+    code = "import qaboard.runners.jenkins_windows"
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    if 'qaboard_site_sirc' in sys.modules or result.returncode == 0:
+      self.skipTest("the site package is installed")
+    self.assertIn("ImportError: The windows runner isn't part of qaboard anymore", result.stderr)
 
-  def resolve(self, **kwargs):
-    from qaboard.runners.jenkins_windows import resolve_poll_settings
-    return resolve_poll_settings(**kwargs)
-
-  def poll(self, statuses, **kwargs):
-    # Monkeypatch build_status to go through `statuses` then stay on the last one,
-    # and time.sleep so polling is instant.
-    from qaboard.runners.jenkins_windows import poll_jenkins_status
-    remaining = iter(statuses)
-    with mock.patch('qaboard.runners.jenkins_windows.build_status', side_effect=lambda _: next(remaining, statuses[-1])), \
-         mock.patch('qaboard.runners.jenkins_windows.time.sleep') as sleep:
-      success = poll_jenkins_status({'url': 'http://jenkins/job/1/'}, **kwargs)
-    return success, sleep
-
-  def test_defaults(self):
-    self.assertEqual(self.resolve(), (2 * 60 * 60, 30))
-
-  def test_env_overrides_defaults(self):
-    with mock.patch.dict(os.environ, {'QA_JENKINS_TIMEOUT': '600', 'QA_JENKINS_STATUS_INTERVAL': '10'}):
-      self.assertEqual(self.resolve(), (600, 10))
-
-  def test_params_override_env(self):
-    with mock.patch.dict(os.environ, {'QA_JENKINS_TIMEOUT': '600', 'QA_JENKINS_STATUS_INTERVAL': '10'}):
-      self.assertEqual(self.resolve(timeout_seconds=100, interval_seconds=5), (100, 5))
-
-  def test_invalid_env_falls_back_to_defaults(self):
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch.dict(os.environ, {'QA_JENKINS_TIMEOUT': 'two hours', 'QA_JENKINS_STATUS_INTERVAL': ''}), mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(), (2 * 60 * 60, 30))
-    self.assertTrue(any('QA_JENKINS_TIMEOUT' in str(call) for call in secho.call_args_list))
-
-  def test_inf_env_falls_back_to_defaults(self):
-    # int(float('inf')) raises OverflowError (not ValueError): it must be caught, falling back with a warning
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch.dict(os.environ, {'QA_JENKINS_TIMEOUT': 'inf', 'QA_JENKINS_STATUS_INTERVAL': 'nan'}), mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(), (2 * 60 * 60, 30))
-    self.assertTrue(any('QA_JENKINS_TIMEOUT' in str(call) for call in secho.call_args_list))
-
-  def test_inf_param_falls_back_to_defaults(self):
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(timeout_seconds=float('inf')), (2 * 60 * 60, 30))
-    self.assertTrue(any('timeout_seconds' in str(call) for call in secho.call_args_list))
-
-  def test_fractional_values_are_truncated_to_ints(self):
-    with mock.patch('qaboard.runners.jenkins_windows.secho'):
-      self.assertEqual(self.resolve(timeout_seconds=30.9, interval_seconds=10.2), (30, 10))
-      # a positive fraction below 1 truncates to 0, which is invalid and falls back to the default
-      self.assertEqual(self.resolve(interval_seconds=0.5), (2 * 60 * 60, 30))
-
-  def test_running_then_success(self):
-    success, sleep = self.poll(['running', 'success'])
-    self.assertTrue(success)
-    self.assertEqual(sleep.call_args_list, [mock.call(30)])
-
-  def test_running_until_timeout(self):
-    success, sleep = self.poll(['running'], timeout_seconds=90, interval_seconds=30)
-    self.assertFalse(success)
-    self.assertEqual(sleep.call_count, 3)
-    sleep.assert_called_with(30)
-
-  def test_logs_via_secho(self):
-    from qaboard.runners.jenkins_windows import poll_jenkins_status
-    with mock.patch('qaboard.runners.jenkins_windows.build_status', side_effect=['running', 'BLOCKED', 'success']), \
-         mock.patch('qaboard.runners.jenkins_windows.time.sleep'), \
-         mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertTrue(poll_jenkins_status({'url': 'http://jenkins/job/1/'}))
-    secho_messages = [call[0][0] for call in secho.call_args_list]
-    self.assertTrue(any('status: BLOCKED' in message for message in secho_messages))
-    self.assertTrue(any('finished with status: success' in message for message in secho_messages))
-
-  def wait_for(self, statuses, should_print_log=True):
-    # Like self.poll, but through wait_for_build, capturing print_log, secho and any raised exception.
-    from qaboard.runners.jenkins_windows import wait_for_build
-    remaining = iter(statuses)
-    with mock.patch('qaboard.runners.jenkins_windows.build_status', side_effect=lambda _: next(remaining, statuses[-1])) as build_status, \
-         mock.patch('qaboard.runners.jenkins_windows.time.sleep'), \
-         mock.patch('qaboard.runners.jenkins_windows.print_log') as print_log, \
-         mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      raised = None
-      try:
-        wait_for_build({'web_url': 'http://jenkins/job/1/', 'url': 'http://jenkins/job/1/'}, should_print_log)
-      except Exception as e:
-        raised = e
-    return build_status, print_log, secho, raised
-
-  def test_wait_for_build_prints_log_when_asked(self):
-    build_status, print_log, secho, raised = self.wait_for(['running', 'success'], should_print_log=True)
-    self.assertIsNone(raised)
-    print_log.assert_called_once_with('http://jenkins/job/1/consoleText')
-
-  def test_wait_for_build_skips_log_when_not_asked(self):
-    build_status, print_log, secho, raised = self.wait_for(['success'], should_print_log=False)
-    self.assertIsNone(raised)
-    print_log.assert_not_called()
-
-  def test_wait_for_build_failure_raises_with_error_messages(self):
-    build_status, print_log, secho, raised = self.wait_for(['running', 'failed'])
-    self.assertIsNotNone(raised)
-    messages = [str(call) for call in secho.call_args_list]
-    self.assertTrue(any('[ERROR] There was an issue while waiting for the end of:' in m for m in messages))
-    self.assertTrue(any('The job is marked as: failed' in m for m in messages))
-
-  def test_wait_for_build_success_prints_no_error(self):
-    build_status, print_log, secho, raised = self.wait_for(['success'])
-    self.assertIsNone(raised)
-    self.assertFalse(any('[ERROR]' in str(call) for call in secho.call_args_list))
-
-  def test_wait_for_build_does_not_poll_again_after_the_loop(self):
-    # regression: wait_for_build used to call build_status once more after the poll loop ended
-    build_status, print_log, secho, raised = self.wait_for(['running', 'failed'])
-    self.assertEqual(build_status.call_count, 2)
-
-  def test_invalid_interval_env_warns(self):
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch.dict(os.environ, {'QA_JENKINS_STATUS_INTERVAL': 'nan'}), mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(), (2 * 60 * 60, 30))
-    self.assertTrue(any('QA_JENKINS_STATUS_INTERVAL' in str(call) for call in secho.call_args_list))
-
-  def test_non_positive_env_falls_back(self):
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch.dict(os.environ, {'QA_JENKINS_TIMEOUT': '0'}), mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(), (2 * 60 * 60, 30))
-    self.assertTrue(any('QA_JENKINS_TIMEOUT' in str(call) for call in secho.call_args_list))
-
-  def test_non_positive_params_fall_back(self):
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(timeout_seconds=0, interval_seconds=-5), (2 * 60 * 60, 30))
-    messages = [str(call) for call in secho.call_args_list]
-    self.assertTrue(any('timeout_seconds' in m for m in messages))
-    self.assertTrue(any('interval_seconds' in m for m in messages))
-
-  def test_non_numeric_params_fall_back(self):
-    from qaboard.runners.jenkins_windows import secho
-    with mock.patch('qaboard.runners.jenkins_windows.secho') as secho:
-      self.assertEqual(self.resolve(timeout_seconds='two hours'), (2 * 60 * 60, 30))
-    self.assertTrue(any('timeout_seconds' in str(call) for call in secho.call_args_list))
+  def test_the_windows_runner_moved_from_the_package(self):
+    """`from qaboard.runners import JenkinsWindowsRunner` (qaboard 1.x) is told where it went, other names still fail"""
+    code = "from qaboard.runners import JenkinsWindowsRunner"
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    if result.returncode == 0:
+      self.skipTest("the site package is installed")
+    self.assertIn("ImportError: The windows runner isn't part of qaboard anymore", result.stderr)
+    import qaboard.runners
+    self.assertFalse(hasattr(qaboard.runners, 'NoSuchRunner'))
+    with self.assertRaises(ImportError):
+      from qaboard.runners import NoSuchRunner # noqa: F401
 
 
 try:
@@ -932,7 +805,7 @@ class TestDaskRunner(unittest.TestCase):
     self.assertIn("-P 'proj'", command)
     self.assertIn('rusage[mem=1000]', command)
     logs_dir = batch_dir / 'dask' / 'abcdefgh'
-    self.assertIn(f'-o "{logs_dir}/driver.lsf.log"', command)
+    self.assertIn(f'-o {logs_dir}/driver.lsf.log', command)
 
     # Instead of starting LSF workers, the driver uses a local cluster
     tasks_path = logs_dir / 'tasks.json'
@@ -941,7 +814,7 @@ class TestDaskRunner(unittest.TestCase):
     with LocalCluster(n_workers=1, threads_per_worker=2, processes=True, dashboard_address=None) as cluster:
       data['job_options']['scheduler_address'] = cluster.scheduler_address
       tasks_path.write_text(json.dumps(data))
-      script = command.split('<< "EOF"\n', 1)[1].rsplit('\nEOF', 1)[0]
+      script = heredoc_of(command)
       out = subprocess.run(['bash', '-c', script], timeout=120)
     self.assertEqual(out.returncode, 0, (logs_dir / 'driver.log').read_text())
     self.assertIn('3 runs done, 0 failed', (logs_dir / 'driver.log').read_text())
@@ -967,7 +840,7 @@ class TestDaskRunner(unittest.TestCase):
       self.assertEqual(bsub.names(), ['abcdefgh_dask_driver'])
       logs_dir = batch_dir / 'dask' / 'abcdefgh'
       self.assertEqual(json.loads((logs_dir / 'tasks.json').read_text())['job_options']['scheduler_address'], cluster.scheduler_address)
-      script = bsub.commands[0].split('<< "EOF"\n', 1)[1].rsplit('\nEOF', 1)[0]
+      script = heredoc_of(bsub.commands[0])
       out = subprocess.run(['bash', '-c', script], timeout=120)
     self.assertEqual(out.returncode, 0, (logs_dir / 'driver.log').read_text())
     self.assertIn('5 runs done, 0 failed', (logs_dir / 'driver.log').read_text())
@@ -981,7 +854,7 @@ class TestDaskRunner(unittest.TestCase):
     from qaboard.runners.dask_runner import DaskRunner
     jobs = make_jobs('dask', [f'echo run-{i}' for i in range(3)], self.root, scheduler_address=self.cluster.scheduler_address, concurrency=1)
     with mock.patch.dict(os.environ, {'QA_RUNNERS_LSF_BRIDGE': ''}), mock.patch('qaboard.runners.dask_runner.shutil.which', return_value=None), \
-         mock.patch('qaboard.runners.lsf.subprocess.run') as run, mock.patch('qaboard.runners.dask_runner.secho'):
+         mock.patch('qaboard.runners.lsf.subprocess.run') as run, mock.patch('qaboard.runners.dask_runner.ui'):
       DaskRunner.start_jobs(jobs, jobs[0].run_context.job_options, blocking=False)
     run.assert_not_called()
     logs = [job.run_context.output_dir / 'log.dask.txt' for job in jobs]

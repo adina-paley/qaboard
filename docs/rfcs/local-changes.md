@@ -65,7 +65,8 @@ When a patch isn't stored, `patch` says why: `{"omitted": "too_large" | "level" 
 ### What is in the patch
 - Tracked files: `git diff HEAD`, with `--no-ext-diff --no-textconv --no-color` (no diff program runs; what the
   user's own configuration installs, git-lfs's filters or an fsmonitor hook, runs as with any git command),
-  `--no-renames` and `--submodule=short --ignore-submodules=dirty` (changes inside submodules aren't recorded).
+  `--no-renames` and `--submodule=short --ignore-submodules=dirty` (changes inside submodules aren't recorded, only
+  which submodules have some: `submodules`, from a last `git status` in repositories with a *.gitmodules*).
   Binary files appear as "Binary files differ", not as content.
 - **New files that aren't ignored are included** (as `git add -N` would show them), computed on a copy of the
   index (`GIT_INDEX_FILE`): the user's index is never written.
@@ -82,24 +83,36 @@ When a patch isn't stored, `patch` says why: `{"omitted": "too_large" | "level" 
 - **In CI, nothing** (`CI` or `GIT_COMMIT` set): checkouts are clean, and the overhead is for nothing.
   `QA_LOCAL_CHANGES=summary|patch` forces it.
 - **`qa run` and `start_run()`**: per run, when the run starts. In experiment tracking each run needs its own:
-  people edit between runs.
-- **`qa batch`**: the patch is computed once, when the batch starts, and passed to its runs
+  people edit between runs. `qa run` starts it in the background once its folder is known, while it cleans the
+  previous outputs, and waits for it before telling the server the run started.
+- **`qa batch`**: the patch is computed once, when the batch starts, in the background while it lists the inputs
+  and tells the server about the pending runs (they don't carry it), and is ready before the runs start. It is passed
+  to its runs
   (`QA_LOCAL_CHANGES_STATE`: a JSON file in the user's cache, `~/.cache/qaboard/local-changes/`, named by its
   content, the patches next to it, removed after 7 days unused). Each run checks the working tree's fingerprint
   (`git status`, and the size and time of the files it lists), cheaper than the patch: unchanged, it copies the
-  batch's patch; changed (people edited while their batch ran), it captures again and says so. Runs on machines
+  batch's patch; changed (people edited while their batch ran), it captures again and says so. Runs that start on
+  the batch's machine within 5 seconds of its capture (`FRESH_BATCH_SECONDS`) reuse it without running git. Runs on machines
   that can't read the file (Kubernetes, Dask elsewhere) capture their own checkout: they run the commit's image or
   artifacts, not the working tree.
 - Every run keeps its own copy of the patch: a run moved, exported or deleted takes its code with it, and the files
   follow the storage's rules (retention, permissions, uploads). Patches are small; the database only holds the
   summary and the hash (the content address). The web app groups runs by it.
 - Before the server answers the run's first request, the run sends the summary without the patches. If the server
-  never answers, no patch is written (it may not want them).
+  didn't answer it, the patches are written once it answers a later one, as captured when the run started: `start_run()`
+  asks again while the run goes on, `qa run` when it ends. If it never answers, no patch is written (it may not want them).
 
 ### Cost on big repositories
 The cost is `git status` walking the working tree, not the patch's size. One `git status --porcelain=v2 -z --branch
---untracked-files=all` gives the branch, upstream, ahead/behind counts and changed paths; `git diff --numstat` and
-`git diff` read the same index copy, whose stat cache git keeps. Everything runs under one budget (10 s by default,
+--untracked-files=normal` gives the branch, upstream, ahead/behind counts and changed paths. It runs without a pathspec
+and in normal mode, so that git uses the untracked cache the user's own `git status` keeps (any pathspec, or
+`--untracked-files=all`, makes git read every folder again): the folders we ignore are filtered afterwards, and
+`git ls-files --others --exclude-standard` lists the files of the new folders, in those folders only.
+One `git diff` on an index copy gives the patch, and the +/- counts read from it (what `git diff --numstat` says,
+without a second diff that would run git-lfs's filters again). It gets only the paths `git status` listed, so it
+doesn't check every file again; when those paths don't fit on a command line, it diffs the whole tree. We never write the
+user's index (`GIT_OPTIONAL_LOCKS=0`): files whose times changed but not their content are hashed again at each
+capture until a git command of the user's refreshes it. `qa -v` logs how long each git command took. Everything runs under one budget (10 s by default,
 `timeout`): past it, what's known is kept and `dirty` is `null` if it isn't. A run never fails because of this.
 `qa doctor` measures it and suggests `git config feature.manyFiles true` / `core.fsmonitor true` when it is slow.
 
@@ -130,15 +143,19 @@ The cost is `git status` walking the working tree, not the patch's size. One `gi
 ### In the web app
 - **A tag on runs with local changes**: "uncommitted +40 −12". It opens the changes.
 - **Batches whose runs share a state say it once**, above the runs, instead of the old warning:
-  "Local runs on 3f2a1b9c with uncommitted changes: 3 files, +40 −12 — View", or "Local runs on 3f2a1b9c, without
-  local changes", a fact instead of a doubt. When runs differ, the callout says how many states there are, and each
-  run carries its tag.
+  "Local runs on 3f2a1b9c with uncommitted changes: 3 files, +40 −12", with the lines that matter most
+  (`LocalChanges/patch.js` ranks the files, and picks the lines). Quiet when they and their references ran their commit. When runs
+  differ, the callout lists the states, A, B..., and each run carries its tag, with its letter.
 - **The changes viewer**: the files with their counts, the patch (Monaco, `diff` language: virtualized, so large
   patches stay fast), Download, and how to reproduce (`qa restore <run>`, or the `git` commands). It shows unpushed
   commits when there are, and says when the patch was too large or not allowed.
-- **Comparing two runs' changes**: when the run and its reference both have patches that differ, "Compare with
-  the reference's changes" shows the patches side by side (Monaco's diff editor).
-- **The sidebar's Source section** gets "Local changes": the batch's distinct states, with how many runs each.
+- **Comparing two runs' changes**: when the run and its reference both have patches that differ, what differs between their
+  code, computed from the patches alone (`compare_patches`): outside of the hunks, both files are the commit's. Exact when
+  they ran the same commit, or start from the same version of a file (git's ids in the patch say it). Else, what each changed.
+- **The Runs page**: a column with what each run changed, groups by code (`state_key`), and in the run's panel the lines it changed, or
+  what differs from the run it is compared with.
+- **The sidebar's Source section** gets "Local changes": the batch's distinct states, with how many runs each, a table of the files × the states, and what differs
+  between any two.
   "Code" links say when the commit isn't pushed (the git host doesn't know it).
 - **Filter**: `changes:local` and `changes:none` in the runs' filter.
 - `.patch` and `.diff` files open with highlighting in the Files views.
@@ -167,7 +184,6 @@ when the commit is unknown locally (`git fetch`). It is `wandb restore`.
 - **The remote's URL**, so that `qa restore` on another machine says what to clone.
 - Deduplicating patch files on the storage (they are small, so we haven't); a single diff pass for the counts and the
   patch.
-- Saving the patch later when the server didn't answer the run's first request.
 
 ## What ships
 - `qaboard/local_changes.py` (standalone, standard library only): capture, levels, fingerprint, the batch's shared

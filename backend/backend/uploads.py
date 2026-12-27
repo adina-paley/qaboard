@@ -26,6 +26,7 @@ shared storage (backend/artifacts.py), and pods without that storage fetch them 
 
 Docs: website/docs/backend-admin/uploads.mdx. API: upload_output_file and new_output_webhook in backend/api/outputs.py.
 """
+import logging
 import fcntl
 import hashlib
 import os
@@ -40,6 +41,8 @@ from qaboard.conventions import make_hash, slugify_hash, Reason
 
 from . import config, locations
 from .storage import check_inside, UnsafePathError
+
+logger = logging.getLogger(__name__)
 
 # Between a project's folder and its runs'
 RUNS_FOLDER = '-'
@@ -106,6 +109,19 @@ def overlaps_uploads(path, project_ids) -> bool:
           if any(f"{project_id.strip('/')}/".startswith(f"{relative}/") for project_id in ids):
             return True
   return False
+
+
+def check_owner(path, project_id: str, project_ids) -> None:
+  """
+  Raises UnsafePathError when `path` has uploaded runs of other projects: it's in theirs, or above them (see
+  `overlaps_uploads`). The storage roots hold every project's files: being inside them (storage.check_storage_path)
+  doesn't say whose a folder is, and qaboard.yaml's `storage`, which clients write, can name any.
+  """
+  owned = [project_of(str(candidate)) for candidate in {os.path.normpath(path), os.path.realpath(path)}]
+  if all(owner and owner[1] == project_id.strip('/') for owner in owned):
+    return
+  if any(owned) or overlaps_uploads(path, project_ids):
+    raise UnsafePathError(f"{path} has files that other projects' runs sent to the server: it isn't {project_id}'s")
 
 
 def new_runs_base(project_id: str) -> Optional[Path]:
@@ -175,7 +191,7 @@ def unchecked_by_proxy(environ: dict) -> Optional[UploadError]:
   """
   if 'uwsgi.version' not in environ or environ.get('QABOARD_UPLOAD_CHECKED') == '1':
     return None
-  print(f"ERROR: nginx sent {environ.get('PATH_INFO')} without checking its token first: its configuration needs `include snippets/qaboard-files-server.conf;` in the server, and `include snippets/qaboard-uploads-auth.conf;` in this location")
+  logger.error("nginx sent %s without checking its token first: its configuration needs `include snippets/qaboard-files-server.conf;` in the server, and `include snippets/qaboard-uploads-auth.conf;` in this location", environ.get('PATH_INFO'))
   return UploadError(500, "The server's proxy doesn't check tokens before receiving files, so the server refuses them: its nginx configuration needs `include snippets/qaboard-files-server.conf;` in the server, and `include snippets/qaboard-uploads-auth.conf;` where files are sent. Tell your QA-Board admins.", Reason.PROXY_MISCONFIGURED)
 
 
@@ -186,6 +202,11 @@ def commit_folder(hexsha: str) -> Path:
   would share its folder, and replace its runs' files.
   """
   return Path(hexsha[:2]) / hexsha[2:]
+
+
+def any_commit_folder(hexsha: str) -> Path:
+  """A commit's folder in the project's uploaded runs, whatever clients call it: runs outside git are attached to placeholder commits, like "<local:alice>\""""
+  return commit_folder(hexsha) if FULL_COMMIT_ID.fullmatch(hexsha) else Path('local') / folder_name(hexsha)
 
 
 def project_runs_dir(project_id: str, base: Optional[Path] = None) -> Path:
@@ -201,8 +222,7 @@ def run_dir(project_id: str, hexsha: str, batch_label: str, platform: str, confi
   Where the files of a run are saved, from what identifies it. Not the shared storage's layout to the letter: an
   input keeps its extension (code names runs "v1.2" and "v1.3"), and each level is one folder.
   """
-  # runs outside git are attached to placeholder commits, like "<local:alice>"
-  commit_dir = commit_folder(hexsha) if FULL_COMMIT_ID.fullmatch(hexsha) else Path('local') / folder_name(hexsha)
+  commit_dir = any_commit_folder(hexsha)
   batch_dir = Path('output') if batch_label == 'default' else Path('output') / folder_name(batch_label, maxlength=32)
   # every run of the database has its own folder: all that tells runs apart is in the names
   # (the input's database too: runs on the same input path in two databases are two runs)
@@ -355,19 +375,43 @@ def _copy(source: BinaryIO, target: BinaryIO, length: int, sha256: Optional[str]
     raise UploadError(422, f"What the server received doesn't have the SHA-256 the client sent ({digest.hexdigest()}, not {sha256.lower()}).", Reason.DIGEST_MISMATCH)
 
 
-def save_file(directory: Path, path: str, source: BinaryIO, length: int, sha256: Optional[str] = None, offset: Optional[int] = None) -> int:
+def too_large_message(path: str, size: int, artifact: bool = False, relayed: bool = False) -> str:
+  """
+  Why the server doesn't keep a file, for whoever sent it, and what they can do on this server. `artifact`: one of a
+  commit's artifacts. `relayed`: it belongs in the project's bucket, an older `qa` sent it to us
+  """
+  from . import buckets
+  from .storage import shared_folders
+  limit = config.upload_max_file_size
+  said = f"{path} is {buckets.human_size(size)}: this server takes files up to {buckets.human_size(limit)}, so it wasn't kept."
+  if relayed:
+    return f"{said} Recent versions of qa send big files straight to the project's bucket: update it (pip install -U qaboard)."
+  raise_it = "QA-Board's administrators can raise QABOARD_UPLOAD_MAX_FILE_MB"
+  if buckets.is_index_file(path) and not artifact:
+    # the server keeps those whatever the bucket
+    return f"{said} Write less in it, or ask for more: {raise_it}."
+  ways = []
+  if buckets.policy() == 'owners':
+    ways.append(f"a project owner can connect the project's own bucket ({buckets.docs_url()})")
+  if shared_folders():
+    ways.append("you can save it in a storage shared with the server")
+  return f"{said} {buckets.by_mistake(artifact)} If it belongs with the results, {', '.join([*ways, ''])}{'or ' if ways else ''}{raise_it}."
+
+
+def save_file(directory: Path, path: str, source: BinaryIO, length: int, sha256: Optional[str] = None, offset: Optional[int] = None, **about) -> int:
   """
   Saves a file of a run, whose folder is `directory`, from `length` bytes of `source`. Returns the file's size.
   - Without `offset`, the file is replaced, at once: who reads it gets the previous file or the new one.
   - With `offset`, the bytes are added at the end of the file, which must have that size (0: no file yet): for the
     files runs append to, like log.txt. Else UploadError 409, with the file's `size`: the client sends it whole.
+  `about`: what the refusal of a file that is too large says (`artifact`, `relayed`: too_large_message).
   Raises UploadError for what we refuse.
   """
   relative = clean_path(path)
   if length < 0 or (offset or 0) < 0:
     raise UploadError(400, "The file's size and offset can't be negative.", Reason.INVALID_SIZE)
   if (offset or 0) + length > config.upload_max_file_size:
-    raise UploadError(413, f"{path} is larger than what this server accepts ({config.upload_max_file_size // 1024**2} MB). Save big files in a storage shared with the server, or ask its administrators to raise QABOARD_UPLOAD_MAX_FILE_MB.", Reason.TOO_LARGE, max_file_size=config.upload_max_file_size)
+    raise UploadError(413, too_large_message(path, (offset or 0) + length, **about), Reason.TOO_LARGE, max_file_size=config.upload_max_file_size)
   target = directory / relative
   try:
     # a symlink in the folder (they aren't ours) must not take the file elsewhere, nor create folders there: the
@@ -380,10 +424,14 @@ def save_file(directory: Path, path: str, source: BinaryIO, length: int, sha256:
     check_inside(target, directory)
     if shutil.disk_usage(target.parent).free - length < config.upload_min_free_space:
       raise UploadError(507, "The server's storage for uploaded files is full: tell its administrators.", Reason.STORAGE_FULL)
+    from .monitoring import uploaded
     if offset is None:
       _replace(target, source, length, sha256)
+      uploaded(length)
       return length
-    return _append(target, source, length, sha256, offset)
+    size = _append(target, source, length, sha256, offset)
+    uploaded(length)
+    return size
   except UnsafePathError:
     raise UploadError(400, f"{path!r} is not a path inside the run's folder.", Reason.INVALID_PATH) from None
   except (IsADirectoryError, NotADirectoryError, FileExistsError):
@@ -412,8 +460,11 @@ def _append(target: Path, source: BinaryIO, length: int, sha256: Optional[str], 
   with os.fdopen(os.open(target, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o644), 'r+b') as f:
     # one writer at a time: the size we check is the size we write at
     fcntl.flock(f, fcntl.LOCK_EX)
-    size = os.fstat(f.fileno()).st_size
-    if size != offset:
+    st = os.fstat(f.fileno())
+    # removed while we waited for the lock (moved to the run's bucket when it ended, backend/bucket_moves.py): what
+    # we'd add would be lost. The client sends the file whole, to a new one
+    size = st.st_size if st.st_nlink else 0
+    if size != offset or not st.st_nlink:
       raise UploadError(409, f"The file has {size} bytes, not {offset}: send it whole.", Reason.OFFSET_MISMATCH, size=size)
     f.seek(offset)
     try:

@@ -145,7 +145,7 @@ describe('Runs activity', () => {
     await waitFor(() => expect(history.location.search).toBe('?group=option'));
     expect(await screen.findByText('Which job option?')).toBeInTheDocument();
     fireEvent.change(screen.getByRole('combobox', { name: 'Job option' }), { target: { value: 'project' } });
-    await waitFor(() => expect(history.location.search).toBe('?group=option&option=project'), { timeout: 2000 });
+    await waitFor(() => expect(history.location.search).toBe('?group=option&option=project'));
     await waitFor(() => expect(lastParams(fetch, 'GET', '/api/v1/activity/items').get('option')).toBe('project'));
     expect(lastParams(fetch, 'GET', '/api/v1/activity/items').get('group')).toBe('option');
   });
@@ -304,6 +304,16 @@ describe('Runs activity', () => {
     } }));
     renderAt('/activity?group=runs');
     expect(await screen.findByTestId('run')).toHaveTextContent('Created');
+  });
+
+  it("says when a run that is done misses its targets", async () => {
+    mockApi(routes({ routes: {
+      'GET /api/v1/activity/runs': { runs: [run({ status: 'done', missed: [{ reason: 'too dark' }] })], total: 1 },
+    } }));
+    renderAt('/activity?group=runs');
+    const row = await screen.findByTestId('run');
+    expect(within(row).getByTitle('Done, and it misses its targets: too dark')).toHaveTextContent('Missed');
+    expect(within(row).queryByText('Done')).toBeNull();
   });
 
   it('estimates when older runs ended from how long they computed', async () => {

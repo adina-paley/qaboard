@@ -33,10 +33,17 @@ describe('commit_title', () => {
     expect(commit_title({ project, commit_id, batch: { label: '@alice| default', data: { type: 'local' } } })).toBe('alice 🏠 on abcdef12 · isp');
     expect(commit_title({ project, commit_id, branch: 'main', batch: { label: 'default' } })).toBe('abcdef12 main · isp');
   });
+  it('calls runs outside git by whose runs they are, never by their placeholder commit', () => {
+    const local = '<local:alice>';
+    expect(commit_title({ project, commit_id: local, batch: { label: '@alice| default' } })).toBe("Runs from alice's machine · isp");
+    expect(commit_title({ project, commit_id: local, batch: { label: '@alice| lr-sweep' } })).toBe('alice 🏠 lr-sweep · isp');
+    expect(commit_title({ project, commit_id: local, name_ref: 'baseline' })).toBe('commit vs baseline · isp');
+  });
   it('says which view is open only for the views people keep in their own tab, after the subject', () => {
     expect(commit_title({ project, commit_id, name_new: 'ISP v2', views: ['logs'] })).toBe('ISP v2 · Logs · isp');
-    expect(commit_title({ project, commit_id, name_new: 'ISP v2', views: ['optimization'] })).toBe('ISP v2 · Tuning Analysis · isp');
-    expect(commit_title({ project, commit_id, name_new: 'ISP v2', views: ['summary', 'output-list'] })).toBe('ISP v2 · isp');
+    expect(commit_title({ project, commit_id, name_new: 'ISP v2', views: ['tuning-analysis'] })).toBe('ISP v2 · Tuning analysis · isp');
+    expect(commit_title({ project, commit_id, name_new: 'ISP v2', views: ['test-lists'] })).toBe('ISP v2 · Test lists · isp');
+    expect(commit_title({ project, commit_id, name_new: 'ISP v2', views: ['summary', 'visualizations'] })).toBe('ISP v2 · isp');
   });
   it('puts the status first', () => {
     expect(commit_title({ project, commit_id, name_new: 'ISP v2', prefix: '12/40 ' })).toBe('12/40 ISP v2 · isp');
@@ -48,13 +55,15 @@ describe('other pages', () => {
     expect(list_title({ project, branch: 'main' })).toBe('main · isp');
     expect(list_title({ project, committer: 'alice' })).toBe("alice's commits · isp");
     expect(list_title({ project })).toBe('Commits · isp');
-    expect(history_title({ project, branch: 'main' })).toBe('History of main · isp');
-    expect(history_title({ project })).toBe('History · isp');
+    expect(history_title({ project, branch: 'main' })).toBe('Trends of main · isp');
+    expect(history_title({ project })).toBe('Trends · isp');
   });
   it("names the app's pages with their tab", () => {
-    expect(app_title('Profile', 'Settings')).toBe('Profile · Settings · QA-Board');
-    expect(app_title(undefined, 'Admin')).toBe('Admin · QA-Board');
-    expect(app_title()).toBe('QA-Board');
+    expect(app_title('QA-Board', 'Profile', 'Settings')).toBe('Profile · Settings · QA-Board');
+    expect(app_title('QA-Board', undefined, 'Admin')).toBe('Admin · QA-Board');
+    expect(app_title('QA-Board')).toBe('QA-Board');
+    // servers with another name (web.app_name)
+    expect(app_title('QA Marks', 'Home')).toBe('Home · QA Marks');
   });
 });
 
@@ -78,14 +87,17 @@ describe('the status of the runs', () => {
     const failed = runs_status(batch({ valid_outputs: 37, failed_outputs: 3 }));
     expect(status_badge(failed)).toEqual({ prefix: '3✕ ', state: 'failed' });
     expect(runs_summary(failed)).toBe('40 runs: 37 passed, 3 failed');
+    expect(runs_summary(runs_status(batch({ valid_outputs: 37, missed_outputs: 2, failed_outputs: 3 })))).toBe('40 runs: 35 passed, 2 miss their targets, 3 failed');
     const passed = runs_status(batch({ valid_outputs: 1 }));
     expect(status_badge(passed)).toEqual({ prefix: '', state: null });
     expect(status_badge(passed, { unseen: true })).toEqual({ prefix: '✓ ', state: 'finished' });
     expect(runs_summary(passed)).toBe('1 run: 1 passed');
   });
   it('knows when qa batch is still starting, or failed to', () => {
-    const submissions = status => ({ data: { submissions: { 1: { status, created_at: '2026-11-01' } } } });
+    const submissions = status => ({ data: { submissions: { 1: { status, created_at: new Date().toISOString() } } } });
     expect(status_badge(runs_status(batch(submissions('submitting'))))).toEqual({ prefix: '', state: 'running' });
+    // LSF and Kubernetes submissions stay "submitted", until `qa batch` records its command
+    expect(status_badge(runs_status(batch(submissions('submitted'))))).toEqual({ prefix: '', state: 'running' });
     expect(status_badge(runs_status(batch(submissions('failed'))))).toEqual({ prefix: '✕ ', state: 'failed' });
     expect(runs_summary(runs_status(batch(submissions('failed'))))).toBe('failed to start');
   });

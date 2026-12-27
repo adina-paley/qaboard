@@ -1,10 +1,8 @@
-import { useState } from "react";
+import { createContext, use, useState } from "react";
 import {
   Alert,
   AnchorButton,
   Classes,
-  Icon,
-  Spinner,
   Tag,
   Menu,
   MenuItem,
@@ -16,22 +14,26 @@ import {
 } from "@blueprintjs/core";
 
 import { http, errorMessage, isAbort, isArtifactsError } from "../api/http";
-import { useRefreshCommit, useSiteConfig, useUser } from "../hooks";
+import { useRefreshCommit, useSharedPaths, useSiteConfig, useUser } from "../hooks";
 import { LoginMenuItem } from "./authentication/login";
-import { linux_to_windows } from '../utils'
+import { useBatchSituation } from "../batchSituation";
+import { BatchesUnavailableMenuItem } from "./BatchesUnavailable";
+import { linux_to_windows, run_ref } from '../utils'
 import { folder_url, hasPathMappings } from '../utils/paths'
 import { toaster } from "../toaster"
 import { track } from "../analytics"
-import { copyDirectory } from "./logs/DirectoryActions"
+import { CopyFolderMenuItems, CopyFolderButton } from "./logs/DirectoryActions"
 import { hidden_keys } from "../configurations/tokens"
 import { ConfigurationsTags, ConfigurationDiff } from "../configurations/ConfigurationsTags"
 import { RunInfoMenuItems } from "./RunInfoMenu"
 import { AttemptTag } from "./AttemptTag"
+import { FilesMissingTag } from "./FilesMissing"
 import { LocalChangesTag } from "./LocalChanges/LocalChangesTag"
 import { ran_local_changes, redo_local_note } from "./LocalChanges/localChanges"
 import { LazyPopover } from "./LazyPopover"
 import { runName } from "../utils/runName"
 import { PickReferenceMenuItem } from "../matching/PickReferenceMenuItem"
+import { started_from_code } from "../viewers/runView"
 
 
 const style_skeleton = {
@@ -43,22 +45,6 @@ const style_skeleton = {
   animation: '1000ms linear infinite alternate skeleton-glow',
 }
 
-
-// A run's status, quiet when it went fine. The same width for all statuses: the names next to it line up.
-const status_style = { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flex: 'none', width: 26 };
-const StatusTag = ({output, style}) => {
-  let status;
-  if (output.is_failed)
-    status = <Tag minimal intent={Intent.DANGER} icon="cross" aria-label="Failed"/>;
-  else if (output.is_running)
-    status = <Spinner size={12} aria-label="Running"/>;
-  else if (output.is_pending)
-    status = <Icon icon="time" size={12} className={Classes.TEXT_MUTED} title="Pending"/>;
-  else
-    status = <Icon icon="tick-circle" size={12} intent={Intent.SUCCESS} title="Succeeded"/>;
-  const title = output.is_failed ? "Failed" : output.is_running ? "Running" : output.is_pending ? "Pending" : "Succeeded";
-  return <span title={title} style={{ ...status_style, ...style }}>{status}</span>;
-}
 
 const PlatformTag = ({ platform, inverted }) => {
   if (platform === undefined || platform === null || platform === 'linux') return <span />
@@ -77,27 +63,30 @@ const MismatchTag = ({text, what, explanation}) => {
   </div>
 }
 
-// Configurations are long: we show how they differ, like `git diff`. With the tuning parameters, settings like the others.
+// Configurations are long: a click shows how they differ, like `git diff`. With the tuning parameters, settings like the others.
 const ConfigMismatchTag = ({ configurations, tuning, mismatch }) => <div>
-  <PopoverNext placement="bottom" interactionKind="hover" hoverCloseDelay={200} content={
+  <PopoverNext placement="bottom" popupKind="dialog" content={
     <ConfigurationDiff configurations={configurations} tuning={tuning} mismatch={mismatch} />
   }>
-    <Tag intent={Intent.WARNING} icon="not-equal-to" interactive style={{ verticalAlign: 'baseline', marginLeft: "4px" }}>Config</Tag>
+    <Tag intent={Intent.WARNING} icon="not-equal-to" rightIcon="caret-down" interactive title="How the reference run's settings differ" style={{ verticalAlign: 'baseline', marginLeft: "4px" }}>Config</Tag>
   </PopoverNext>
 </div>
 
 // `configurations` and `tuning` are the run's: the mismatch has its reference's
 // `input`: whether to say the input differs (run cards say it with ReferenceMatchTag, and why)
-const MismatchTags = ({mismatch, configurations, tuning, input = true}) => {
+// `config`: whether to say that the settings differ. Not for runs started from code: trying others is their point, and the
+// tags next to it show each change
+const MismatchTags = ({mismatch, configurations, tuning, input = true, config = true}) => {
   if (mismatch===null || mismatch===undefined)
     return <span/>
   const { platform } = mismatch;
   const test_input_path = input && mismatch.test_input_path;
-  if (!test_input_path && !platform && !mismatch.configurations && !mismatch.extra_parameters)
+  const other_config = config && (mismatch.configurations || mismatch.extra_parameters);
+  if (!test_input_path && !platform && !other_config)
     return <span/>
   return <div>
     {test_input_path  && <MismatchTag text="Input" what="input" explanation={test_input_path} />}
-    {(mismatch.configurations || mismatch.extra_parameters) && <ConfigMismatchTag configurations={configurations} tuning={tuning} mismatch={mismatch} />}
+    {other_config && <ConfigMismatchTag configurations={configurations} tuning={tuning} mismatch={mismatch} />}
     {platform         && <MismatchTag text="Platform" what="platform" explanation={<PlatformTag inverted platform={platform} />} />}
   </div>
 }
@@ -110,6 +99,9 @@ const RunBadges = ({output}) => {
       </span>
   })
 }
+// What a metric that isn't a number says: a string, a rich metric's text, else its JSON
+const badge_text = badge => badge?.text ?? (typeof badge === "string" ? badge : JSON.stringify(badge));
+
 const RunBadge = ({badge}) => {
   const tag = <Tag
     icon={badge.icon}
@@ -118,7 +110,7 @@ const RunBadge = ({badge}) => {
     rightIcon={badge.href && "share"}
     style={badge.style}
     intent={badge.intent}>
-      {badge.text ?? (typeof badge==="string" ? badge : JSON.stringify(badge))}
+      {badge_text(badge)}
   </Tag>
   return <>{!!badge.href ? <a rel="noopener noreferrer" target="_blank" href={badge.href}>
     {tag}
@@ -130,13 +122,24 @@ const RunBadge = ({badge}) => {
 
 // What users can do with a run: redo it, mark it as failed, delete it...
 // `children`: menu items shown before the actions, e.g. what we know about the run (see RunInfoMenu)
+// A page that lists runs its own way says how to delete one: `onDelete(output, { soft })` opens its confirmation
+export const RunDeletionContext = createContext(null)
+
 const RunActionsMenu = ({ output, project, commit, children }) => {
-  const is_logged = useUser().is_logged
+  const { is_logged, user_name } = useUser()
+  const onDelete = use(RunDeletionContext)
+  // developers can delete anyone's runs: the confirmation says whose it is
+  const ran_by = output.data?.user
+  const others = !!ran_by && !!user_name && ran_by !== user_name
   const [waiting, setWaiting] = useState(false)
   // deletes need confirming: 'delete' or 'delete-files', and redoing a run that ran local changes: 'redo'
   const [confirming, setConfirming] = useState(null)
   const refreshCommit = useRefreshCommit()
+  // whether anything can redo the run from here: if not, the menu says why
+  const redo_situation = useBatchSituation(project, { redo: true, commit })
   const { id, deleted, is_pending } = output
+  // the server takes both ids, links and calls name runs by their public id
+  const ref = run_ref(output)
   const name = runName(output)
   const refresh = () => refreshCommit(project, commit.id)
   const act = (request, requested, done) => {
@@ -158,7 +161,7 @@ const RunActionsMenu = ({ output, project, commit, children }) => {
   }
   const local = ran_local_changes(output)
   const redo = () => act(
-    () => http.post(`/api/v1/output/redo/${id}/`, {is_pending: false, is_running: false}).then(response => {
+    () => http.post(`/api/v1/output/redo/${ref}/`, {is_pending: false, is_running: false}).then(response => {
       track('batch_start', { kind: 'redo', commit_id: commit?.id, n_runs: 1 }, { project_id: project })
       return response
     }),
@@ -177,17 +180,18 @@ const RunActionsMenu = ({ output, project, commit, children }) => {
         minimal
         disabled={waiting || !is_logged}
         onClick={() => act(
-          () => http.put(`/api/v1/output/${id}/`, {is_pending: false, is_running: false, is_failed: true}),
+          () => http.put(`/api/v1/output/${ref}/`, {is_pending: false, is_running: false, is_failed: true}),
           `Marking ${name} as failed…`,
           `Marked ${name} as failed`,
         )}
       />}
+      {id && !is_pending && is_logged && <BatchesUnavailableMenuItem situation={redo_situation} project={project}/>}
       {id && !is_pending && <MenuItem
         icon="redo"
         text="Redo"
         intent={Intent.WARNING}
         minimal
-        disabled={waiting || !is_logged}
+        disabled={waiting || !is_logged || redo_situation.blocked}
         // a run that ran local changes would run its commit without them: say it first
         shouldDismissPopover={!local}
         onClick={() => local ? setConfirming('redo') : redo()}
@@ -199,8 +203,8 @@ const RunActionsMenu = ({ output, project, commit, children }) => {
         intent={Intent.DANGER}
         minimal
         disabled={waiting || !is_logged}
-        shouldDismissPopover={false}
-        onClick={() => setConfirming('delete')}
+        shouldDismissPopover={!!onDelete}
+        onClick={() => onDelete ? onDelete(output, { soft: false }) : setConfirming('delete')}
       />}
       {id && !deleted && <MenuItem
         icon="trash"
@@ -209,8 +213,8 @@ const RunActionsMenu = ({ output, project, commit, children }) => {
         intent={Intent.DANGER}
         minimal
         disabled={waiting || !is_logged}
-        shouldDismissPopover={false}
-        onClick={() => setConfirming('delete-files')}
+        shouldDismissPopover={!!onDelete}
+        onClick={() => onDelete ? onDelete(output, { soft: true }) : setConfirming('delete-files')}
       />}
       {/* rendered in a portal; while it's open, the menu's popover stays open */}
       <Alert
@@ -230,17 +234,18 @@ const RunActionsMenu = ({ output, project, commit, children }) => {
           const files_only = confirming === 'delete-files'
           setConfirming(null)
           act(
-            () => http.delete(`/api/v1/output/${id}/`, files_only ? {params: {soft: true}} : undefined),
+            () => http.delete(`/api/v1/output/${ref}/`, files_only ? {params: {soft: true}} : undefined),
             `Deleting ${files_only ? 'the files of ' : ''}${name}…`,
             `Deleted ${files_only ? 'the files of ' : ''}${name}`,
           )
         }}
       >
         {confirming === 'redo'
-          ? <><p><strong>Redo {name} without its local changes?</strong></p><p>{redo_local_note([output])}</p><p>To run it with them, get its code with <code>qa restore {Number.isInteger(id) ? id : '<run id>'}</code> and run it from there.</p></>
+          ? <><p><strong>Redo {name} without its local changes?</strong></p><p>{redo_local_note([output])}</p><p>To run it with them, get its code with <code>qa restore {run_ref(output) ?? '<run id>'}</code> and run it from there.</p></>
           : confirming === 'delete-files'
           ? <><p><strong>Delete the files of {name}?</strong></p><p>Its metrics are kept.</p></>
           : <><p><strong>Delete {name}?</strong></p><p>Its output files and metrics will be deleted. This can't be undone.</p></>}
+        {confirming !== 'redo' && others && <p>It was run by <strong>{ran_by}</strong>.</p>}
       </Alert>
     </Menu>
   )
@@ -270,105 +275,65 @@ const open_in_webcde = async ({ output, commit, cde_sh }) => {
   }
 }
 
+// A menu's button, with its tooltip in the menu's target. Not around the menu: React would see the pointer enter the tooltip's
+// target when it's over the menu, and never leave it once the menu closes. The tooltip stayed, over the run pane's buttons.
+// Nor when the menu gives the focus back to its button.
+const MenuButton = ({ tooltip, ...props }) => tooltip
+  ? <Tooltip content={tooltip} hoverOpenDelay={300} placement="top" openOnTargetFocus={false}><Button {...props}/></Tooltip>
+  : <Button {...props}/>;
+
 // The run's menu: what we know about it (what hovering its name shows, see RunName), then what users can do with it.
 // The same in the run cards, the logs and the tables. Lists have 100s of runs: the menu is only created when opened.
 // `pick_reference`: on run cards, users can pick the reference run it compares with
-const RunMenuButton = ({ output, project, commit, type, style, pick_reference = false }) => <LazyPopover placement="bottom-end" content={
+// `tooltip`: instead of the browser's
+const RunMenuButton = ({ output, project, commit, type, style, pick_reference = false, tooltip }) => <LazyPopover placement="bottom-end" content={
   <RunActionsMenu output={output} project={project} commit={commit}>
     {/* it changes what the run is compared with: first */}
     {pick_reference && <PickReferenceMenuItem output={output}/>}
     <RunInfoMenuItems project={project} commit={commit} output={output} type={type} />
   </RunActionsMenu>
 }>
-  <Button size="small" variant="minimal" icon="more" className={Classes.TEXT_MUTED} style={style} aria-label="Run actions" title="Run info, history and actions"/>
+  <MenuButton tooltip={tooltip} title={tooltip ? undefined : "Run info, history and actions"} size="small" variant="minimal" icon="more" className={Classes.TEXT_MUTED} style={style} aria-label="Run actions"/>
 </LazyPopover>
 
-// configuration: whether to show the platform and configuration tags (compact cards have them as text)
-const OutputTags = ({ output, output_ref, mismatch, manifests, project, commit, type, style, configuration = true }) => {
+// The run's tags, after its name in a run card: its platform and configuration, attempt, local changes...
+const OutputTags = ({ output, mismatch, output_ref, style }) => {
+  const { platform, configurations, deleted } = output;
+  return <span style={style}>
+    {deleted && <Tag icon="trash">deleted</Tag>}
+    <PlatformTag platform={platform} />
+    <ConfigurationsTags configurations={configurations} tuning={output.extra_parameters} mismatch={mismatch} />
+    <AttemptTag data={output.data} style={{ marginLeft: "5px" }}/>
+    <FilesMissingTag output={output} style={{ marginLeft: "5px" }}/>
+    <LocalChangesTag output={output} output_ref={output_ref}/>
+    <MismatchTags mismatch={mismatch} configurations={configurations} tuning={output.extra_parameters} input={false} config={!started_from_code(output)}/>
+  </span>
+}
+
+// What people do with a run card's run, grouped at the right of its header: open its output directory, copy its path
+// (its link where people don't open the server's folders), (WebCDE), then its menu: what we know about it and its
+// actions. Each says what it does on hover.
+// The menus open on click: their buttons only act directly when there is nothing to choose from.
+const OutputActions = ({ output, output_ref, manifests, project, commit, type, style }) => {
   const [waiting, setWaiting] = useState(false)
   const refreshCommit = useRefreshCommit()
   // where users install WebCDE, from QABOARD_WEBCDE_INSTALLER
   const { webcde_installer } = useSiteConfig()
   const refresh = () => refreshCommit(project, commit.id)
-  const { platform, configurations, output_dir_url, deleted, output_type } = output;
-  const cde_shs = !deleted ? Object.keys(manifests?.new ?? []).filter(path => path.endsWith("cde.sh")) : []
-  return <span style={style}>
-    {deleted && <Tag icon="trash">deleted</Tag>}
-    {configuration && <>
-      <PlatformTag platform={platform} />
-      <ConfigurationsTags configurations={configurations} tuning={output.extra_parameters} mismatch={mismatch} />
-    </>}
-    <AttemptTag data={output.data} style={{ marginLeft: "5px" }}/>
-    <LocalChangesTag output={output} output_ref={output_ref}/>
-
-    {output_type !== "batch" && <RunMenuButton output={output} project={project} commit={commit} type={type} style={{ marginLeft: "5px" }} pick_reference/>}
-
-    {/* The menus open on click: their buttons only act directly when there is nothing to choose from */}
-    {output_ref ? <PopoverNext placement="bottom" content={
-      <Menu>
-        <MenuItem
-          text="Open the output directory in the browser"
-          target="_blank"
-          rel="noopener noreferrer"
-          href={folder_url(output_dir_url)}
-          className={Classes.TEXT_MUTED} minimal
-          icon="folder-shared-open"
-        />
-        <MenuItem
-          text="Open the reference's output directory in the browser"
-          target="_blank"
-          rel="noopener noreferrer"
-          href={folder_url(output_ref.output_dir_url)}
-          className={Classes.TEXT_MUTED} minimal
-          icon="folder-shared-open"
-        />
-      </Menu>}
-    >
-      <Button size="small" variant="minimal" icon="folder-shared-open" className={Classes.TEXT_MUTED} aria-label="Open the output directory"/>
-    </PopoverNext> : <Tooltip content="Open the output directory" hoverOpenDelay={300}>
-      <AnchorButton
-        size="small"
-        variant="minimal"
-        icon="folder-shared-open"
-        className={Classes.TEXT_MUTED}
-        aria-label="Open the output directory"
-        target="_blank"
-        rel="noopener noreferrer"
-        href={folder_url(output_dir_url)}
-      />
-    </Tooltip>}
-
-    {(output_ref || hasPathMappings()) ? <PopoverNext placement="bottom" content={
-      <Menu>
-        {output_ref && <MenuDivider title="New Run" />}
-        <MenuItem text="Copy output directory" label={hasPathMappings() ? <Tag minimal>linux</Tag> : undefined} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(output_dir_url)} />
-        {hasPathMappings() && <MenuItem text="Copy output directory" label={<Tag minimal>windows</Tag>} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(output_dir_url, { windows: true })} />}
-        {output_ref && <>
-          <MenuDivider title="Reference Run" />
-          <MenuItem text="Copy the reference's output directory" label={hasPathMappings() ? <Tag minimal>linux</Tag> : undefined} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(output_ref.output_dir_url)} />
-          {hasPathMappings() && <MenuItem text="Copy the reference's output directory" label={<Tag minimal>windows</Tag>} className={Classes.TEXT_MUTED} minimal icon="duplicate" onClick={() => copyDirectory(output_ref.output_dir_url, { windows: true })} />}
-          </>
-        }
-      </Menu>}
-    >
-      <Button size="small" variant="minimal" icon="duplicate" className={Classes.TEXT_MUTED} style={{marginRight: '5px'}} aria-label="Copy the output directory"/>
-    </PopoverNext> : <Tooltip content="Copy the path of the output directory" hoverOpenDelay={300}>
-      <Button
-        size="small"
-        variant="minimal"
-        icon="duplicate"
-        className={Classes.TEXT_MUTED}
-        style={{marginRight: '5px'}}
-        aria-label="Copy the path of the output directory"
-        onClick={() => copyDirectory(output_dir_url)}
-      />
-    </Tooltip>}
+  const { output_dir_url, deleted, output_type } = output;
+  // where people don't open the server's folders, there is no path to copy, and WebCDE can't open the run
+  const shared_paths = useSharedPaths()
+  const cde_shs = !deleted && shared_paths ? Object.keys(manifests?.new ?? []).filter(path => path.endsWith("cde.sh")) : []
+  const open_folder = output_ref ? "Open the output directory in the browser: this run's or the reference's" : "Open the output directory in the browser"
+  const copy_folder = `Copy the ${shared_paths ? 'path of' : 'link to'} the output directory${output_ref ? ": this run's or the reference's" : ''}`
+  return <span className="output-actions" style={style}>
     {cde_shs.map(cde_sh => {
       const cde_dir = cde_sh.replace(/\/?cde.sh$/, '')
       return <Tooltip key={cde_sh} content="Open in WebCDE">
       <Button
           outlined={true}
-          style={{margin: "5px"}}
+          size="small"
+          style={{marginRight: "5px"}}
           disabled={waiting}
           icon="open-application"
           text={cde_shs.length === 1 ? 'WebCDE' : cde_dir}
@@ -391,9 +356,63 @@ const OutputTags = ({ output, output_ref, mismatch, manifests, project, commit, 
       />
       </Tooltip>}
     )}
-    <MismatchTags mismatch={mismatch} configurations={configurations} tuning={output.extra_parameters} input={false}/>
+
+    {output_ref ? <PopoverNext placement="bottom" content={
+      <Menu>
+        <MenuItem
+          text="Open the output directory in the browser"
+          target="_blank"
+          rel="noopener noreferrer"
+          href={folder_url(output_dir_url)}
+          className={Classes.TEXT_MUTED} minimal
+          icon="folder-shared-open"
+        />
+        <MenuItem
+          text="Open the reference's output directory in the browser"
+          target="_blank"
+          rel="noopener noreferrer"
+          href={folder_url(output_ref.output_dir_url)}
+          className={Classes.TEXT_MUTED} minimal
+          icon="folder-shared-open"
+        />
+      </Menu>}
+    >
+      <Tooltip content={open_folder} hoverOpenDelay={300} placement="top">
+        <Button size="small" variant="minimal" icon="folder-shared-open" className={Classes.TEXT_MUTED} aria-label="Open the output directory"/>
+      </Tooltip>
+    </PopoverNext> : <Tooltip content={open_folder} hoverOpenDelay={300} placement="top">
+      <AnchorButton
+        size="small"
+        variant="minimal"
+        icon="folder-shared-open"
+        className={Classes.TEXT_MUTED}
+        aria-label="Open the output directory"
+        target="_blank"
+        rel="noopener noreferrer"
+        href={folder_url(output_dir_url)}
+      />
+    </Tooltip>}
+
+    {/* this run's or the reference's, else one button, unless there are Windows paths to choose from */}
+    {(output_ref || (shared_paths && hasPathMappings())) ? <PopoverNext placement="bottom" content={
+      <Menu>
+        {output_ref && <MenuDivider title="New run" />}
+        <CopyFolderMenuItems url={output_dir_url} what="the output directory" text="Copy output directory" className={Classes.TEXT_MUTED} minimal/>
+        {output_ref && <>
+          <MenuDivider title="Reference run" />
+          <CopyFolderMenuItems url={output_ref.output_dir_url} what="the reference's output directory" text="Copy the reference's output directory" className={Classes.TEXT_MUTED} minimal/>
+        </>}
+      </Menu>}
+    >
+      <Tooltip content={copy_folder} hoverOpenDelay={300} placement="top" openOnTargetFocus={false}>
+        <Button size="small" variant="minimal" icon={shared_paths ? 'duplicate' : 'link'} className={Classes.TEXT_MUTED} aria-label={shared_paths ? 'Copy the output directory' : 'Copy the link to the output directory'}/>
+      </Tooltip>
+    </PopoverNext> : <CopyFolderButton url={output_dir_url} what="the output directory" size="small" variant="minimal" className={Classes.TEXT_MUTED} placement="top"/>}
+
+    {output_type !== "batch" && <RunMenuButton output={output} project={project} commit={commit} type={type} pick_reference
+      tooltip="Run info and actions: who sent it, when, its input, its Trends, redo, delete…"/>}
   </span>
 }
 
 
-export { hidden_keys, RunActionsMenu, RunMenuButton, StatusTag, PlatformTag, ConfigurationsTags, MismatchTags, OutputTags, RunBadge, RunBadges, runName, style_skeleton };
+export { hidden_keys, RunActionsMenu, RunMenuButton, PlatformTag, ConfigurationsTags, MismatchTags, OutputActions, OutputTags, RunBadge, badge_text, RunBadges, runName, style_skeleton };

@@ -29,7 +29,7 @@ overview pages:
   ("for algorithm teams", "for algo engineers").
 - **People and coding agents review together.** Agents run the same tests, read the same results and meet the same
   targets as people; a person decides what ships. Claim only what agents can do today (`qaboard.runs(url)`,
-  `qa runs`, the compare API, the skills, `qa gate` labeled Experimental); the MCP server is on the roadmap.
+  `qa runs`, the compare API, the skills, `qa gate`, `qa mcp` and the remote MCP server labeled Experimental).
 - **Proven in production, not "the best".** Earn trust with facts: Samsung's central quality platform since 2018,
   about 50 projects, more than 40 million runs; zero-downtime upgrades and the Helm chart tested in CI. Say "Samsung",
   not the name of one of its R&D centers. No superlatives (see Voice): numbers convince, adjectives don't.
@@ -40,8 +40,8 @@ overview pages:
   commands, a project's integration in steps of minutes that each show something new, then a server for the team, with
   sign-in, roles, backups and monitoring added when needed. Coding agents do these setups well, with the quickstart
   and the skills: say so, name Claude Code as an example, and keep the times and sizes the docs state. Also say what
-  it needs (Docker or Kubernetes, a folder the server and the runs both see, or runs that send their files over HTTP,
-  experimental).
+  it needs (Docker or Kubernetes, and a disk for the results: runs send the server their files over HTTP,
+  experimental; a folder they share with it is an optimization for big outputs).
 - Professional and precise in tone: plain words, concrete outcomes, no mascots or jokes in product copy.
 
 ## Page structure
@@ -76,7 +76,7 @@ need it.
 - **Second person, present tense, active voice.** "You", "QA-Board shows". "We" only for the maintainers: their
   plans on the roadmap page and the blog, and their offer to help on the landing page and the README.
 - **Short sentences, one idea each.** Lead with the point; details after.
-- **Write for the reader, not the committer** (the release notes' rule, see `CLAUDE.md`): what changed for them, not
+- **Write for the reader, not the committer** (the release notes' rule, see `website/CLAUDE.md`): what changed for them, not
   how it was built. In release notes, one change per bullet, starting with a verb.
 - **No hype:** no "powerful", "seamless", "blazing", "revolutionary", "magic", "best-in-class", "game-changing".
 - **No "simply", "just", "easy", "obviously", "of course", "note that", "please".** If it's easy, the reader will
@@ -93,7 +93,9 @@ Name things the way the web app does, and the same way every time.
 | `qa` | qatools | the CLI |
 | *qaboard.yaml* | qatools.yaml | file names of documents in italics |
 | run | output, job | "output files" are what a run writes |
-| batch, the CI batch | | the CI batch has the label `default` and is shown as **CI** |
+| batch, the **default** batch | the CI batch | a commit's runs with one label; the one CI runs is `default` (a small CI tag may say CI ran it) |
+| test list | | a named list of tests in a batch file (`qa batch <name>` runs one); the app's **Test lists** |
+| `database`, the folder your inputs live in | the inputs database | the *qaboard.yaml* key; say it's a folder, not a SQL database, where it first appears |
 | input | test case, sample | "test" for an input with its configuration, as in **Available Tests** |
 | configuration | config | `configs` only as the YAML key |
 | metric | KPI, figure of merit | the views were renamed from "KPIs" |
@@ -107,15 +109,14 @@ Name things the way the web app does, and the same way every time.
 | self-hosted | on-prem | |
 
 **UI labels** are written exactly as the app shows them, in bold. The source of truth is the code
-(`webapp/src/AppSider.jsx` for the sidebar); `SIDEBAR.md` documents how the sidebar is organized.
+(`webapp/src/AppSider.jsx` for the sidebar).
 
-- Commit page sections and views: **Metrics** (**Summary**, **Metrics Table**, **Metrics Diff**), **Outputs**
+- Commit page sections and views: **Metrics** (**Summary**, **Metrics table**, **Metrics diff**), **Outputs**
   (**Visualizations**, **Output Files**, **Logs**), **Source** (**Artifacts & Configs**, **Code**), **Tuning**
   (**Available Tests**, **Run Tests / Tuning**, **Tuning Analysis**).
-- Elsewhere: **History**, **Milestones**, **Integrations** (formerly "Actions & Links"), the **View options** panel
-  (formerly "Controls") with **Compare images** (formerly "Image Diff") and **Files to show** (formerly "Dynamic
-  Options"), **What's new**, the file browser.
-- `SIDEBAR.md` writes "Run Tests/Tuning"; the app writes **Run Tests / Tuning**: follow the app.
+- Elsewhere: **Trends** (formerly "History"), **Milestones**, **Integrations** (formerly "Actions & Links"), the
+  **View options** panel (formerly "Controls") with **Compare images** (formerly "Image Diff") and **Files to show**
+  (formerly "Dynamic Options"), **What's new**, the file browser.
 
 ## Claims
 **Every claim about the product can be seen in a screenshot or verified in the code on `master`.**
@@ -124,13 +125,13 @@ Name things the way the web app does, and the same way every time.
 - In the PR description, list the feature claims you added with where they're implemented (`path:line`, or a shot id).
   The claims reviewer checks them.
 - Numbers come from measurements or the demo data, never from memory: "a 113 MP image", not "huge images".
-- Describe what the code does today, not what it should do. A known gap is stated plainly ("GitHub-hosted runners
-  can't reach the results storage yet"), with a link to the roadmap.
+- Describe what the code does today, not what it should do. A known gap is stated plainly ("LSF batches started from
+  the web app need a shared storage"), with a link to the roadmap.
 - Comparisons with other tools are fair and dated: what they're great at, then where QA-Board differs.
 
 ### Experimental features
 Features that may change without notice (the quality gate when it ships) are marked everywhere:
-- a `:::caution Experimental` admonition at the top of their page or section, saying what may change;
+- a `:::caution[Experimental]` admonition at the top of their page or section, saying what may change;
 - the word "experimental" in their release note;
 - no use on the landing page without the label.
 
@@ -153,6 +154,13 @@ in the present tense. The landing page only claims Shipped and Experimental item
   ("Zooming into the image; the reference follows, then their difference shows").
 - **Call-outs:** at most 4, labeled with the UI's names, anchored to elements recorded by the shot (`anchor`), not to
   pixel positions, when possible.
+- **Diagrams** that explain concepts (not the app) are hand-written SVG files in `static/img/`, imported in MDX
+  (`import HowItFits from '@site/static/img/concepts/how-it-fits.svg'`, then
+  `<figure className="qb-diagram"><HowItFits role="img" /></figure>`): inlined, their text stays text. They have a
+  `<title>` and a `<desc>` that says everything they show, no `id`s (the build's SVGO renames them), class names prefixed with `qbd-` (inlined, their `<style>` applies to the
+  whole page), and colors from the
+  `--qb-dg-*` variables of `src/css/custom.css`, with the light ones as fallbacks, so they follow the dark theme. Use
+  the demo world's names, and the app's words.
 - Put the shot right after the paragraph it illustrates. One shot per idea; a clip when the point is a motion (sync,
   hover, live updates), a still otherwise.
 
@@ -178,7 +186,7 @@ in the present tense. The landing page only claims Shipped and Experimental item
 | `:::caution` | A pitfall: something that silently gives wrong results, or Experimental |
 | `:::danger` | Data loss, security, irreversible actions |
 
-At most one per section, never two in a row. A title only when it adds information (`:::caution Experimental`).
+At most one per section, never two in a row. A title only when it adds information (`:::caution[Experimental]`).
 
 ## Code blocks
 - Always a language: `bash`, `yaml`, `python`, `text` for output.

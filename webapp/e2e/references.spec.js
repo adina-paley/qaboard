@@ -1,11 +1,13 @@
-// Several references: the new commit is compared with one at a time, users switch between them
+// Several references: the new commit is compared with one at a time, users switch between them in the header's rows
 import { test, expect } from '@playwright/test';
 
 const project = 'group/repo';
+// this year's dates: names say the others' year
+const year = new Date().getFullYear();
 const commit = (id, message, branch = 'master') => ({
   id, hexsha: id, project_id: project, branch,
   committer_name: 'Alice', message,
-  authored_datetime: '2026-09-01T10:00:00Z', committed_datetime: '2026-09-01T10:00:00Z',
+  authored_datetime: `${year}-09-01T10:00:00Z`, committed_datetime: '2026-09-01T10:00:00Z',
   latest_output_datetime: '2026-09-01T10:00:00Z',
   batches: {}, data: {}, parents: [],
 });
@@ -23,21 +25,27 @@ const api = {
   '/api/v1/config': {},
   '/api/v1/user/me/': { is_authenticated: true, user_id: 1, user_name: 'alice', full_name: 'Alice', email: 'alice@example.com', login_type: 'local' },
   '/api/v1/projects': { [project]: { id: project, data: { qatools_config: {} }, latest_commit_datetime: '2026-09-01T10:00:00Z', total_commits: 1 } },
-  '/api/v1/project': { qatools_config: {} },
+  '/api/v1/project': { qatools_config: { project: { reference_branch: 'master' } } },
   '/api/v1/milestones': { milestones: [{ id: 1, project, commit: b, batch: 'default', label: 'release 1.0', is_mine: true, shared: false }], favorite_groups: [] },
-  '/api/v1/commits': Object.values(commits),
+  '/api/v1/batches': [],
 };
 
 test.beforeEach(async ({ page }, testInfo) => {
   testInfo.errors_seen = [];
   page.on('console', msg => msg.type() === 'error' && testInfo.errors_seen.push(msg.text()));
   page.on('pageerror', error => testInfo.errors_seen.push(error.message));
+  // names have the year of commits from other years: "master · Sep 1" is this year's
+  await page.clock.setFixedTime(new Date('2026-12-26T12:00:00Z'));
   // the release notes' popup would hide the menus
   await page.addInitScript(() => localStorage.setItem('qaboard.release-notes.last-seen', '9999-12-31'));
   await page.route('**/api/**', route => {
-    const { pathname } = new URL(route.request().url());
+    const { pathname, searchParams } = new URL(route.request().url());
     const id = pathname.match(/^\/api\/v1\/commit\/([0-9a-f]+)$/)?.[1];
     if (id) return route.fulfill({ json: commits[id] });
+    // a branch's commits, or those whose id was typed in a picker
+    const typed_id = searchParams.get('q')?.match(/^id:(.*)$/)?.[1];
+    if (pathname.startsWith('/api/v1/commits')) return route.fulfill({ json: Object.values(commits).filter(({ id }) => !typed_id || id.startsWith(typed_id)) });
+    if (pathname.startsWith('/api/v1/project/branches')) return route.fulfill({ json: [] });
     if (pathname.startsWith('/api/v1/commit')) return route.fulfill({ json: commits[d] });
     const key = Object.keys(api).sort((x, y) => y.length - x.length).find(k => pathname.startsWith(k));
     return route.fulfill({ json: key ? api[key] : {} });
@@ -49,30 +57,65 @@ test.afterEach(async ({}, testInfo) => {
   expect(testInfo.errors_seen, 'errors in the browser console').toEqual([]);
 });
 
+// The commit page's header: a row for the new results, one per reference
+const header = page => page.getByRole('region', { name: 'What we compare' });
+// the reference compared with new
+const comparing = (page, name) => expect(header(page).locator('.qa-row.is-compared .qa-side-text')).toHaveText(name);
+// the checkboxes of the rows shown: every reference (new always is)
+const checkboxes = page => header(page).getByRole('checkbox');
+const row = (page, name) => header(page).locator('.qa-row').filter({ has: page.getByRole('button', { name: `${name}: rename`, exact: true }) });
+// the names of the rows, in order
+const row_names = page => header(page).locator('.qa-row .qa-side-text').allTextContents();
+
 test('switch between references', async ({ page }) => {
   await page.goto(`/${project}/commit/${a}?reference=${b}&compare=${c}&compare=${d}`);
-  await expect(page.getByText('Release 1.0').first()).toBeVisible();
-  await expect(page.getByRole('tab')).toHaveCount(3);
+  // a milestone is called by its name, the others by their branch: with the date when they aren't its latest
+  await expect.poll(() => row_names(page)).toEqual(['new', 'release 1.0', 'tuning/sharpen · Sep 1', 'master']);
+  await expect(checkboxes(page)).toHaveCount(3);
+  await comparing(page, 'release 1.0');
 
-  await page.getByRole('tab', { name: /^Reference 2:/ }).click();
-  await expect(page.getByText('Tuning the sharpening').first()).toBeVisible();
+  await header(page).getByRole('button', { name: 'Make tuning/sharpen · Sep 1 the baseline' }).click();
+  await comparing(page, 'tuning/sharpen · Sep 1');
   await expect(page).toHaveURL(new RegExp(`reference=${c}`));
+  // it stays in its row
+  await expect.poll(() => row_names(page)).toEqual(['new', 'release 1.0', 'tuning/sharpen · Sep 1', 'master']);
   await page.keyboard.press('r');
-  await expect(page.getByText('Latest on master').first()).toBeVisible();
-  await expect(page.getByRole('tab', { name: /^Reference 3:/ })).toHaveAttribute('aria-selected', 'true');
+  await comparing(page, 'master');
   await page.waitForLoadState('networkidle');
 });
 
-test('stack a reference, rename what we compare', async ({ page }) => {
+test('another commit offers the references one had, until they are dismissed', async ({ page }) => {
+  const offer = page.getByRole('button', { name: /^Compare with the \d+ references you had$/ });
+  await page.goto(`/${project}/commit/${a}?reference=${b}&compare=${c}&compare=${d}`);
+  await expect.poll(() => row_names(page)).toEqual(['new', 'release 1.0', 'tuning/sharpen · Sep 1', 'master']);
+  await expect(offer).toBeHidden();
+  await page.goto(`/${project}/commit/${e}`);
+  await expect(offer).toHaveText('Compare with the 3 references you had');
+  await expect(checkboxes(page)).toHaveCount(0);
+  await offer.click();
+  await expect.poll(() => row_names(page)).toEqual(['new', 'release 1.0', 'tuning/sharpen · Sep 1', 'master']);
+  await comparing(page, 'release 1.0');
+  await expect(offer).toBeHidden();
+
+  // one of them was this commit
+  await page.goto(`/${project}/commit/${c}`);
+  await expect(offer).toHaveText('Compare with the 2 references you had');
+  await page.getByRole('button', { name: 'Forget these references' }).click();
+  await expect(offer).toBeHidden();
+  await page.goto(`/${project}/commit/${f}`);
+  await expect.poll(() => row_names(page)).toHaveLength(2);
+  await expect(offer).toBeHidden();
+  await page.waitForLoadState('networkidle');
+});
+
+test('add a reference, rename what we compare', async ({ page }) => {
   await page.goto(`/${project}/commit/${a}?reference=${b}`);
   await expect(page.getByText('Release 1.0').first()).toBeVisible();
-  // the handle shows when hovering the reference's bar
-  await page.locator('.qa-ref-bar').hover();
-  await page.getByRole('button', { name: 'Stack a reference' }).click();
-  await page.getByRole('textbox', { name: 'Add a commit or a branch as reference' }).fill(c);
+  await header(page).getByRole('button', { name: 'Compare with another reference' }).click();
+  await page.getByRole('combobox', { name: /Find a commit/ }).fill(c);
   await page.keyboard.press('Enter');
-  await expect(page.getByText('Tuning the sharpening').first()).toBeVisible();
-  await expect(page.getByRole('tab')).toHaveCount(2);
+  await expect(header(page).getByText('Tuning the sharpening').first()).toBeVisible();
+  await expect(checkboxes(page)).toHaveCount(2);
 
   await page.getByRole('button', { name: 'new: rename' }).click();
   await page.getByRole('textbox', { name: 'Name instead of “new”' }).fill('ISP v2');
@@ -82,169 +125,190 @@ test('stack a reference, rename what we compare', async ({ page }) => {
   await page.waitForLoadState('networkidle');
 });
 
-// What users do with their references: stack, duplicate, rename, reorder. Each one keeps one name everywhere.
-test('a reference has one name, in its tab, the reference bar and the viewers', async ({ page }) => {
+// What users do with their references: add, duplicate, rename, reorder, remove. Each one keeps one name everywhere.
+test('a reference has one name, in its row and the viewers', async ({ page }) => {
   await page.goto(`/${project}/commit/${a}?reference=${c}`);
   await expect(page.getByText('Tuning the sharpening').first()).toBeVisible();
-  await expect(page.getByRole('button', { name: 'ref: rename' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'tuning/sharpen · Sep 1: rename' })).toBeVisible();
 
-  await page.locator('.qa-ref-bar').hover();
-  await page.getByRole('button', { name: 'Stack a reference' }).click();
-  await page.getByRole('textbox', { name: 'Add a commit or a branch as reference' }).fill(d);
+  await header(page).getByRole('button', { name: 'Compare with another reference' }).click();
+  await page.getByRole('combobox', { name: /Find a commit/ }).fill(d);
   await page.keyboard.press('Enter');
-  // the first stays "ref", the one added is "ref 2", shown in the reference bar
-  await expect(page.getByRole('tab', { name: /^Reference 1: ref, tuning\/sharpen/ })).toBeVisible();
-  await expect(page.getByRole('tab', { name: /^Reference 2: ref 2, master/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('button', { name: 'ref 2: rename' })).toBeVisible();
+  // the baseline stays
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'master']);
+  await comparing(page, 'tuning/sharpen · Sep 1');
 
   // the "⋯" menu: duplicate the first one
-  await page.getByRole('tab', { name: /^Reference 1:/ }).hover();
-  await page.getByRole('button', { name: 'Reference 1: more' }).click();
-  await page.getByRole('menuitem', { name: /Duplicate/ }).click();
-  await expect(page.getByRole('tab', { name: /^Reference 2: ref 3, tuning\/sharpen/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('button', { name: 'ref 3: rename' })).toBeVisible();
+  await row(page, 'tuning/sharpen · Sep 1').getByRole('button', { name: 'Commit and batch actions' }).click();
+  await page.getByRole('menuitem', { name: /Compare with a copy/ }).click();
+  // the copy is next to it, the baseline stays
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'tuning/sharpen · Sep 1 (2)', 'master']);
+  await comparing(page, 'tuning/sharpen · Sep 1');
 
-  // renaming in the reference bar renames its tab
-  await page.getByRole('button', { name: 'ref 3: rename' }).click();
-  await page.getByRole('textbox', { name: 'Name instead of “ref 3”' }).fill('sharper');
+  // renamed, it keeps its name
+  await page.getByRole('button', { name: 'tuning/sharpen · Sep 1 (2): rename' }).click();
+  await page.getByRole('textbox', { name: /^Name instead of/ }).fill('sharper');
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('tab', { name: /^Reference 2: sharper/ })).toBeVisible();
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'sharper', 'master']);
 
-  // dragging it to the end: it keeps its name, and stays shown
-  await page.getByRole('tab', { name: /^Reference 2:/ }).dragTo(page.getByRole('tab', { name: /^Reference 3:/ }), { targetPosition: { x: 80, y: 10 } });
-  await expect(page.getByRole('tab', { name: /^Reference 3: sharper/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('tab', { name: /^Reference 2: ref 2/ })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'sharper: rename' })).toBeVisible();
-  await expect(page.getByRole('tab')).toHaveCount(3);
-  await page.locator('.qa-tabs').screenshot({ path: test.info().outputPath('tabs.png') });
+  // dragged by its name before the first: it keeps its name
+  await row(page, 'sharper').locator('.qa-row-label').dragTo(row(page, 'tuning/sharpen · Sep 1'), { targetPosition: { x: 100, y: 4 } });
+  await expect.poll(() => row_names(page)).toEqual(['new', 'sharper', 'tuning/sharpen · Sep 1', 'master']);
+  // one place down: after the half of the next row
+  await row(page, 'sharper').locator('.qa-row-label').dragTo(row(page, 'tuning/sharpen · Sep 1'), { targetPosition: { x: 100, y: 30 } });
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'sharper', 'master']);
+  // Alt+↓ on a row
+  await row(page, 'sharper').locator('.qa-row-label [role="button"]').focus();
+  await page.keyboard.press('Alt+ArrowDown');
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'master', 'sharper']);
 
-  // hovering a tab tells what it is
-  await page.getByRole('tab', { name: /^Reference 1:/ }).hover();
-  const card = page.locator('.bp6-tooltip').filter({ hasText: 'Click to compare everything with it' });
-  await expect(card).toContainText('Tuning the sharpening');
-  await expect(card).toContainText('Alice');
-  await expect(card).toContainText('Batch CI');
-  await expect(card).toContainText('12 runs · 2 failed');
-  await page.screenshot({ path: test.info().outputPath('hover.png'), clip: { x: 0, y: 0, width: 900, height: 420 } });
+  // Delete removes it, with an undo
+  await row(page, 'sharper').locator('.qa-row-label [role="button"]').focus();
+  await page.keyboard.press('Delete');
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'master']);
+  await page.getByRole('button', { name: 'Undo' }).click();
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'master', 'sharper']);
   await page.waitForLoadState('networkidle');
 });
 
-test("a tab's menu doesn't take the focus back from what its item opened", async ({ page }) => {
+// The menu fades out for 300 ms after a click: it must not take the focus from what people opened meanwhile
+test('a name opened while the menu closes stays open', async ({ page }) => {
+  await page.goto(`/${project}/commit/${a}?reference=${c}`);
+  await row(page, 'tuning/sharpen · Sep 1').getByRole('button', { name: 'Commit and batch actions' }).click();
+  const copy = page.getByRole('menuitem', { name: /Compare with a copy/ });
+  await expect(copy).toBeVisible();
+  // in the page: a click from the test could come after the menu closed
+  await page.evaluate(() => new Promise(resolve => {
+    const timer = setInterval(() => {
+      const name = document.querySelector('[aria-label="tuning/sharpen · Sep 1 (2): rename"]');
+      if (!name) return;
+      clearInterval(timer);
+      name.click();
+      resolve();
+    }, 5);
+    [...document.querySelectorAll('[role="menuitem"]')].find(item => item.textContent.includes('Compare with a copy')).click();
+  }));
+  await expect(page.locator('.bp6-popover')).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: /^Name instead of/ })).toBeFocused();
+});
+
+test('the "Rename" menu item renames the row', async ({ page }) => {
   await page.goto(`/${project}/commit/${a}?reference=${c}&compare=${d}`);
-  await expect(page.getByRole('tab')).toHaveCount(2);
-  // Rename: the tab's field keeps the focus once the menu has closed
-  await page.getByRole('tab', { name: /^Reference 2:/ }).hover();
-  await page.getByRole('button', { name: 'Reference 2: more' }).click();
-  await page.getByRole('menuitem', { name: 'Rename' }).click();
-  const field = page.getByRole('textbox', { name: 'Rename reference 2' });
+  await header(page).getByRole('button', { name: 'Actions on master' }).click();
+  await page.getByRole('menuitem', { name: /Rename/ }).click();
+  const field = page.getByRole('textbox', { name: 'Name instead of “master”' });
   await expect(field).toBeFocused();
-  await expect(page.getByRole('menu')).toHaveCount(0);
   await page.waitForTimeout(500);
   await expect(field).toBeFocused();
   await field.fill('night');
   await page.keyboard.press('Enter');
-  await expect(page.getByRole('tab', { name: /^Reference 2: night/ })).toBeVisible();
-  // Duplicate: the focus doesn't go back to the menu's button, e.g. while users rename the copy
-  await page.getByRole('tab', { name: /^Reference 1:/ }).hover();
-  await page.getByRole('button', { name: 'Reference 1: more' }).click();
-  await page.getByRole('menuitem', { name: /Duplicate/ }).click();
-  await expect(page.getByRole('tab')).toHaveCount(3);
-  await page.waitForTimeout(500);
-  await expect(page.getByRole('button', { name: 'Reference 1: more' })).not.toBeFocused();
-  // dismissed without picking anything: the focus goes back to the button, for keyboard users
-  await page.getByRole('tab', { name: /^Reference 1:/ }).hover();
-  await page.getByRole('button', { name: 'Reference 1: more' }).click();
-  await expect(page.getByRole('menu')).toBeVisible();
-  // once the menu has the focus: Esc closes it from there
-  await expect.poll(() => page.evaluate(() => !!document.activeElement?.closest('.bp6-overlay'))).toBe(true);
-  await page.keyboard.press('Escape');
-  await expect(page.getByRole('menu')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Reference 1: more' })).toBeFocused();
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'night']);
   await page.waitForLoadState('networkidle');
 });
 
-test('tabs say what tells references apart, and scroll when there are many', async ({ page }) => {
+test('rows say why references are there, and scroll when there are many', async ({ page }) => {
   // a milestone, two commits of master, a branch, copies with another batch and a filter
   const refs = [[d], [e], [f], [f, 'night'], [f, '', 'indoor'], [c]];
   const compare = refs.map(([id, batch, filter], i) => `compare[${i}][commit]=${id}${batch ? `&compare[${i}][batch]=${batch}` : ''}${filter ? `&compare[${i}][filter]=${filter}` : ''}`).join('&');
-  await page.setViewportSize({ width: 1600, height: 600 });
+  await page.setViewportSize({ width: 1600, height: 700 });
   await page.goto(`/${project}/commit/${a}?reference=${b}&${compare}`);
-  await expect(page.getByRole('tab')).toHaveCount(7);
-  // the milestone, by its name only
-  await expect(page.getByRole('tab', { name: /^Reference 1: release 1.0$/ })).toBeVisible();
-  // master's commits: their branch and commit
-  await expect(page.getByRole('tab', { name: /^Reference 2: ref 2, dddddddd, master$/ })).toBeVisible();
-  await expect(page.getByRole('tab', { name: /^Reference 5: ref 5, night, feature\/night$/ })).toBeVisible();
-  await expect(page.getByRole('tab', { name: /^Reference 6: ref 6, indoor, feature\/night$/ })).toBeVisible();
-  await page.locator('.qa-tabs').screenshot({ path: test.info().outputPath('wide.png') });
+  // copies are told apart by their batch, else their filter
+  await expect.poll(() => row_names(page)).toEqual(['new', 'release 1.0', 'master', 'master · Sep 1', 'feature/night · Sep 1', 'night', 'feature/night · Sep 1 · indoor', 'tuning/sharpen · Sep 1']);
+  await expect(header(page).getByText('7 references')).toBeVisible();
+  await expect(header(page).getByText(/more below/)).toBeVisible();
+  await page.locator('.qa-comparison-header').screenshot({ path: test.info().outputPath('wide.png') });
+  // r reaches those out of sight
+  for (const name of ['master', 'master · Sep 1', 'feature/night · Sep 1', 'night', 'feature/night · Sep 1 · indoor', 'tuning/sharpen · Sep 1']) {
+    await page.keyboard.press('r');
+    await comparing(page, name);
+  }
+  await expect(row(page, 'tuning/sharpen · Sep 1')).toBeInViewport();
+  await header(page).getByRole('button', { name: 'Show all' }).click();
+  await expect(header(page).getByText(/more below/)).toHaveCount(0);
 
+  // narrow: nothing overflows the window
   await page.setViewportSize({ width: 900, height: 600 });
-  const tabs = page.locator('.qa-tabs');
-  await expect.poll(() => tabs.evaluate(t => t.scrollWidth > t.clientWidth)).toBe(true);
-  await expect(tabs).toHaveAttribute('data-overflow', 'end');
-  await page.locator('.qa-tabs').screenshot({ path: test.info().outputPath('narrow.png') });
-  await tabs.hover();
-  await page.mouse.wheel(0, 400);
-  await expect.poll(() => tabs.evaluate(t => t.scrollLeft)).toBeGreaterThan(0);
-  await page.locator('.qa-tabs').screenshot({ path: test.info().outputPath('narrow-scrolled.png') });
-
-  await page.setViewportSize({ width: 600, height: 600 });
-  await expect(page.locator('.qa-tab-details').first()).toBeHidden();
-  await page.screenshot({ path: test.info().outputPath('phone.png'), clip: { x: 0, y: 0, width: 600, height: 200 } });
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  await page.locator('.qa-comparison-header').screenshot({ path: test.info().outputPath('narrow.png') });
   await page.waitForLoadState('networkidle');
 });
 
-test('the top results are the first tab: drag it on a reference to swap the bars', async ({ page }) => {
+test('drag the new results on a reference to swap them', async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 600 });
   await page.goto(`/${project}/commit/${a}?label=ISP%20v2&reference=${c}&compare=${d}&compare=${e}`);
-  await expect(page.getByRole('tab')).toHaveCount(3);
-  const top = page.getByLabel(/^Top: ISP v2/);
-  await expect(top).toBeVisible();
-  await page.locator('.qa-tabs').screenshot({ path: test.info().outputPath('before.png') });
-  await page.screenshot({ path: test.info().outputPath('page-before.png'), clip: { x: 0, y: 0, width: 1400, height: 200 } });
-
-  // the shown reference's menu: swap the bars
-  await page.getByRole('tab', { name: /^Reference 1:/ }).hover();
-  await page.getByRole('button', { name: 'Reference 1: more' }).click();
-  await page.screenshot({ path: test.info().outputPath('menu.png'), clip: { x: 0, y: 0, width: 900, height: 460 } });
-  await page.keyboard.press('Escape');
-
-  // drag the top tab on reference 3: it goes in the bottom bar, reference 3 on top
-  await top.dragTo(page.getByRole('tab', { name: /^Reference 3:/ }));
-  // our names stay in their bars, users' follow their results
-  await expect(page.getByLabel(/^Top: new/)).toBeVisible();
-  await expect(page.getByRole('tab', { name: /^Reference 3: ISP v2/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByText('Faster tone mapping').first()).toBeVisible();
-  await expect(page.getByRole('button', { name: 'ISP v2: rename' })).toBeVisible();
-  await page.screenshot({ path: test.info().outputPath('page-after.png'), clip: { x: 0, y: 0, width: 1400, height: 200 } });
+  await expect.poll(() => row_names(page)).toEqual(['ISP v2', 'tuning/sharpen · Sep 1', 'master', 'master · Sep 1']);
+  await row(page, 'ISP v2').locator('.qa-row-label').dragTo(row(page, 'master · Sep 1'));
+  // names users gave follow their results
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'master', 'ISP v2']);
+  // the baseline stays
+  await comparing(page, 'tuning/sharpen · Sep 1');
+  await expect(header(page).getByText('Faster tone mapping').first()).toBeVisible();
   await page.waitForLoadState('networkidle');
 });
 
-// The reference bar's Change menu changes the reference the bar shows, whichever it is in the list, and calls it by
-// the milestone's name. A milestone that is a reference already is shown, not added twice.
-test('a milestone picked in the reference bar replaces the reference shown, not another', async ({ page }) => {
+// The picker of the reference compared changes it, wherever it is in the list, and calls it by the milestone's name. A milestone that is a reference already is shown, not added twice.
+test('a milestone picked replaces the reference compared, not another', async ({ page }) => {
   const pick = async name => {
-    await page.getByRole('button', { name: 'Change the reference commit' }).click();
-    // once on the page, it's listed first, "On this page", and again in its section
-    await page.getByRole('menu', { name: 'Milestones' }).getByText(name, { exact: true }).first().click();
+    await header(page).locator('.qa-row.is-compared .qa-pick').click();
+    await page.getByRole('radio', { name: 'Milestones' }).click();
+    await page.getByRole('option', { name }).click();
   };
-  // c, then d shown second, named by users
+  // c, then d compared, named by users
   await page.goto(`/${project}/commit/${a}?reference=${d}&label_ref=night&compare=${c}&ref_index=1`);
-  await expect(page.getByRole('tab', { name: /^Reference 2: night/ })).toHaveAttribute('aria-selected', 'true');
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'night']);
+  await comparing(page, 'night');
   await pick('release 1.0');
-  await expect(page.getByRole('tab', { name: /^Reference 2: release 1\.0/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('tab', { name: /^Reference 1: ref\b/ })).toBeVisible();
-  await expect(page.getByRole('tab')).toHaveCount(2);
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'release 1.0']);
+  await comparing(page, 'release 1.0');
   await expect(page).toHaveURL(new RegExp(`reference=${b}`));
   await expect(page).toHaveURL(new RegExp(`compare=${c}`));
 
-  // ...the first one shown: picking the milestone, a reference already, shows it. The menu says where it is.
-  await page.getByRole('tab', { name: /^Reference 1:/ }).click();
-  await expect(page.getByRole('tab', { name: /^Reference 1:/ })).toHaveAttribute('aria-selected', 'true');
-  await page.getByRole('button', { name: 'Change the reference commit' }).click();
-  await expect(page.getByRole('menu', { name: 'Milestones' }).getByRole('menuitem', { name: /^release 1\.0 ref 2/ }).first()).toBeVisible();
-  await page.keyboard.press('Escape');
+  // ...the first one compared: picking the milestone, a reference already, compares with it
+  await header(page).getByRole('button', { name: 'Make tuning/sharpen · Sep 1 the baseline' }).click();
+  await comparing(page, 'tuning/sharpen · Sep 1');
   await pick('release 1.0');
-  await expect(page.getByRole('tab', { name: /^Reference 2: release 1\.0/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(page.getByRole('tab')).toHaveCount(2);
+  await comparing(page, 'release 1.0');
+  await expect.poll(() => row_names(page)).toEqual(['new', 'tuning/sharpen · Sep 1', 'release 1.0']);
+});
+
+// Narrow windows drop parts of the rows: what's left stays named, in the screen, and lined up from a row to the next.
+test('narrow windows: the rows line up, their picker opens under them', async ({ page }) => {
+  for (const width of [1600, 1280, 1000, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`/${project}/commit/${a}?reference=${c}`);
+    await comparing(page, 'tuning/sharpen · Sep 1');
+    await expect(header(page).getByText('Tuning the sharpening')).toBeAttached();
+    const rows = await header(page).locator('.qa-row').all();
+    expect(rows).toHaveLength(2);
+    for (const cell of ['.qa-row-context', '.qa-row-who', '.qa-row-batch', '.qa-row-actions']) {
+      const [first, second] = await Promise.all(rows.map(row => row.locator(cell).evaluate(element => element.getBoundingClientRect().x)));
+      expect(Math.abs(first - second), `${cell} at ${width}px`).toBeLessThan(1);
+    }
+    await rows[1].locator('.qa-pick').click();
+    const picker = page.locator('.qa-picker');
+    await expect(picker).toBeVisible();
+    const bottom = await rows[1].evaluate(element => element.getBoundingClientRect().bottom);
+    await expect.poll(async () => (await picker.boundingBox())?.y, { message: `the picker is under its row at ${width}px` }).toBeGreaterThan(bottom - 12);
+    await page.keyboard.press('Escape');
+    await expect(picker).toBeHidden();
+  }
+  // what failed is said in words
+  await expect(header(page).getByRole('button', { name: /^Batch: default 2 failed/ })).toBeVisible();
+  await page.waitForLoadState('networkidle');
+});
+
+// Names are cut in the middle: a tuning's batches often differ by their end, in short pills too.
+test('the batches of a commit are told apart, on phones too', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  const batches = ['0.5', '1.5', '2'].map(n => `denoise strength ${n}`);
+  const tuned = { ...commits[f], batches: Object.fromEntries(batches.map((label, i) => [label, { ...commits[c].batches.default, id: 10 + i, label }])) };
+  await page.route(url => url.pathname === `/api/v1/commit/${f}`, route => route.fulfill({ json: tuned }));
+  await page.goto(`/${project}/commit/${a}?reference=${f}&batch_ref=${batches[0]}&compare[0][commit]=${f}&compare[0][batch]=${batches[1]}&compare[1][commit]=${f}&compare[1][batch]=${batches[2]}`);
+  await expect.poll(() => row_names(page)).toEqual(['new', ...batches]);
+  const inside = await header(page).locator('.qa-side-end').evaluateAll(ends => ends.map(end => {
+    const cell = end.closest('.qa-row-label').getBoundingClientRect(), box = end.getBoundingClientRect();
+    return [end.textContent, box.left >= cell.left && box.right <= cell.right];
+  }));
+  expect(inside).toEqual([[' 0.5', true], [' 1.5', true], [' 2', true]]);
+  await page.waitForLoadState('networkidle');
 });

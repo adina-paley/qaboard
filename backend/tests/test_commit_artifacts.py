@@ -70,7 +70,8 @@ def commit(ci_commit_model):
   ci_commit.project = SimpleNamespace(id="group/repo/sub", id_relative="sub", storage_roots=lambda config: {"artifacts": Path("/nowhere"), "subproject": Path()})
   ci_commit.data = {}
   ci_commit.commit_dir_override = None
-  ci_commit.deleted = False
+  ci_commit.storage_url = None
+  ci_commit.artifacts_deleted = False
   return ci_commit
 
 
@@ -186,6 +187,52 @@ def test_listing_without_uploaded_artifacts(api, dummy_app, commit):
   assert listing(api, dummy_app, commit="f" * 40)[1] == 404
 
 
+def groups(api, dummy_app, commit=COMMIT, project="group/repo/sub"):
+  with dummy_app.test_request_context(f"/api/v1/commit/{commit}/artifacts/groups?project={project}"):
+    response = api.get_commit_artifact_groups(commit)
+  response, status = response if isinstance(response, tuple) else (response, 200)
+  return response.get_json(), status
+
+
+def test_groups_say_what_was_saved(api, dummy_app, commit, monkeypatch):
+  assert groups(api, dummy_app) == ({"files": {}, "groups": [], "saved_at": None, "problems": []}, 200)
+  send_artifacts(api, dummy_app, {"qaboard.yaml": b"a", "sub/qaboard.yaml": b"b"})
+  listed = {"qaboard.yaml": {"sha256": "1", "st_size": 1, "in_git": True}, "build/tool": {"md5": "2", "st_size": 4, "in_git": False}, "../../etc/passwd": {}, "/etc/passwd": {}}
+  assert put(api, dummy_app, "sub/manifests/binaries.json", json.dumps(listed).encode())[1] == 200
+  # `qa save-artifacts --file 'build/*'`: a group with a / in its name
+  assert put(api, dummy_app, "sub/manifests/__build/*.json", json.dumps({"build/tool": {"md5": "2", "st_size": 4}}).encode())[1] == 200
+  commit.data = {**commit.data, "artifacts_sent_by": {"user_id": 1, "user_name": "ci", "trusted": True}}
+  body, status = groups(api, dummy_app)
+  assert status == 200
+  assert set(body["files"]) == {"qaboard.yaml", "sub/qaboard.yaml", "build/tool"}, "never out of the folder"
+  assert body["files"]["qaboard.yaml"]["groups"] == ["__qaboard.yaml", "binaries"]
+  assert body["files"]["build/tool"] == {"md5": "2", "st_size": 4, "groups": ["__build/*", "binaries"]}
+  assert set(body["groups"]) == {"__qaboard.yaml", "binaries", "__build/*"}
+  assert datetime.datetime.fromisoformat(body["saved_at"]).tzinfo and body["sent_by"] == {"user_name": "ci", "trusted": True}
+  # pods fetch the files of those groups too
+  assert "sub/manifests/__build/*.json" in listing(api, dummy_app)[0]["files"]
+
+  # a list that can't be read doesn't hide the others
+  (commit.artifacts_dir / "manifests/binaries.json").write_text("{not json")
+  body, _ = groups(api, dummy_app)
+  assert "sub/qaboard.yaml" in body["files"] and "binaries" in body["problems"][0]
+
+  commit.artifacts_deleted = True
+  assert groups(api, dummy_app)[0] == {"files": {}, "groups": [], "saved_at": None, "problems": [], "deleted": True}
+  assert groups(api, dummy_app, commit="f" * 40)[1] == 404
+  monkeypatch.setattr(api, "is_authorized_user", lambda user, project_id: False)
+  monkeypatch.setattr(api, "forbidden_project", lambda project_id: (dummy_app.response_class("{}", mimetype="application/json"), 403))
+  assert groups(api, dummy_app)[1] == 403
+
+
+def test_groups_read_only_the_storage(api, dummy_app, commit, tmp_path):
+  (tmp_path / "sub/manifests").mkdir(parents=True)
+  (tmp_path / "sub/manifests/x.json").write_text('{"secret": {}}')
+  commit.commit_dir_override = str(tmp_path)
+  body, status = groups(api, dummy_app)
+  assert status == 200 and body["files"] == {} and body["problems"]
+
+
 def test_artifacts_stay_where_they_were_sent(api, dummy_app, upload_root, commit, tmp_path, monkeypatch):
   send_artifacts(api, dummy_app, {"qaboard.yaml": b"a"})
   # the project's new runs now go to a bucket: its commits' artifacts don't move
@@ -254,6 +301,20 @@ def test_batches_run_in_their_own_copy_of_uploaded_artifacts(tmp_path, fake_qa):
   assert not copy.exists() and "qa batch exited with code 0" in out
 
 
+def test_a_cache_that_lasts_keeps_the_files_not_the_batches_copy(tmp_path, fake_qa, monkeypatch):
+  # where the batch runs has a cache of its own (a hostPath...): `qa fetch-artifacts` keeps the files there by SHA-256
+  for configured, expected in (({}, ""), ({"QABOARD_ARTIFACTS_CACHE": "/cache"}, "/cache/files"), ({"QABOARD_ARTIFACTS_CACHE": "/cache", "QABOARD_ARTIFACTS_FILES": "/files"}, "/files")):
+    for name in ("QABOARD_ARTIFACTS_CACHE", "QABOARD_ARTIFACTS_FILES"):
+      monkeypatch.delenv(name, raising=False)
+    for name, value in configured.items():
+      monkeypatch.setenv(name, value)
+    code, out, err = run_lines([*cd_lines(a_commit()), 'echo "files=$QABOARD_ARTIFACTS_FILES cache=$QABOARD_ARTIFACTS_CACHE"'], tmp_path, [fake_qa.bin_dir])
+    assert code == 0, err
+    copy = out.split("tmp=")[1].split()[0]
+    # the batch's copy is its own, whatever the cache
+    assert f"files={expected} cache={copy}\n" in out, out
+
+
 def test_scripts_stop_when_the_artifacts_cant_be_fetched(tmp_path):
   bin_dir = tmp_path / "bin"
   bin_dir.mkdir()
@@ -285,13 +346,32 @@ def test_deleting_the_commits_artifacts_deletes_what_was_sent(api, dummy_app, up
   summary = commit.delete(by="test")
   assert summary["errors"] == [] and summary["nb_deleted"] == 3
   assert not (commit.repo_artifacts_dir / "build/tool").exists()
-  assert commit.deleted
+  assert commit.artifacts_deleted
   body, status = listing(api, dummy_app)
   assert status == 404 and body["reason"] == "deleted"
   # sent again, they are back
   send_artifacts(api, dummy_app, {"qaboard.yaml": b"a", "sub/qaboard.yaml": b"b"})
-  commit.deleted = False  # what POST /api/v1/commit/ does after checking them, at the end of `qa save-artifacts`
+  commit.artifacts_deleted = False  # what POST /api/v1/commit/ does after checking them, at the end of `qa save-artifacts`
   assert commit.artifacts_status()["ok"]
+
+
+def test_deleting_artifacts_with_folders_in_their_manifests(api, dummy_app, upload_root, commit):
+  # a folder in manifests/ isn't a manifest: build pipelines leave some there ("Is a directory", nothing deleted)
+  commit.branch = "main"
+  send_artifacts(api, dummy_app, {"build/tool": b"a"})
+  manifests = commit.artifacts_dir / "manifests"
+  (manifests / "__qaboard.yaml.json").unlink()
+  (manifests / "__src").mkdir()
+  summary = commit.delete(by="test")
+  assert summary["errors"] == [] and not commit.artifacts_dir.exists()
+  # groups named with a / have their manifests in such folders
+  commit.artifacts_deleted = False
+  send_artifacts(api, dummy_app, {"build/tool": b"a", "build/kept": b"b"}, manifest="sub/manifests/__src/tools.json")
+  (manifests / "__src/tools.json").write_text(json.dumps({"build/tool": {}}))
+  summary = commit.delete(by="test")
+  assert summary["errors"] == [] and summary["nb_deleted"] == 1
+  assert not (commit.repo_artifacts_dir / "build/tool").exists() and (commit.repo_artifacts_dir / "build/kept").exists()
+  assert not (manifests / "__src/tools.json").exists()
 
 
 

@@ -89,6 +89,13 @@ def test_pending_note_reads_the_storage_only_for_recent_kubernetes_submissions(t
     assert pending_note({**submission, "created_at": "2026-11-11T09:00:00Z"}, now=now) is None
 
 
+def test_check_tuning_search_links_to_this_servers_docs(monkeypatch):
+    import backend.api.tuning as tuning
+    monkeypatch.setattr(tuning, "docs_link", lambda path: f"https://qaboard.example.com{path}")
+    errors = tuning.check_tuning_search({"search_type": "optimize", "parameter_search": "objective: {psnr: {}}\nevaluations: 10\nsearch_space: []\nsolver: {n_initial_points: 3}"})
+    assert any("See https://qaboard.example.com/docs/auto-optimization" in e for e in errors)
+
+
 def test_check_tuning_search():
     from backend.api.tuning import check_tuning_search
     assert check_tuning_search({"search_type": "grid", "parameter_search": [{"a": 1}, {"a": 2}]}) == []
@@ -119,6 +126,7 @@ def make_commit(tmp_path, config, batches=None):
     return SimpleNamespace(
         hexsha="abcdef",
         uploaded_artifacts_dir=None,
+        check_artifacts_dir=lambda: None,
         deleted=False,
         data={"qatools_config": config},
         project=SimpleNamespace(id="repo/sub", id_relative="sub", id_git="repo", data={}),
@@ -165,6 +173,65 @@ def test_check_tuning_request_says_where_batches_are_defined(tmp_path, monkeypat
     ]
     # `qa batch` reads them in the same order as on the commit, QA-Board's last
     assert [f["path"] for f in check["batches_files"]] == ["sub/batches.yaml", "alice.yml"]
+
+
+def test_submissions_remember_what_was_asked():
+    """To start from a previous batch: its label, batches, and the parameters as sent and as written"""
+    from backend.submissions import submission_request, MAX_REQUEST_TEXT_BYTES
+    data = {
+        "project": "group/repo", "user": "alice", "groups": ["extra-batches"], "configuration": "xxx",
+        "batch_label": "sharpen-sweep", "selected_group": ["ci", "night"], "platform": "linux", "overwrite": True,
+        "tuning_search": {"search_type": "sampler", "search_options": {"n_iter": 5}, "parameter_search": {"a": [1, 2]}},
+        "parameter_search_text": "return {a: [1, 2]}",
+    }
+    assert submission_request(data) == {
+        "batch_label": "sharpen-sweep", "selected_group": ["ci", "night"], "platform": "linux", "overwrite": True,
+        "tuning_search": {"search_type": "sampler", "search_options": {"n_iter": 5}, "parameter_search": {"a": [1, 2]}},
+        "text": "return {a: [1, 2]}",
+    }
+    # one name, from older clients
+    assert submission_request({**data, "selected_group": "ci"})["selected_group"] == ["ci"]
+    # a long text is not kept: the parameters as sent are
+    assert "text" not in submission_request({**data, "parameter_search_text": "x" * (MAX_REQUEST_TEXT_BYTES + 1)})
+    assert submission_request(None)["selected_group"] == []
+
+
+def test_history_reads_older_submissions_from_their_command():
+    from backend.submissions import request_from_command, history_entry
+    command = "qa --platform linux --label 'my sweep' batch --batches-file /x/a.yaml --batch ci --tuning-search '{\"search_type\": \"grid\", \"search_options\": {}, \"parameter_search\": {\"a\": [1, 2]}}' --action-on-existing sync --no-wait"
+    assert request_from_command({"command": command}) == {
+        "batch_label": "my sweep", "selected_group": ["ci"], "platform": "linux", "overwrite": False,
+        "tuning_search": {"search_type": "grid", "search_options": {}, "parameter_search": {"a": [1, 2]}},
+    }
+    optimize = request_from_command({"command": "qa  --label auto optimize --batch ci --config-file /x/optim-config.yaml --checkpoint /x/journal.log "})
+    assert optimize["tuning_search"]["search_type"] == "optimize" and optimize["incomplete"]
+    for unknown in (None, {}, {"command": "qa batch"}, {"command": "bsub 'unbalanced"}, {"command": 7}):
+        assert request_from_command(unknown) is None
+    entry = history_entry({"id": "s1", "created_at": "2026-11-10T09:00:00Z", "user": "alice", "status": "done", "command": command}, batch_label="my-sweep", commit_id="abc")
+    assert entry["batch_label"] == "my-sweep" and entry["commit_id"] == "abc" and entry["request"]["selected_group"] == ["ci"]
+    assert history_entry({"id": "s1"}) is None
+
+
+def test_tuning_history_lists_the_most_recent_first():
+    from backend.api.tuning import tuning_history_entries
+    request = {"batch_label": "x", "selected_group": ["ci"], "tuning_search": {"search_type": "grid", "parameter_search": {}}}
+    def batch(label, submissions):
+        return SimpleNamespace(label=label, data={"submissions": {s["id"]: s for s in submissions}})
+    commit = SimpleNamespace(hexsha="abcdef", branch="feature/sharpen", message="Sharpen more\n\nDetails")
+    batches = [
+        (batch("old", [{"id": "s1", "created_at": "2026-11-01T09:00:00Z", "user": "alice", "request": request}]), commit),
+        (batch("new", [
+            {"id": "s2", "created_at": "2026-11-10T09:00:00Z", "user": "bob", "request": request},
+            {"id": "s3", "created_at": "2026-11-12T09:00:00Z", "user": "alice", "request": request},
+            {"id": "s4", "created_at": "2026-11-13T09:00:00Z", "user": "alice"},  # we can't tell what it asked
+        ]), commit),
+        (SimpleNamespace(label="none", data=None), commit),
+    ]
+    entries = tuning_history_entries(batches)
+    assert [e["id"] for e in entries] == ["s3", "s2", "s1"]
+    assert entries[0] == {"id": "s3", "created_at": "2026-11-12T09:00:00Z", "user": "alice", "status": None, "batch_label": "new", "request": request, "commit_id": "abcdef", "branch": "feature/sharpen", "message": "Sharpen more"}
+    assert [e["id"] for e in tuning_history_entries(batches, user="alice")] == ["s3", "s1"]
+    assert [e["id"] for e in tuning_history_entries(batches, limit=1)] == ["s3"]
 
 
 def test_write_batches_snapshot(tmp_path):
@@ -237,6 +304,8 @@ def test_batch_script_runs_as_the_user(tmp_path):
     script = _generate_batch_script(commit, "arjun", tmp_path, "id", "qa batch ci", {})
     assert "export QA_USER=arjun;" in script
     assert script.index("export QA_USER") < script.index("qa batch ci")
+    # its runs go to the user's folder: its token keeps them there (tokens.output_dir_allowed)
+    assert "export QA_OUTPUTS_COMMIT=/mnt/qaboard/outputs/arjun/x;" in script
 
 
 # ==========================================
@@ -269,6 +338,7 @@ def batches_setup(tmp_path, monkeypatch):
     commit = SimpleNamespace(
         hexsha="94d909ca8934d5f214bd2280ff9ec7a4093f6ea2",
         uploaded_artifacts_dir=None,
+        check_artifacts_dir=lambda: None,
         project=project,
         data={"qatools_config": config},
         repo_artifacts_dir=artifacts,
@@ -277,6 +347,7 @@ def batches_setup(tmp_path, monkeypatch):
     ci_commit = MagicMock()
     ci_commit.query.filter.return_value.one.return_value = commit
     monkeypatch.setattr(tuning, "CiCommit", ci_commit)
+    monkeypatch.setattr(tuning, "id_filter", MagicMock()) # tested on a database, integration_tests/test_commit_ids.py
     monkeypatch.setattr(tuning, "Project", MagicMock(get_or_create=MagicMock(return_value=project)))
     monkeypatch.setattr(tuning, "qaboard_data_shared_dir", tmp_path / "shared")
     # listing tests needs the developer role (tested in integration_tests/test_access.py)
@@ -324,6 +395,52 @@ def test_the_last_file_defining_a_batch_wins_like_for_qa_batch(dummy_app, batche
     data = list_tests(dummy_app, "both")
     assert data["definitions"] == [{"name": "both", "files": ["qa/tests/tests.yaml", "qa/tests/modes.yaml"], "sources": ["commit", "commit"]}]
     assert [t["input_path"] for t in data["tests"]] == ["a", "b"]
+
+
+def test_lists_the_tests_of_several_batches(dummy_app, batches_setup):
+    from backend.api.tuning import get_group
+    query = [("project", "group/repo"), ("commit", "94d909ca"), ("name[]", "ci"), ("name[]", "both")]
+    with dummy_app.test_request_context("/api/v1/tests/group", method="POST", query_string=query, json={"groups": []}):
+        data = get_group().get_json()
+    assert [t["input_path"] for t in data["tests"]] == ["a", "a", "b"]
+    assert [d["name"] for d in data["definitions"]] == ["ci", "both"]
+
+
+def test_lists_the_batches_people_can_run(dummy_app, batches_setup):
+    """The form shows the batches to choose from: the commit's, the shared and the private ones, and the aliases"""
+    from backend.api.tuning import list_batches
+    shared = batches_setup.tmp_path / "shared/group/repo"
+    shared.mkdir(parents=True)
+    (shared / "extra-batches.yml").write_text(
+        "lab: &lab {linux: /mnt/lab}\n.template: {inputs: [a]}\nhdr:\n  database: *lab\n  inputs: [x, y, z]\n  configs: [base, hdr]\n"
+        "aliases:\n  everything: [ci, nightly-all]\n  nightly-all: [hdr]\n"
+    )
+    with dummy_app.test_request_context("/api/v1/tests/batches", method="POST", query_string={"project": "group/repo", "commit": "94d909ca"}, json={"groups": ["extra-batches", "alice"]}):
+        data = list_batches().get_json()
+    batches = {b["name"]: b for b in data["batches"]}
+    # not the reused value, nor the template
+    assert list(batches) == ["ci", "broken", "both", "hdr", "everything", "nightly-all"]
+    assert batches["ci"] == {"name": "ci", "kind": "batch", "files": ["qa/tests/tests.yaml"], "sources": ["commit"], "inputs": 1}
+    assert batches["both"]["files"] == ["qa/tests/tests.yaml", "qa/tests/modes.yaml"] and batches["both"]["inputs"] == 2
+    assert batches["hdr"] == {"name": "hdr", "kind": "batch", "files": ["extra-batches.yml"], "sources": ["qaboard"], "inputs": 3, "configurations": 2}
+    assert batches["everything"] == {"name": "everything", "kind": "alias", "batches": ["ci", "hdr"]}
+    # the user's file doesn't exist yet: we don't create it, and it's not an error
+    assert [(f["path"], f["status"]) for f in data["files"]] == [("qa/tests/tests.yaml", "ok"), ("qa/tests/nightly.yaml", "missing"), ("qa/tests/modes.yaml", "ok"), ("extra-batches.yml", "ok")]
+    assert not (shared / "alice.yml").exists()
+    assert len(data["warnings"]) == 1 and "qa/tests/nightly.yaml" in data["warnings"][0]
+
+
+def test_gives_a_batch_definition_to_copy_it(dummy_app, batches_setup):
+    """Copied to another file, the batch runs the same: its file's defaults come with it, and the last file wins"""
+    from backend.api.tuning import list_batches
+    (batches_setup.artifacts / "qa/tests/modes.yaml").write_text("database: {linux: /mnt/modes}\nconfigs: [base]\nboth:\n  inputs: [a, b]\nown:\n  inputs: [a]\n  configs: [hdr]\n")
+    def definition(name):
+        with dummy_app.test_request_context("/api/v1/tests/batches", method="POST", query_string={"project": "group/repo", "commit": "94d909ca", "definition": name}, json={"groups": []}):
+            return list_batches().get_json()["definition"]
+    assert definition("both") == {"inputs": ["a", "b"], "database": {"linux": "/mnt/modes"}, "configs": ["base"]}
+    assert definition("own") == {"inputs": ["a"], "configs": ["hdr"], "database": {"linux": "/mnt/modes"}}
+    assert definition("ci") == {"inputs": ["a"]}
+    assert definition("nope") is None
 
 
 def test_says_when_a_batch_is_not_defined(dummy_app, batches_setup):
@@ -382,16 +499,42 @@ def test_patterns_and_the_commits_project_in_paths(dummy_app, batches_setup):
     assert data["warnings"] == []
 
 
+def test_batches_files_stay_in_the_commits_artifacts(dummy_app, batches_setup, monkeypatch):
+    # qaboard.yaml is its senders': its paths don't make the server read its other files
+    other = batches_setup.tmp_path / "shared" / "other" / "project"
+    other.mkdir(parents=True)
+    (other / "default.yml").write_text("their-batch:\n  inputs: [secret]\n")
+    batches_setup.config["inputs"]["batches"] = [str(other / "default.yml"), "../../../../../shared/other/project/*.yml"]
+    import backend.storage
+    for shared in (False, True):
+        monkeypatch.setattr(backend.storage, "shared_folders", lambda: shared)
+        data = list_tests(dummy_app, "ci")
+        assert "their-batch" not in str(data)
+        assert [f["status"] for f in data["files"] if f["source"] == "commit"] == ["invalid", "invalid"]
+
+
+def test_paths_in_qaboard_yaml_dont_read_the_servers_environment(dummy_app, batches_setup, monkeypatch):
+    monkeypatch.setenv("QABOARD_TEST_SECRET", "s3cr3t")
+    batches_setup.config["inputs"]["batches"] = ["$QABOARD_TEST_SECRET/a.yaml", "{project.__class__.__init__.__globals__[os].environ[QABOARD_TEST_SECRET]}.yaml"]
+    data = list_tests(dummy_app, "ci")
+    assert "s3cr3t" not in str(data)
+    assert data["files"][0]["path"] == "$QABOARD_TEST_SECRET/a.yaml"
+    assert "private attributes" in data["files"][1]["error"]
+
+
 def test_missing_inputs_from_qa_batch_logs():
     from backend.api.tuning import missing_inputs_from_logs
     logs = "\n".join([
         "Working	directory changed to: /mnt/qaboard/group/repo/94/d909ca8934d5f2",
         'WARNING: No inputs found for the batch "night/*.raw" under /stage/datasets',
         'WARNING: No inputs found matching "day" [[\'*.jpg\']] under "/stage/datasets/v2".',
+        'warning: "nigth" is not a batch defined in batches.yaml.',
+        '         Tried as the path of an input instead: no inputs found matching "nigth" under /stage/datasets',
     ])
     assert missing_inputs_from_logs(logs) == [
         {"input": "night/*.raw", "database": "/stage/datasets"},
         {"input": "day", "database": "/stage/datasets/v2"},
+        {"input": "nigth", "database": "/stage/datasets"},
     ]
 
 
@@ -453,6 +596,89 @@ def test_listing_with_the_projects_code_times_out(dummy_app, custom_iter_inputs,
     data, status = list_tests_response(dummy_app, "ci")
     assert status == 504
     assert "took more than" in data["error"]
+
+
+def test_collection_refs_of_batch_files():
+    from backend.api.tuning import collection_refs
+    batches = [
+        {"a": {"collections": [" night@2 ", {"name": "night@2", "configurations": [{"collections": 3}]}], "inputs": ["x.jpg"]},
+         "b": {"matrix": {}, "collections": "g/r:day", "inputs": [{"collection": "not/a@ref"}]},
+         "c": {"collections": [{"name": "hdr"}, {"configurations": []}, None, 3, {"name": ["x"]}]}},
+        None,
+    ]
+    # in `collections`, as a ref or under `name`; a mapping in `inputs` is an input, even named "collection"
+    assert collection_refs(batches) == ["night@2", "g/r:day", "hdr"]
+
+
+def test_listing_with_the_projects_code_resolves_collections_first(dummy_app, custom_iter_inputs, monkeypatch):
+    """`qa batch --list` started by the server has no token to ask it for collections: it gets them in a file"""
+    import json
+    import subprocess
+    import backend.api.tuning as tuning
+    import backend.api.collections as collections_api
+    from qaboard.input_collections import Collection, CollectionError, CollectionInput, CollectionNotFound, resolver_from_file, RESOLVED_COLLECTIONS_ENV
+    (custom_iter_inputs.artifacts / "qa/tests/tests.yaml").write_text("ci:\n  collections:\n    - night@2\n    - typo\n    - name: group:night@2\n      configurations: [x]\n    - other/secret:night@1\n")
+    asked = []
+    def in_process_resolver(project_id):
+        def resolve(ref, project=None):
+            asked.append((project_id, ref))
+            if ref == 'typo':
+                raise CollectionNotFound("No collection named typo in group/repo.", ref=ref, project=project_id, status=404)
+            return Collection(ref=ref, project='group', name='night', version=2, id=7, inputs=[CollectionInput(1, '/db', 'a')])
+        return resolve
+    monkeypatch.setattr(collections_api, "in_process_resolver", in_process_resolver)
+    seen = {}
+    def qa_batch_list(cmd, cwd, timeout, env=None):
+        path = env[RESOLVED_COLLECTIONS_ENV]
+        seen['path'] = path
+        resolve = resolver_from_file(path)
+        night = resolve('night@2', 'group/repo')
+        seen['night'] = (night.name, night.version, night.project, [(i.database, i.path) for i in night])
+        with pytest.raises(CollectionNotFound, match='No collection named typo'):
+            resolve('typo')
+        # the commit's code reads the file: never another project's collections, even if the viewer reads them
+        with pytest.raises(CollectionError, match='can only use its collections and its parent projects'):
+            resolve('other/secret:night@1')
+        runs = [{"rel_input_path": i.path, "configurations": []} for i in night.inputs]
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(runs), "")
+    monkeypatch.setattr(tuning, "run_with_timeout", qa_batch_list)
+    data, status = list_tests_response(dummy_app, "ci")
+    assert status == 200 and data["tests"] == [{"input_path": "a", "configurations": []}]
+    assert asked == [("group/repo", "night@2"), ("group/repo", "typo"), ("group/repo", "group:night@2")]
+    assert seen['night'] == ('night', 2, 'group', [('/db', 'a')])
+    # removed once listed
+    assert not Path(seen['path']).exists()
+
+
+def test_listing_with_the_projects_code_without_collections(dummy_app, custom_iter_inputs, monkeypatch):
+    import subprocess
+    import backend.api.tuning as tuning
+    envs = []
+    def qa_batch_list(cmd, cwd, timeout, env=None):
+        envs.append(env)
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+    monkeypatch.setattr(tuning, "run_with_timeout", qa_batch_list)
+    data, status = list_tests_response(dummy_app, "ci")
+    from qaboard.input_collections import RESOLVED_COLLECTIONS_ENV
+    # the environment without the server's secrets, and without a collections file
+    assert status == 200 and len(envs) == 1 and RESOLVED_COLLECTIONS_ENV not in envs[0]
+
+
+def test_listing_with_the_projects_code_an_unknown_batch(dummy_app, custom_iter_inputs, monkeypatch):
+    """`qa batch` fails: we explain why, like when we list the tests ourselves"""
+    import subprocess
+    import backend.api.tuning as tuning
+    stderr = ('error: "nightly" is not a batch defined in qa/tests/tests.yaml.\n'
+              '       Tried as the path of an input instead: no inputs found matching "nightly" by your entrypoint\'s `iter_inputs` under /stage/datasets\n')
+    monkeypatch.setattr(tuning, "run_with_timeout", lambda cmd, cwd, timeout, env=None: subprocess.CompletedProcess(cmd, 1, "", stderr))
+    data, status = list_tests_response(dummy_app, "nightly")
+    assert status == 200 and data["tests"] == []
+    assert any("`nightly` is not defined in the batch files" in w for w in data["warnings"])
+    assert any("`nightly` under `/stage/datasets`" in w for w in data["warnings"])
+    # other errors are still errors
+    monkeypatch.setattr(tuning, "run_with_timeout", lambda cmd, cwd, timeout, env=None: subprocess.CompletedProcess(cmd, 1, "", "error: Boom\n"))
+    data, status = list_tests_response(dummy_app, "nightly")
+    assert status == 500 and "Boom" in data["error"]
 
 
 @pytest.mark.parametrize("runner", [None, "lsf", "kubernetes"])
@@ -708,6 +934,7 @@ def lookup(monkeypatch, hexshas, exact=None):
     ci_commit.query.filter.return_value.first.return_value = SimpleNamespace(hexsha=exact) if exact else None
     ci_commit.query.filter.return_value.order_by.return_value.limit.return_value.all.return_value = [SimpleNamespace(hexsha=h) for h in hexshas]
     monkeypatch.setattr(tuning, "CiCommit", ci_commit)
+    monkeypatch.setattr(tuning, "id_filter", MagicMock()) # tested on a database, integration_tests/test_commit_ids.py
     return tuning.lookup_commit("group/repo", "abc")
 
 
@@ -725,8 +952,11 @@ def test_batches_are_refused_when_the_server_starts_none(tmp_path, monkeypatch, 
         monkeypatch.setenv("QABOARD_TUNING_RUNNER", runner)
     commit = make_commit(tmp_path, {"project": {"name": "repo"}, "inputs": {"batches": "sub/batches.yaml"}}, batches={"night": {"inputs": ["a"]}})
     with dummy_app.test_request_context():
-        errors = tuning.check_tuning_request(commit, {"batch_label": "x", "selected_group": "night"})["errors"]
+        check = tuning.check_tuning_request(commit, {"batch_label": "x", "selected_group": "night"})
+    errors = check["errors"]
     assert len(errors) == 1 and message in errors[0]
+    # the web app says it in its own words, before people fill the form
+    assert check["runner_problems"] == errors
     assert "`qa batch`" in errors[0] and "it still works" in errors[0] and "/docs/backend-admin/runners" in errors[0]
     # starting it is refused before anything is restored or written
     import flask
@@ -747,7 +977,8 @@ def test_batches_start_with_a_server_runner(tmp_path, monkeypatch, runner):
     import backend.api.tuning as tuning
     monkeypatch.setenv("QABOARD_TUNING_RUNNER", runner)
     commit = make_commit(tmp_path, {"project": {"name": "repo"}, "inputs": {"batches": "sub/batches.yaml"}}, batches={"night": {"inputs": ["a"]}})
-    assert tuning.check_tuning_request(commit, {"batch_label": "x", "selected_group": "night"})["errors"] == []
+    check = tuning.check_tuning_request(commit, {"batch_label": "x", "selected_group": "night"})
+    assert check["errors"] == [] and check["runner_problems"] == []
 
 
 def test_unknown_or_ambiguous_commits(monkeypatch):

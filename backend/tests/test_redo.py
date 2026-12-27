@@ -64,6 +64,9 @@ def test_run_spec():
     "job_options": {"type": "dask", "concurrency": 3},
   }
   assert redo.run_spec(make_output(data={}))["job_options"] == {}
+  # runs of a collection's inputs are redone as such
+  spec = redo.run_spec(make_output(data={"collection": "night@2", "collection_version": 2, "collection_id": 7, "batch": "b"}))
+  assert (spec["collection"], spec["collection_version"], spec["collection_id"]) == ("night@2", 2, 7)
 
 
 FAKE_QA = """#!/bin/bash
@@ -91,7 +94,7 @@ def setup(tmp_path, monkeypatch):
   artifacts_dir.mkdir()
   (artifacts_dir / ".envrc").write_text(f'export PATH="{bin_dir}:$PATH"\n')
   outputs_dir = tmp_path / "outputs" / "ci" / "project" / "abcdef"
-  ci_commit = SimpleNamespace(project_id="project", hexsha="abcdef", uploaded_artifacts_dir=None, outputs_dir=outputs_dir, artifacts_dir=artifacts_dir, ensure_artifacts=MagicMock(return_value=None))
+  ci_commit = SimpleNamespace(project_id="project", hexsha="abcdef", check_artifacts_dir=lambda: None, uploaded_artifacts_dir=None, outputs_dir=outputs_dir, artifacts_dir=artifacts_dir, ensure_artifacts=MagicMock(return_value=None))
   batch = SimpleNamespace(id=1, events=events, label="my label", batch_dir=outputs_dir / "output" / "my-label", data={"commands": {"x": {}}}, ci_commit=ci_commit)
   calls = tmp_path / "calls.txt"
 
@@ -103,10 +106,16 @@ def setup(tmp_path, monkeypatch):
   return fake_qa
 
 
-def test_redo_outputs(setup, tmp_path):
+def test_redo_outputs(setup, tmp_path, monkeypatch):
   batch, calls = setup()
   outputs = [make_output("images/a.jpg"), make_output("images/b.jpg", data={})]
+  minted = []
+  monkeypatch.setattr(redo.tokens, "mint_for_batch", lambda *args, **kwargs: minted.append(kwargs))
   submission = redo.redo_outputs(batch, outputs, {"user_name": "arthurf"})
+  # its token only changes these runs, saved where we said (tokens.run_allowed, output_dir_allowed)
+  [kwargs] = minted
+  assert kwargs["runs"] == [o.id for o in outputs] and kwargs["until_stopped"]
+  assert kwargs["outputs_dir"] == tmp_path / "outputs" / "arthurf" / "project" / "abcdef"
 
   assert submission["status"] == "done", redo.log_tail(submission)
   assert submission["exit_code"] == 0
@@ -227,6 +236,11 @@ def test_redo_warns_about_runs_that_ran_local_changes(setup, dummy_app):
   with dummy_app.test_request_context():
     response = redo.redo_response(batch, [local, make_output("images/b.jpg")], {"user_name": "arthurf"})
   assert response.get_json()["warning"].startswith("1 of these 2 runs ran local changes")
+  # `dirty` is about the run's repository only
+  local.data["local_changes"] = {"dirty": False, "submodules": ["libs/a"]}
+  with dummy_app.test_request_context():
+    response = redo.redo_response(batch, [local], {"user_name": "arthurf"})
+  assert response.get_json()["warning"].startswith("This run ran local changes")
   with dummy_app.test_request_context():
     response = redo.redo_response(batch, [make_output()], {"user_name": "arthurf"})
   assert response.get_json()["warning"] is None

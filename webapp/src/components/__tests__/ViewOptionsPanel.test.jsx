@@ -1,9 +1,13 @@
 // The view options of the commit page: the dynamic options shared by the output cards, and the panel docked on the right
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
+import { renderWithProviders as render } from '../../test-utils';
 
 import ViewOptionsPanel from '../ViewOptionsPanel';
-import { useSidePanelExpanded } from '../SidePanel';
+import { rail_width, useSidePanelExpanded } from '../SidePanel';
+import { RunsLayoutContext } from '../../layouts/layout';
+import { usePrefsStore } from '../../stores/prefs';
 import { configureOption } from '../../utils/dynamicOptions';
+import { narrow_window_query, phone_window_query } from '../../narrowWindow';
 
 // The panel starts collapsed on narrow screens like jsdom's: most tests look at its content
 const window_width = window.innerWidth;
@@ -36,16 +40,10 @@ const panel_props = (controls, props = {}) => ({
   controls: { show: {}, dynamic_options: {}, dynamic_options_sync: {}, ...controls },
   visualizations: [{ name: 'Out', path: ':frame/out.png' }],
   controls_extra: [],
-  selected_views: ['output-list'],
+  selected_views: ['visualizations'],
   new_batch: { used_metrics: [] },
-  available_metrics: {},
-  sort_by: "id",
-  sort_order: -1,
   onToggle: () => () => {},
   onToggleShow: () => () => {},
-  onUpdate: () => () => {},
-  has_tuning: false,
-  tuned_params: [],
   dynamic_options: { frame, camera },
   ...props,
 });
@@ -64,6 +62,42 @@ test("until users pick a value, options say that each run shows its own default"
   expect(screen.queryByRole('button', { name: 'Reset Frame' })).not.toBeInTheDocument();
   fireEvent.change(frame_select, { target: { value: '2' } });
   expect(onUpdateDynamicOption).toHaveBeenCalledWith('frame', '2');
+});
+
+describe("an option shows with the visualizations that use it", () => {
+  const visualizations = [{ name: 'Out', path: ':frame/out.png' }, { name: 'Histogram', path: 'histogram.png' }];
+  const outputs_with = view => ({ 1: { id: 1, configurations: [{ view }] }, 2: { id: 2, configurations: [{ view }] } });
+  const shows_frame = () => screen.queryByRole('combobox', { name: 'Frame' }) !== null;
+  const props = { visualizations, dynamic_options: { frame } };
+
+  test("not when they're hidden, and it comes back with its value", () => {
+    const { unmount } = panel({ show: { Out: false }, dynamic_options: { frame: ['2'] } }, props);
+    expect(shows_frame()).toBe(false);
+    expect(screen.queryByText('Files to show')).not.toBeInTheDocument();
+    unmount();
+    panel({ show: { Out: true }, dynamic_options: { frame: ['2'] } }, props);
+    expect(screen.getByRole('combobox', { name: 'Frame' })).toHaveValue('2');
+  });
+
+  test("not when no run shows them, as their own view says", () => {
+    const new_batch = { used_metrics: [], outputs: outputs_with({ show: ['Histogram'] }) };
+    const { unmount } = panel({}, { ...props, new_batch });
+    expect(shows_frame()).toBe(false);
+    unmount();
+    // without the runs' own views, they show it
+    panel({ run_views: false }, { ...props, new_batch });
+    expect(shows_frame()).toBe(true);
+  });
+
+  test("when a run asks for one that the others hide", () => {
+    const hidden = [{ ...visualizations[0], default_hidden: true }, visualizations[1]];
+    const outputs = { ...outputs_with({ show: ['Out'] }), 3: { id: 3, configurations: [] } };
+    const { unmount } = panel({}, { ...props, visualizations: hidden, new_batch: { used_metrics: [], outputs } });
+    expect(shows_frame()).toBe(true);
+    unmount();
+    panel({}, { ...props, visualizations: hidden, new_batch: { used_metrics: [], outputs: { 3: outputs[3] } } });
+    expect(shows_frame()).toBe(false);
+  });
 });
 
 test('a picked value can be reset to the default', () => {
@@ -99,12 +133,75 @@ test('says when the batch has no runs, without visualization toggles', () => {
   expect(screen.queryByRole('button', { name: 'Visualizations' })).not.toBeInTheDocument();
 });
 
+describe("hiding the Metrics table's reference", () => {
+  const props = { selected_views: ['metrics-table'], new_batch: { used_metrics: new Set(['loss']), metrics_with_refs: new Set(['loss']), outputs: { 1: { id: 1 } } } };
+  // the last section starts folded
+  const hide_switch = () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Display' }));
+    return screen.queryByRole('checkbox', { name: 'Hide the reference' });
+  };
+
+  test('is a display option of the table, in the controls that links keep', () => {
+    const onUpdateControls = vi.fn();
+    const { unmount } = panel({}, { ...props, onUpdateControls });
+    const hide = hide_switch();
+    expect(hide).not.toBeChecked();
+    fireEvent.click(hide);
+    expect(onUpdateControls).toHaveBeenCalledWith({ hide_reference: true });
+    unmount();
+    panel({ hide_reference: true }, { ...props, onUpdateControls });
+    fireEvent.click(hide_switch());
+    expect(onUpdateControls).toHaveBeenLastCalledWith({ hide_reference: undefined });
+  });
+
+  test("isn't offered in other views, or without a reference to hide", () => {
+    const { unmount } = panel({}, { ...props, selected_views: ['metrics-diff'] });
+    expect(hide_switch()).toBeNull();
+    unmount();
+    panel({}, { ...props, new_batch: { ...props.new_batch, metrics_with_refs: new Set() } });
+    expect(hide_switch()).toBeNull();
+  });
+});
+
 test('sections tell whether they are expanded', () => {
   panel({});
-  const sorting = screen.getByRole('button', { name: 'Sort runs' });
-  expect(sorting).toHaveAttribute('aria-expanded', 'true');
-  fireEvent.click(sorting);
-  expect(sorting).toHaveAttribute('aria-expanded', 'false');
+  const section = screen.getByRole('button', { name: 'Files to show' });
+  expect(section).toHaveAttribute('aria-expanded', 'true');
+  fireEvent.click(section);
+  expect(section).toHaveAttribute('aria-expanded', 'false');
+});
+
+test("images are compared from above them, not from the panel: it has their contact sheet, and no cards' density", () => {
+  panel({ image_mode: 'wipe' });
+  expect(screen.getByRole('checkbox', { name: /Images as a contact sheet/ })).toBeInTheDocument();
+  expect(screen.queryByRole('combobox', { name: 'Compare images' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('radiogroup', { name: 'Run cards density' })).not.toBeInTheDocument();
+});
+
+test('the contact sheet is the Sheet layout; tiles and rows, which show covers, have no switch for it', () => {
+  const { unmount } = panel({});
+  fireEvent.click(screen.getByRole('checkbox', { name: /Images as a contact sheet/ }));
+  expect(usePrefsStore.getState().runsLayout).toBe('sheet');
+  expect(screen.getByRole('checkbox', { name: /Images as a contact sheet/ })).toBeChecked();
+  fireEvent.click(screen.getByRole('checkbox', { name: /Images as a contact sheet/ }));
+  expect(usePrefsStore.getState().runsLayout).toBe('cards');
+  unmount();
+  render(<RunsLayoutContext value="tiles"><Panel {...panel_props({})} /></RunsLayoutContext>);
+  expect(screen.queryByRole('checkbox', { name: /Images as a contact sheet/ })).not.toBeInTheDocument();
+});
+
+test("plots: on the same axes or side by side, for all those of the project", () => {
+  const { unmount } = panel({}, { project: 'group/repo' });
+  expect(screen.queryByRole('radiogroup', { name: 'Plots: overlay or side by side' })).not.toBeInTheDocument();
+  unmount();
+  usePrefsStore.getState().setPlotView('group/repo', 'Loss', 'overlay');
+  panel({}, { project: 'group/repo', visualizations: [{ name: 'Loss', path: 'loss.plotly.json' }] });
+  expect(screen.getByRole('radio', { name: 'Auto' })).toBeChecked();
+  fireEvent.click(screen.getByRole('radio', { name: 'Side by side' }));
+  // it replaces the choices made plot by plot
+  expect(usePrefsStore.getState().plotViews).toEqual({ 'group/repo': { '*': 'side-by-side' } });
+  fireEvent.click(screen.getByRole('radio', { name: 'Auto' }));
+  expect(usePrefsStore.getState().plotViews).toEqual({ 'group/repo': {} });
 });
 
 test('options chosen per run are set in each run card', () => {
@@ -116,50 +213,6 @@ test('options chosen per run are set in each run card', () => {
   expect(frame_per_run).toBeChecked();
   fireEvent.click(frame_per_run);
   expect(onToggleDynamicOptionSync).toHaveBeenCalledWith('frame');
-});
-
-test('the sorting shows the default, e.g. the main metric, before users choose', () => {
-  panel({}, {
-    sort_by: undefined,
-    default_sort_by: 'psnr',
-    new_batch: { used_metrics: new Set(['psnr']) },
-    available_metrics: { psnr: { key: 'psnr', label: 'PSNR' } },
-  });
-  expect(screen.getByRole('combobox', { name: 'Sort runs by' })).toHaveValue('psnr');
-  expect(screen.getByRole('option', { name: 'PSNR (default)' })).toBeInTheDocument();
-  expect(screen.getByRole('combobox', { name: 'Sort order' })).toHaveDisplayValue('Highest first');
-});
-
-
-test('runs can be sorted by how much a metric changed vs their reference run, largest change first', () => {
-  panel({}, {
-    sort_by: 'change:psnr',
-    sort_order: undefined,
-    new_batch: { used_metrics: new Set(['psnr', 'time']), metrics_with_refs: new Set(['psnr']) },
-    available_metrics: { psnr: { key: 'psnr', label: 'PSNR' }, time: { key: 'time', label: 'Time' } },
-  });
-  expect(screen.getByRole('combobox', { name: 'Sort runs by' })).toHaveValue('change:psnr');
-  // only the metrics the reference runs have
-  expect(screen.getByRole('option', { name: 'Change of PSNR' })).toBeInTheDocument();
-  expect(screen.queryByRole('option', { name: 'Change of Time' })).toBeNull();
-  expect(screen.getByRole('combobox', { name: 'Sort order' })).toHaveDisplayValue('Largest change first');
-});
-
-test('runs can be sorted by batch when they come from several, names A to Z by default', () => {
-  const outputs = { 1: { data: { batch: 'night' } }, 2: { data: { batch: 'day' } } };
-  const { unmount } = panel({}, { sort_by: undefined, sort_order: undefined, default_sort_by: 'data.batch', new_batch: { used_metrics: [], outputs } });
-  expect(screen.getByRole('combobox', { name: 'Sort runs by' })).toHaveValue('data.batch');
-  expect(screen.getByRole('option', { name: 'Batch (default)' })).toBeInTheDocument();
-  expect(screen.getByRole('option', { name: 'Status' })).toBeInTheDocument();
-  expect(screen.getByRole('option', { name: 'Configuration' })).toBeInTheDocument();
-  // all the runs have the same database
-  expect(screen.queryByRole('option', { name: 'Database' })).toBeNull();
-  expect(screen.getByRole('combobox', { name: 'Sort order' })).toHaveDisplayValue('A to Z');
-  unmount();
-  // with one batch, sorting by it would do nothing
-  panel({}, { sort_by: undefined, new_batch: { used_metrics: [], outputs: { 1: { data: { batch: 'night' } } } } });
-  expect(screen.queryByRole('option', { name: /^Batch/ })).toBeNull();
-  expect(screen.getByRole('option', { name: 'Name (default)' })).toBeInTheDocument();
 });
 
 
@@ -179,7 +232,7 @@ describe('the docked panel', () => {
     resize(1440);
     panel({});
     expect(screen.getByRole('button', { name: 'Show the view options' })).toBeInTheDocument();
-    expect(space()).toBe('40px');
+    expect(space()).toBe(`${rail_width}px`);
   });
 
   test('o shows or hides it, unless typing', () => {
@@ -206,8 +259,7 @@ describe('the docked panel', () => {
     const files = screen.getByRole('button', { name: "Files to show: Frame 2, Camera each run's first (changed)" });
     // a dot on the sections that differ from the defaults
     expect(screen.getByTestId('changed-dynamic_options')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Sort runs: Run id, newest first (changed)' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Visualizations: 1 of 1 shown' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Visuals (Visualizations): 1 of 1 shown' })).toBeInTheDocument();
     expect(screen.queryByTestId('changed-visualizations')).not.toBeInTheDocument();
     fireEvent.click(files);
     const section = screen.getByRole('button', { name: 'Files to show' });
@@ -215,11 +267,10 @@ describe('the docked panel', () => {
     expect(section).toHaveFocus();
   });
 
-  test('counts what differs from the defaults, and Reset leaves the sorting', () => {
+  test('counts what differs from the defaults, and resets it', () => {
     const onResetControls = vi.fn();
     panel({ dynamic_options: { frame: ['2'] } }, { has_changes: true, onResetControls });
-    // Frame, and sorting by run id
-    expect(screen.getByLabelText('2 changed from the defaults')).toBeInTheDocument();
+    expect(screen.getByLabelText('1 changed from the defaults')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Reset' }));
     expect(onResetControls).toHaveBeenCalled();
   });
@@ -261,17 +312,17 @@ describe('the docked panel', () => {
   test('covers narrow content areas instead of narrowing them, and Esc closes it then', () => {
     resize(1100);
     panel({});
-    expect(space()).toBe('40px');
+    expect(space()).toBe(`${rail_width}px`);
     fireEvent.keyDown(document.body, { key: 'Escape' });
     expect(screen.getByRole('button', { name: 'Show the view options' })).toBeInTheDocument();
   });
 
-  test('brings the files to show into view when asked, e.g. after a run card links its option again', () => {
+  test('brings a section into view when asked', () => {
     resize(1920);
     const { rerender } = panel({});
     fireEvent.click(screen.getByRole('button', { name: 'Files to show' }));
     expect(screen.getByRole('button', { name: 'Files to show' })).toHaveAttribute('aria-expanded', 'false');
-    rerender(<Panel {...panel_props({}, { revealFiles: 1 })} />);
+    rerender(<Panel {...panel_props({}, { revealSection: { id: 'dynamic_options' } })} />);
     const section = screen.getByRole('button', { name: 'Files to show' });
     expect(section).toHaveAttribute('aria-expanded', 'true');
     expect(section).toHaveFocus();
@@ -287,7 +338,7 @@ describe('the docked panel', () => {
 
 test("the output files' options are in the panel, and open there from the output files view", () => {
   const onToggleFileOption = vi.fn(() => () => {});
-  const props = panel_props({}, { selected_views: ['bit-accuracy'], new_batch: { used_metrics: [], outputs: { 1: {} } }, onToggleFileOption });
+  const props = panel_props({}, { selected_views: ['output-files'], new_batch: { used_metrics: [], outputs: { 1: {} } }, onToggleFileOption });
   const { rerender } = render(<Panel {...props} file_options={{ show_all_files: false, expand_all: true }} />);
   expect(screen.getByText('Output files')).toBeInTheDocument();
   expect(screen.getByRole('checkbox', { name: /Expand all folders/ })).toBeChecked();
@@ -324,7 +375,108 @@ test("when runs ask for their own view, a switch turns it off, and visualization
   expect(screen.queryByText('1 run')).not.toBeInTheDocument();
 });
 
+test("what the app shows by itself for runs started from code is listed first, so that people can hide it", () => {
+  const onToggleShow = vi.fn(() => () => {});
+  const outputs = { 1: { id: 1, data: { sdk: {} } } };
+  const props = { new_batch: { used_metrics: [], outputs }, dynamic_options: {}, onToggleShow, automatic_views: ['Logged series', 'Logged media'] };
+  const { unmount } = panel({}, props);
+  const switches = screen.getAllByRole('checkbox').map(element => element.closest('label').textContent);
+  expect(switches.slice(0, 3)).toEqual(['Logged serieslogged', 'Logged medialogged', 'Out']);
+  expect(screen.getByRole('checkbox', { name: /Logged series/ })).toBeChecked();
+  expect(screen.getByText('3 of 3 shown')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('checkbox', { name: /Logged series/ }));
+  expect(onToggleShow).toHaveBeenCalledWith('Logged series');
+  unmount();
+
+  panel({ show: { 'Logged series': false } }, props);
+  expect(screen.getByRole('checkbox', { name: /Logged series/ })).not.toBeChecked();
+  expect(screen.getByText('2 of 3 shown')).toBeInTheDocument();
+});
+
 test("without runs that ask for their own view, there is no switch for it", () => {
   panel({}, { new_batch: { used_metrics: [], outputs: { 1: { id: 1, configurations: ['base', { roi: [{ x: 0, y: 0, w: 1, h: 1 }] }] } } } });
   expect(screen.queryByText(/Each test's own view/)).not.toBeInTheDocument();
+});
+
+describe('adding a visualization', () => {
+  const runs = { 1: { id: 1, output_dir_url: '/s/out/1' }, 2: { id: 2, output_dir_url: '/s/out/2' } };
+  const new_batch = { used_metrics: [], outputs: runs, filtered: { outputs: ['1', '2'] } };
+  const with_files = (props = {}) => {
+    const onUpdateControls = vi.fn();
+    const result = panel({}, { new_batch, onUpdateControls, ...props });
+    act(() => {
+      result.queryClient.setQueryData(['manifest', '/s/out/1/manifest.outputs.json'], { '000/depth.png': {}, '001/depth.png': {}, 'log.txt': {} });
+      result.queryClient.setQueryData(['manifest', '/s/out/2/manifest.outputs.json'], { '000/depth.png': {} });
+    });
+    return onUpdateControls;
+  };
+
+  test('typed: previews what the path shows in the runs, then adds it', async () => {
+    const onUpdateControls = with_files();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Path of the files to show' }), { target: { value: ':frame/depth.png' } });
+    expect(await screen.findByText(/Shows 2 files in 2 of the 2 runs checked/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+    expect(onUpdateControls).toHaveBeenCalledWith({ added: [{ name: 'Depth', path: ':frame/depth.png', added: true }] });
+  });
+
+  test('suggested from the runs files', async () => {
+    const onUpdateControls = with_files();
+    fireEvent.click(await screen.findByRole('button', { name: 'Add :frame/depth.png' }));
+    expect(onUpdateControls).toHaveBeenCalledWith({ added: [{ name: 'Depth', path: ':frame/depth.png', added: true }] });
+  });
+
+  test('added ones can be removed, and copied for qaboard.yaml', () => {
+    const added = [{ name: 'Depth', path: ':frame/depth.png', added: true }];
+    const onUpdateControls = with_files({
+      controls: { show: {}, dynamic_options: {}, dynamic_options_sync: {}, added },
+      visualizations: [{ name: 'Out', path: ':frame/out.png' }, ...added],
+    });
+    expect(screen.getByRole('button', { name: 'Copy for qaboard.yaml' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Depth' }));
+    expect(onUpdateControls).toHaveBeenCalledWith({ added: undefined });
+  });
+});
+
+test("the options of what the app shows by itself are listed, e.g. the frames of a run's images", () => {
+  const step = configureOption({ name: 'frame', views: ['Frame'], paths: ['results/frame_:frame.png'] }, ['1', '2', '3']);
+  const props = { visualizations: [], dynamic_options: { frame: step }, automatic_views: ['Frame'] };
+  const { unmount } = panel({}, props);
+  expect(screen.getByRole('slider', { name: 'Frame' })).toBeInTheDocument();
+  unmount();
+  // hidden, its options are too
+  panel({ show: { Frame: false } }, props);
+  expect(screen.queryByRole('slider', { name: 'Frame' })).not.toBeInTheDocument();
+});
+
+// Phones: no rail, a floating button opens the panel as a sheet from the bottom, over the page
+describe('on phones', () => {
+  let matchMedia;
+  beforeEach(() => {
+    matchMedia = window.matchMedia;
+    window.matchMedia = query => ({ matches: query === phone_window_query || query === narrow_window_query, media: query, addEventListener: () => {}, removeEventListener: () => {} });
+    resize(390);
+  });
+  afterEach(() => { window.matchMedia = matchMedia; });
+  const style = name => content_area.style.getPropertyValue(name);
+
+  test('a floating button opens the options in a sheet, which a tap outside closes; the results keep the width', () => {
+    // opened on a wider screen, it still starts closed
+    panel({ dynamic_options: { frame: ['2'] } });
+    expect(style('--qa-side-panel-space')).toBe('0px');
+    // room at the bottom for the button
+    expect(style('--qa-side-panel-bottom-space')).toBe('72px');
+    expect(screen.queryByText('Files to show')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Show the view options \(\d+ changed from the defaults\)$/ }));
+    expect(screen.getByText('Files to show')).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: 'View options' })).toHaveAttribute('data-sheet');
+    expect(screen.queryByRole('separator', { name: 'Resize the view options' })).not.toBeInTheDocument();
+    // not remembered: it covers the page
+    expect(localStorage.getItem('controls-panel-expanded')).toBe('true');
+    fireEvent.click(document.querySelector('[data-sheet]').previousElementSibling);
+    expect(screen.queryByText('Files to show')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Show the view options/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Close the view options' }));
+    expect(screen.getByRole('button', { name: /^Show the view options/ })).toBeInTheDocument();
+    expect(localStorage.getItem('controls-panel-expanded')).toBe('true');
+  });
 });

@@ -21,12 +21,18 @@ The CI job is expected to build and call `qa save-artifacts`, which tells QA-Boa
 Without `recreate_artifacts`, QA-Board can only restore the files from the source code (`git checkout && qa save-artifacts`),
 not build outputs like binaries.
 """
+import logging
 import re
 import datetime
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlparse
 
 import requests
+
+from . import outbound, server_actions
+from .server_actions import require
+
+logger = logging.getLogger(__name__)
 
 
 KINDS = ('gitlabCI', 'jenkins', 'webhook')
@@ -151,6 +157,24 @@ def in_progress(recreation: Optional[Dict], now=None) -> bool:
     return False
 
 
+def action_of(settings) -> str:
+  """The server action (server_actions.py) that recreating the artifacts with these settings needs"""
+  if isinstance(settings, dict) and 'gitlabCI' not in settings and 'jenkins' not in settings and 'webhook' in settings:
+    return 'webhooks'
+  return 'ci_jobs'
+
+
+def refused(settings) -> Optional[Dict]:
+  """
+  What restoring a commit's artifacts answers when the admins turned off the action it needs (with these
+  `recreate_artifacts` settings, or from the source code without any), else None
+  """
+  action = action_of(settings) if settings else 'restore_artifacts'
+  if server_actions.enabled(action):
+    return None
+  return {"status": "failed", "message": server_actions.message(action), "reason": server_actions.REASON, "action": action}
+
+
 def trigger(settings: Dict, ci_commit, user: Optional[Dict] = None) -> Dict:
   """
   Asks the CI to recreate the artifacts. Returns what we remember in CiCommit.data.artifacts_recreation:
@@ -168,15 +192,17 @@ def trigger(settings: Dict, ci_commit, user: Optional[Dict] = None) -> Dict:
     elif 'jenkins' in settings:
       web_url = _trigger_jenkins(fill(settings['jenkins'], variables), ci_commit)
     else:
-      web_url = _trigger_webhook(fill(settings['webhook'], variables))
+      web_url = _trigger_webhook(fill(settings['webhook'], variables), ci_commit)
   except Exception as e:
-    print(f"[recreate-artifacts] {ci_commit}: {e}")
+    # not the message: a webhook's URL can have a token
+    logger.warning("Could not recreate the artifacts of %s: %s", ci_commit, type(e).__name__)
     return {**recreation, "status": "failed", "error": str(e)}
   return {**recreation, "status": "triggered", "web_url": web_url}
 
 
 def _trigger_gitlab(spec, ci_commit) -> Optional[str]:
   from .api.integrations import api_host, gitlab_job_named
+  require('ci_jobs')
   git_data = ci_commit.project.data.get('git', {}) or {}
   # api_host only returns hosts configured on the server (QABOARD_GIT_HOSTS): tokens never go anywhere else
   gitlab_host = spec.get('gitlab_host') or git_data.get('host') or ('/'.join(git_data['web_url'].split('/')[:3]) if git_data.get('web_url') else None)
@@ -195,6 +221,7 @@ def _trigger_gitlab(spec, ci_commit) -> Optional[str]:
 
 def _trigger_jenkins(spec, ci_commit) -> Optional[str]:
   from .api.integrations import trigger_jenkins_build
+  require('ci_jobs')
   # the job of the project's qaboard.yaml
   response = trigger_jenkins_build({"cause": f"QA-Board: recreate the artifacts of {ci_commit.hexsha[:8]}", **spec}, declared=True)
   response, status = response if isinstance(response, tuple) else (response, 200)
@@ -204,14 +231,35 @@ def _trigger_jenkins(spec, ci_commit) -> Optional[str]:
   return data.get('web_url') or data.get('url')
 
 
-def _trigger_webhook(spec) -> Optional[str]:
+def _trigger_webhook(spec, ci_commit) -> Optional[str]:
+  require('webhooks')
+  from . import limits
+  from .api.integrations import admin_webhook_hosts, is_webhook_allowed, recreation_allowed_hosts, WEBHOOKS_SENT_PER_MINUTE
   method = str(spec.get('method', 'POST')).upper()
   kwargs = {k: spec[k] for k in ('params', 'json', 'data', 'headers') if k in spec}
   if 'auth' in spec:
     kwargs['auth'] = (spec['auth']['username'], spec['auth']['password'])
-  # no redirects: the server would follow them to any address
-  r = requests.request(method, spec['url'], timeout=60, allow_redirects=False, **kwargs)
-  r.raise_for_status()
+  # anyone who sends results writes a commit's qaboard.yaml
+  host = urlparse(spec['url']).hostname
+  if not is_webhook_allowed(spec['url'], recreation_allowed_hosts(ci_commit.project)):
+    raise ValueError(f"QA-Board's server doesn't call {host}: it only calls the hosts in the `recreate_artifacts` and `integrations` of the "
+                     "project's qaboard.yaml, on its reference branch.")
+  if limits.count('webhooks_sent', f"project:{ci_commit.project.id}", per='minute') > WEBHOOKS_SENT_PER_MINUTE:
+    raise ValueError(f"Too many requests: this server sends at most {WEBHOOKS_SENT_PER_MINUTE} webhooks per minute. Try again in a minute.")
+  # only to addresses projects' requests reach (backend/outbound.py). No redirects: the server would follow them anywhere
+  checks = outbound.policy(admin_webhook_hosts())
+  if refusal := outbound.check_url(spec['url'], checks):
+    raise ValueError(refusal)
+  with outbound.session(checks) as session:
+    try:
+      r = session.request(method, spec['url'], timeout=60, allow_redirects=False, **kwargs)
+    except requests.RequestException as e:
+      if refusal := outbound.refusal_of(e):
+        raise ValueError(refusal) from None
+      # not the exception's text: it has the URL, that can have a token
+      raise ValueError(f"Could not reach {host}: {type(e).__name__}") from None
+  if r.status_code >= 400:
+    raise ValueError(f"{host} answered {r.status_code}")
   try:
     body = r.json()
     web_url = body.get('web_url') or body.get('url') if isinstance(body, dict) else None

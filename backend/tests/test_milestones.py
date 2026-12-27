@@ -17,7 +17,7 @@ SHA = 'aaaaaaaa11111111aaaaaaaa11111111aaaaaaaa'
 
 def make_milestone(**kwargs):
   defaults = dict(
-    id=1, project_id='p', user_id=1, shared=True, label='v1.0', group='', notes='', commit_hexsha=SHA, commit_project_id=None,
+    id=1, public_id=None, number=None, project_id='p', user_id=1, shared=True, label='v1.0', group='', notes='', commit_hexsha=SHA, commit_project_id=None,
     batch='default', filter='', data={}, user=SimpleNamespace(user_name='alice', full_name='Alice A'),
     created_at=datetime.datetime(2026, 1, 15, 10), updated_at=datetime.datetime(2026, 1, 15, 10),
   )
@@ -143,6 +143,8 @@ def api(monkeypatch):
   monkeypatch.setattr(milestones, 'is_authorized_user', auth.is_authorized_user)
   monkeypatch.setattr(milestones, 'get_current_user', auth.get_current_user)
   monkeypatch.setattr(milestones, 'favorite_ids', lambda user_id, ids=None: set())
+  # numbers need the database's counter: integration_tests/test_milestone_numbers.py
+  monkeypatch.setattr(milestones, 'next_number', lambda session, project_id: 1)
   db_session = MagicMock()
   monkeypatch.setattr(milestones, 'db_session', db_session)
   milestones.db = db_session
@@ -204,7 +206,8 @@ def test_links_need_access_to_the_project(api, dummy_app):
   with_milestone(api, make_milestone(shared=False, user_id=1))
   assert call(dummy_app, api.read_milestone, 1).status_code == 200
   api.is_authorized_user.return_value = False
-  assert call(dummy_app, api.read_milestone, 1).status_code == 403
+  # the same answer as milestones that don't exist: ids are sequential
+  assert call(dummy_app, api.read_milestone, 1).status_code == 404
 
 
 def test_saving_needs_a_login(api, dummy_app):
@@ -285,6 +288,8 @@ def test_run_filter_is_the_web_apps():
   assert run_matcher('-street')(RUNS[0]) and not run_matcher('-street')(RUNS[2])
   assert run_matcher('light:low')(RUNS[0])
   assert run_matcher('fail')(RUNS[1]) and not run_matcher('fail')(RUNS[0])
+  missed = {**RUNS[0], 'missed': [{'reason': 'too dark'}]}
+  assert run_matcher('status:missed')(missed) and run_matcher('status:success')(missed) and not run_matcher('status:missed')(RUNS[0])
   # not a valid regular expression: like in the web app, its non-word characters match anything
   assert run_matcher('gain[')(RUNS[0]) and run_matcher('gain[')(RUNS[1]) and not run_matcher('street[')(RUNS[0])
 
@@ -295,6 +300,8 @@ def test_summarize_runs():
   assert summary['databases'] == [{'name': '/data/indoor', 'runs': 2}, {'name': '/data/night', 'runs': 1}]
   assert summary['batches'] == [{'name': 'nightly', 'runs': 2}, {'name': 'night-set', 'runs': 1}]
   assert summary['platforms'] == [{'name': 'linux', 'runs': 2}, {'name': 'arm', 'runs': 1}]
+  # they worked and miss their targets: not those that failed, whatever they miss
+  assert (summary['missed'], summarize_runs([{**run, 'missed': [{'reason': 'too dark'}]} for run in RUNS])['missed']) == (0, 2)
   # with the milestone's filter
   filtered = summarize_runs(RUNS, 'gain:3')
   assert filtered['count'] == 2

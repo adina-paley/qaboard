@@ -1,6 +1,6 @@
 """
 Where runs come from, and who started them: saved on runs (output.data.origin) and batches (Batch.origin, user_name,
-user_id), so that pages can show users their own work and hide the CI's (see docs/home-and-project-pages-proposal.md).
+user_id), so that pages can show users their own work and hide the CI's (see docs/rfcs/home-and-project-pages.md).
 
 - `webapp`: started from QA-Board (tuning, Run Tests, redo). The server records them in batch.data.submissions, and
   `qa batch` sends their id as its command id (QA_BATCH_COMMAND_ID), or the run's root_command_id.
@@ -13,7 +13,7 @@ A batch keeps the origin and the user of whoever created it: when users redo som
 app, it stays the CI's (its runs say they're from the web app). Except that the CI wins over local runs: people who
 `qa --share batch` before pushing use the CI's labels.
 """
-import datetime
+from backend import clock
 from typing import Optional
 
 ORIGINS = ('webapp', 'local', 'ci')
@@ -92,5 +92,5 @@ def claim_batch(batch, origin: str, user_name: Optional[str], user_id: Optional[
     batch.user_id = user_id
   if getattr(batch, 'latest_output_datetime', None) is None:
     # lists of batches are sorted by it
-    batch.latest_output_datetime = datetime.datetime.utcnow()
+    batch.latest_output_datetime = clock.utcnow()
 

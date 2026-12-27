@@ -16,7 +16,8 @@ manifest.outputs.json), plus its series (qaboard/series.py). Design: docs/rfcs/p
 How it talks to the server: logging only changes memory and files. A background thread tells the server what the
 run looks like *now* (its metrics and parameters so far) every few seconds, and `finish()` what it looks like in the
 end. There is no queue of events to replay: when the server is away, the next message that gets through says
-everything, and the last one alone creates the run. So logging never waits for the network, and never fails
+everything, and the last one alone creates the run. When none gets through, the run's folder keeps that last one,
+sent later by `qa sync <folder>` (qaboard/unsent.py). So logging never waits for the network, and never fails
 because of it. Series never go through the server: the web app reads them from the run's folder.
 """
 import atexit
@@ -38,16 +39,20 @@ from importlib import import_module
 from pathlib import Path
 from types import MappingProxyType
 from fnmatch import fnmatchcase
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Literal
+from collections.abc import Callable, Mapping, Sequence
 
-from . import attempts, heartbeat, local_changes
-from .conventions import run_dir_in_commit, slugify, get_settings, RUN_DIR_VARIABLE, UPLOAD_FIX, UPLOAD_REFUSALS, ci_project
-from .credentials import default_server
-from .metrics import DEFINITIONS_FILE, clean_definition, declared_metrics, read_definitions_file, split_metrics, with_default_direction
-from .payloads import results_payload, serialize_path
+from . import attempts, bucket_inputs, heartbeat, input_previews, local_changes, process_exit, stopped, storage_quota, system_metrics
+from .commit_artifacts import folder_hash
+from .conventions import run_dir_in_commit, slugify, get_settings, is_id, RUN_DIR_VARIABLE, STORAGE_REFUSALS, storage_fix, storage_refusal, ci_project, Reason
+from .credentials import default_server, may_send_to
+from .metrics import DEFINITIONS_FILE, METRICS_FILE, declared_metrics, is_badge, merge_definitions, normalize, read_definitions_file, read_metrics_file, with_default_direction
+from .payloads import results_payload, sent_input_metadata, serialize_path
+from .public_ids import new_public_id, is_public_id
 from .http_client import FINAL_RETRY_DELAYS
-from .results import ResultsError, Run, _request, _script_source
-from .series import Point, SeriesWriter, as_number, flatten, read_series
+from .results import ResultsError, Run, outcome_text, _request, _script_source
+from .targets import KEY as MISSED, as_reasons, describe, misses, split_reasons
+from .series import NOT_AXES, Point, SeriesWriter, as_number, read_series
 from . import media as media_module
 from .reporting import RunReporter
 
@@ -63,14 +68,13 @@ SUMMARIES = ('last', 'min', 'max', 'mean', 'none')
 RESERVED_METRICS = ('is_failed', 'compute_time')
 # What the server accepts (backend/api/outputs.py): longer names and texts would be refused with everything sent with them
 MAX_NAME_LENGTH = 200
-MAX_TEXT_LENGTH = 500
 OFFLINE_VALUES = ('1', 'true', 'yes', 'on')
 
 def _same(value: Any) -> Any:
   return value
 
 
-def _parse_step(step: Any, method: str) -> Optional[int]:
+def _parse_step(step: Any, method: str) -> int | None:
   """A step given to run.log() and co.: an integer, also as a numpy integer or 3.0. Raises TypeError"""
   if step is None or (isinstance(step, int) and not isinstance(step, bool)):
     return step
@@ -84,7 +88,7 @@ def _parse_step(step: Any, method: str) -> Optional[int]:
 
 
 # The runs started and not finished, the latest last
-_active: List['ActiveRun'] = []
+_active: list['ActiveRun'] = []
 _active_lock = threading.Lock()
 _hooks_installed = False
 
@@ -93,21 +97,21 @@ def _say(message: str) -> None:
   print(f"qaboard: {message}", file=sys.stderr)
 
 
-def current_run() -> Optional['ActiveRun']:
+def current_run() -> 'ActiveRun | None':
   """The run started last with `start_run()` and not finished, for code that logs from deep inside a library. None without one."""
   with _active_lock:
     return _active[-1] if _active else None
 
 
-def _jsonable(value: Any) -> Any:
+def jsonable(value: Any) -> Any:
   """What we send or save as JSON: plain data, paths as texts, numpy scalars as numbers, no NaN"""
   if isinstance(value, Mapping):
-    return {str(k): _jsonable(v) for k, v in value.items()}
+    return {str(k): jsonable(v) for k, v in value.items()}
   if isinstance(value, (set, frozenset)):
     # in a stable order: configurations make the run's identity and its folder
-    return sorted((_jsonable(v) for v in value), key=lambda v: json.dumps(v, sort_keys=True))
+    return sorted((jsonable(v) for v in value), key=lambda v: json.dumps(v, sort_keys=True))
   if isinstance(value, (list, tuple)):
-    return [_jsonable(v) for v in value]
+    return [jsonable(v) for v in value]
   if isinstance(value, Path):
     return serialize_path(value)
   if isinstance(value, float):
@@ -116,26 +120,50 @@ def _jsonable(value: Any) -> Any:
     return value
   if hasattr(value, 'tolist'): # numpy arrays and scalars
     try:
-      return _jsonable(value.tolist())
+      return jsonable(value.tolist())
     except Exception:
       pass
   if hasattr(value, 'item'):
     try:
-      return _jsonable(value.item())
+      return jsonable(value.item())
     except Exception:
       pass
   return str(value)
 
 
-def _metric_value(key: str, value: Any) -> Any:
-  """A metric as the server saves it: a finite number, a boolean, a short text or None"""
+# Its name until December 2026. `qa` processes that started before an upgrade import it when their run ends
+# (load_what_the_end_uses in qa.py): without it, they lose the run's results. To remove once none can be left.
+_jsonable = jsonable
+
+
+def metric_value(key: str, value: Any) -> Any:
+  """A metric's value (after qaboard.metrics.normalize): a finite number, a boolean, a short text, a badge or None"""
   if value is None or isinstance(value, (str, bool)):
     return value
+  if is_badge(value):
+    return jsonable(value)
   try:
     number = as_number(value)
   except TypeError:
-    raise TypeError(f"{key}: metrics are numbers, booleans, texts or None, not {type(value).__name__}") from None
+    raise TypeError(f"{key}: metrics are numbers, booleans, texts or None, not {type(value).__name__}: save other data as files in the run's folder") from None
   return number
+
+
+def checked_metrics(values: Mapping[str, Any]) -> dict[str, Any]:
+  """
+  The metrics log_metrics() saves, after qaboard.metrics.normalize. Raises ValueError and TypeError for names and values
+  that can't be metrics.
+  """
+  cleaned: dict[str, Any] = {}
+  for key, value in values.items():
+    if not key:
+      raise ValueError("run.log_metrics(): metrics' names are not empty")
+    if key in RESERVED_METRICS:
+      raise ValueError(f"run.log_metrics(): the run sets {key} itself: use run.fail() to say it failed")
+    if len(key) > MAX_NAME_LENGTH:
+      raise ValueError(f"run.log_metrics(): metrics' names have at most {MAX_NAME_LENGTH} characters: {key[:40]!r}...")
+    cleaned[key] = metric_value(key, value)
+  return cleaned
 
 
 def _open(path: Path, mode: int) -> None:
@@ -180,14 +208,14 @@ def _share_permissions(directory: Path) -> None:
         pass
 
 
-def _same_run(run_dir: Path) -> List['ActiveRun']:
+def _same_run(run_dir: Path) -> list['ActiveRun']:
   """The active runs of this process whose folder is `run_dir`, or another attempt of the same run"""
   first_dir, _ = attempts.split(run_dir)
   with _active_lock:
     return [run for run in _active if attempts.split(run.output_dir)[0] == first_dir and run._pid == os.getpid()]
 
 
-def _git(repo_root: Path, *args: str) -> Optional[str]:
+def _git(repo_root: Path, *args: str) -> str | None:
   try:
     p = subprocess.run(['git', *args], cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
   except (OSError, subprocess.SubprocessError):
@@ -195,7 +223,7 @@ def _git(repo_root: Path, *args: str) -> Optional[str]:
   return p.stdout.decode('utf-8', errors='replace') if p.returncode == 0 else None
 
 
-def _default_input() -> str:
+def default_input() -> str:
   """Runs without an input are named after their script: stable from a commit to the next, so they compare"""
   script = _script_source().get('script') or ''
   if script == '<notebook>':
@@ -215,6 +243,27 @@ class RunArgumentTypeError(RunArgumentError, TypeError):
   """An argument of start_run() of the wrong type"""
 
 
+class RunRefused(Exception):
+  """
+  `qa upload`'s runs only: the server refused the run when it started (no token, no access...). Its files are still
+  where they were: `qa upload` says why, and they are uploaded again once that is fixed. `error`: the server's answer.
+  """
+  def __init__(self, error: ResultsError, server: str, output_dir: Path):
+    super().__init__(str(error))
+    self.error = error
+    self.server = server
+    # the copy of the files qa upload made
+    self.output_dir = output_dir
+
+
+def uploads_cache() -> Path:
+  """
+  Where `qa upload` keeps the copy of what it sends, outside a project: not the current folder, where an output/
+  folder would show in `git status`. The copy is removed once the server has everything, kept for `qa sync` if not.
+  """
+  return Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'qaboard' / 'uploads'
+
+
 def _error(message: str, cli: str, kind: type = RunArgumentError) -> RunArgumentError:
   return kind(message, cli)
 
@@ -230,20 +279,24 @@ class _Setup:
     self.uploads_files = True
     self.notes.append(f"the shared storage isn't here ({storage}): the files are sent to the server")
 
-  def __init__(self, project: Optional[str], commit: Optional[str], upload_without_storage: bool = False):
-    """`upload_without_storage`: send the files to the server when the shared storage isn't mounted here (qa upload)"""
+  def __init__(self, project: str | None, commit: str | None, upload_without_storage: bool = False, from_upload: bool = False):
+    """
+    `upload_without_storage`: send the files to the server when the shared storage isn't mounted here (qa upload).
+    `from_upload`: for `qa upload`, whose runs outside a project are saved in uploads_cache(), not the current folder.
+    """
+    self.from_upload = from_upload
     # what to tell the user about where the run goes, said when it starts
-    self.notes: List[str] = []
+    self.notes: list[str] = []
     # reads the qaboard.yaml above the current directory, git and the CI's environment
     c = import_module('qaboard.config')
     self.is_ci: bool = c.is_ci
     self.user: str = c.user
     self.platform: str = c.platform
-    self.run_context: Dict[str, Any] = c.run_context()
+    self.run_context: dict[str, Any] = c.run_context()
     self.has_qaboard_yaml = c.project is not None
     # what gives the project: None for a qaboard.yaml, else "project=" or the environment variable
-    self.project_source: Optional[str] = None
-    self.repo_root: Optional[Path] = c.repo_root if c.is_in_git_repo else None
+    self.project_source: str | None = None
+    self.repo_root: Path | None = c.repo_root if c.is_in_git_repo else None
     if self.has_qaboard_yaml:
       self.project = c.project.as_posix()
       if project and Path(project).as_posix().strip('/') != self.project:
@@ -251,9 +304,9 @@ class _Setup:
                      f"--project {project}, but the qaboard.yaml here ({c.qatools_config_paths[-1]}) is the project {self.project}. Leave --project out, or run `qa upload` from outside this project.")
       self.project_root = c.project_root.as_posix()
       self.subproject = c.subproject
-      self.config: Dict[str, Any] = c.config
-      self.metrics_file: Dict[str, Any] = c._metrics or {}
-      self.available_metrics: Dict[str, Any] = c.available_metrics or {}
+      self.config: dict[str, Any] = c.config
+      self.metrics_file: dict[str, Any] = c._metrics or {}
+      self.available_metrics: dict[str, Any] = c.available_metrics or {}
       self.local_dir: Path = c.project_dir
       outputs_project_root, artifacts_commit = c.outputs_project_root, c.artifacts_commit
       self.uploads_files = c.uploads_files
@@ -283,7 +336,7 @@ class _Setup:
       self.uploads_files = c.uploads_files_with(site)
       if not self.uploads_files:
         try:
-          outputs_root, _, _ = c.storage_roots(dict(site), Path(self.project), self.subproject, raise_errors=True)
+          outputs_root, _, _ = c.storage_roots(dict(site), Path(self.project), self.subproject)
           outputs_project_root = outputs_root / self.project
           if upload_without_storage and not outputs_root.is_dir():
             self._storage_missing(outputs_root)
@@ -293,26 +346,29 @@ class _Setup:
     if self.uploads_files:
       # no storage shared with the server here: shared runs are saved like local ones, and send their files (qaboard/upload.py)
       outputs_project_root, artifacts_commit = None, None
+      if from_upload and not self.has_qaboard_yaml:
+        # a copy of files that are elsewhere already, until they are sent: not an output/ folder where qa upload runs
+        self.local_dir = uploads_cache() / self.project
     self._config = c
     self.commit: str = c.commit_id
-    self.commit_data: Dict[str, Any] = c.commit_data()
-    self.artifacts_commit: Optional[Path] = artifacts_commit
+    self.commit_data: dict[str, Any] = c.commit_data()
+    self.artifacts_commit: Path | None = artifacts_commit
     # where the commit's runs are saved in the storage, if there is one
-    self.outputs_commit: Optional[Path] = c.outputs_commit if self.has_qaboard_yaml and outputs_project_root else None
-    # qaboard.config read the HEAD when it was imported: a notebook, or any process that lives long, has moved since
+    self.outputs_commit: Path | None = c.outputs_commit if self.has_qaboard_yaml and outputs_project_root else None
+    # qaboard.config read the HEAD once, when it was first needed: a notebook, or any process that lives long, has moved since
     head = self._head() if not commit else None
     if head and head[1] != self.commit:
       self._use_commit(head[1], outputs_project_root)
-      self.commit_data['commit_branch'] = head[0]
+      self.commit_data['commit_branch'] = head[0] or None
     elif commit and commit != self.commit:
       self._use_commit(commit, outputs_project_root)
     elif not self.has_qaboard_yaml and outputs_project_root:
       self.outputs_commit = self._outputs_dir(self.commit, outputs_project_root)
     self.is_default_commit = not commit or commit == c.commit_id
     # the project's reference branch when its qaboard.yaml doesn't say it (backend/reference_branch.py)
-    self.default_branch: Optional[str] = c.repo_default_branch()
+    self.default_branch: str | None = c.repo_default_branch()
 
-  def _head(self) -> Optional[Tuple[str, str]]:
+  def _head(self) -> tuple[str, str] | None:
     """The repository's (branch, commit) now, outside the CI, which says which commit it tests"""
     if self.is_ci or self.repo_root is None:
       return None
@@ -330,7 +386,7 @@ class _Setup:
     # no git: `qa` saves in the working directory, which the server may not read. Here, in the storage, per user
     return outputs_project_root / 'local' / (slugify(self.user) or 'user') / self.subproject
 
-  def _use_commit(self, commit: str, outputs_project_root: Optional[Path]) -> None:
+  def _use_commit(self, commit: str, outputs_project_root: Path | None) -> None:
     """The run is attached to another commit than the code's, e.g. the commit that trained a model"""
     resolved = commit
     if not re.fullmatch(r'[0-9a-f]{40}', commit):
@@ -341,7 +397,7 @@ class _Setup:
       resolved = found.strip()
     self.commit = resolved
     # only the date is required: the server knows the rest if it knows the commit
-    self.commit_data = {'commit_authored_datetime': datetime.datetime.now(datetime.timezone.utc).isoformat()}
+    self.commit_data = {'commit_authored_datetime': datetime.datetime.now(datetime.UTC).isoformat()}
     if self.repo_root:
       try:
         self.commit_data = {f"commit_{key}": value for key, value in self._config.read_commit(resolved).items()}
@@ -364,10 +420,10 @@ class RunPlan:
   batch: str
   raw_batch: str
   # the group of tests shown on the run's card: start_run(label=..., batch=...)
-  batch_name: Optional[str]
+  batch_name: str | None
   input: str
   database: Path
-  configurations: Tuple[Any, ...]
+  configurations: tuple[Any, ...]
   platform: str
   # shown in the web app; `offline`: the server isn't told about it
   share: bool
@@ -384,19 +440,19 @@ class RunPlan:
   summaries: Mapping[str, str]
   server: str
   # which setting gives the server, None when nothing does (qaboard/credentials.py:default_server)
-  server_source: Optional[str]
+  server_source: str | None
   # what to tell the user, e.g. that the shared storage isn't mounted here
-  notes: Tuple[str, ...] = ()
+  notes: tuple[str, ...] = ()
   # why the run isn't shared though share= wasn't given: "no_server", "no_storage", or None
-  local_because: Optional[str] = None
-  setup: Optional['_Setup'] = field(default=None, repr=False, compare=False)
+  local_because: str | None = None
+  setup: '_Setup | None' = field(default=None, repr=False, compare=False)
 
 
-def plan_run(input: Optional[str] = None, *, configs: Optional[Sequence[Any]] = None, batch: Optional[str] = None,
-             label: Optional[str] = None, project: Optional[str] = None, commit: Optional[str] = None,
-             output_dir: Union[str, Path, None] = None, share: Optional[bool] = None, resume: bool = False,
-             summary: Union[str, Mapping[str, str]] = 'last', database: Union[str, Path, None] = None,
-             platform: Optional[str] = None, server: Optional[str] = None, _upload_without_storage: bool = False) -> RunPlan:
+def plan_run(input: str | None = None, *, configs: Sequence[Any] | None = None, batch: str | None = None,
+             label: str | None = None, project: str | None = None, commit: str | None = None,
+             output_dir: str | Path | None = None, share: bool | Literal['later'] | None = None, resume: bool = False,
+             summary: str | Mapping[str, str] = 'last', database: str | Path | None = None,
+             platform: str | None = None, server: str | None = None, _from_upload: bool = False, _setup: '_Setup | None' = None) -> RunPlan:
   """
   Which run `start_run()` would start with these arguments (see there), and where, without starting it: it reads the
   project, git and the settings, and checks the arguments like start_run(), but writes nothing and sends nothing.
@@ -407,35 +463,45 @@ def plan_run(input: Optional[str] = None, *, configs: Optional[Sequence[Any]] = 
   for c in configurations:
     if not isinstance(c, (str, Mapping)):
       raise TypeError(f"start_run(configs=...) is a list of texts and mappings, like ['resnet50', {{'lr': 1e-3}}], not {c!r}")
-  configurations = [c if isinstance(c, str) else _jsonable(c) for c in configurations]
+  configurations = [c if isinstance(c, str) else jsonable(c) for c in configurations]
   if isinstance(summary, str):
-    summaries: Dict[str, str] = {'*': summary}
+    summaries: dict[str, str] = {'*': summary}
   else:
     summaries = {'*': 'last', **{str(k): v for k, v in summary.items()}}
   for how in summaries.values():
     if how not in SUMMARIES:
       raise ValueError(f"start_run(summary={summary!r}): expected one of {', '.join(SUMMARIES)}")
 
-  # (qa upload: send the files when the project's shared storage isn't mounted on this machine)
-  setup = _Setup(project, commit, upload_without_storage=_upload_without_storage)
-  offline = os.environ.get('QA_OFFLINE', '').lower() in OFFLINE_VALUES
+  # share="later": for the web app, but the server isn't told now: `qa sync` sends the run (qaboard/unsent.py)
+  if share is not None and not isinstance(share, bool) and share != 'later':
+    raise TypeError(f"start_run(share=...) is True, False or \"later\", not {share!r}")
+  later = share == 'later'
+  if later:
+    share = True
+  # (qa upload: send the files when the project's shared storage isn't mounted on this machine. A run sent later
+  # may be on a machine without it too: it sends its files then)
+  # (_setup: the one of another plan with the same project and commit, not to read them again for each row of a table)
+  setup = _setup or _Setup(project, commit, upload_without_storage=_from_upload or later, from_upload=_from_upload)
+  offline = os.environ.get('QA_OFFLINE', '').lower() in OFFLINE_VALUES or later
   server_url, server_source = (server.rstrip('/'), 'server=') if server else default_server()
   can_share = setup.uploads_files or setup.outputs_commit is not None or output_dir is not None
   # why the run stays here, when nobody asked for it: said once per process (start_run)
-  local_because: Optional[str] = None
+  local_because: str | None = None
   if share is None:
-    share = not offline and can_share and (setup.is_ci or server_source is not None)
+    # never to a server you didn't configure or sign in to (credentials.may_send_to)
+    share = not offline and can_share and (setup.is_ci or server_source is not None) and may_send_to(server_url)
     if not share and not offline:
       local_because = 'no_server' if can_share else 'no_storage'
   elif share and not can_share:
-    raise _error("start_run(share=True) needs the shared storage: set `storage` in qaboard.yaml or QA_STORAGE, or pass output_dir= with a folder the server reads.",
-                 "QA-Board's settings here name a storage qa can't use, and don't send files to the server: set QA_STORAGE=upload to send them, or QA_STORAGE to the storage's folder.")
+    raise _error("start_run(share=True) can't show the run in QA-Board: the settings here save shared runs in a storage that this machine doesn't have.",
+                 "Set QA_STORAGE=upload (or `storage: upload` in qaboard.yaml) to send the run's files to the server. Or mount the storage, or pass output_dir= with a folder the server reads.")
   in_storage = bool(share or setup.is_ci) and setup.outputs_commit is not None
   uploads_files = bool(share) and setup.uploads_files
 
   # the input: relative to its database, like `qa run --input`
-  input_path = Path(input) if input is not None else Path(_default_input())
-  database_path = Path(database) if database is not None else setup.database
+  input_path = Path(input) if input is not None else Path(default_input())
+  # (database="s3://bucket/folder": the folder that stands for it here, qaboard/bucket_inputs.py)
+  database_path = (bucket_inputs.location(database) or Path(database)) if database is not None else setup.database
   if input_path.is_absolute():
     database_path = Path(input_path.anchor)
     input_path = input_path.relative_to(input_path.anchor)
@@ -482,95 +548,175 @@ def plan_run(input: Optional[str] = None, *, configs: Optional[Sequence[Any]] = 
   )
 
 
+# What we say of a run that failed or diverged: the server keeps as much (backend/api/outputs.py)
+MAX_ERROR = 300
+MAX_NOT_FINITE = 100
 DOCS = 'https://samsung.github.io/qaboard/docs/log-from-code'
-_explained = False
+# in the run.json of the runs start_run() starts
+STARTED_WITH = 'qaboard.start_run'
+# process-wide: reset for tests by qaboard/_testing.py reset_process_state()
+_explained: set[tuple[Any, ...]] = set()
 
 
-def defaults_chosen(plan: RunPlan) -> List[str]:
+def defaults_chosen(plan: RunPlan) -> list[str]:
   """
   What QA-Board decided for the run that its code didn't say, in words people act on: where the project, the commit
   and the batch come from, why the run stays on this machine, what the web app shows without a qaboard.yaml.
   """
   setup = plan.setup
   assert setup is not None
+  # `qa upload` says it with its options
+  cli = setup.from_upload
   lines = []
+  in_git = re.fullmatch(r'[0-9a-f]{40}', plan.commit) is not None
   if not setup.has_qaboard_yaml and setup.project_source != 'project=':
-    lines.append(f"project {plan.project!r}, from {setup.project_source}: pass project= to choose another")
-  if not re.fullmatch(r'[0-9a-f]{40}', plan.commit):
-    lines.append(f"not in a git repository: the run is attached to {plan.commit!r}, a placeholder commit of your own, compared with no other commit. Pass commit= to attach it to one.")
+    lines.append(f"project {plan.project!r}, from {setup.project_source}: {'--project' if cli else 'pass project='} to choose another")
+  if not in_git:
+    lines.append(f"not in a git repository: the run has no commit. It joins your other runs from this machine ({plan.commit}), with no reference to compare with. "
+                 f"{'--commit <sha>' if cli else 'Pass commit= to'} attach{'es' if cli else ''} it to a commit.")
   if plan.share and plan.batch != plan.raw_batch:
     lines.append(f"outside the CI, your runs go to your own batch, {plan.batch!r}, so that they don't mix with the CI's")
   if plan.local_because == 'no_server':
-    lines.append("not shown in the web app: no QA-Board server is set. Set QABOARD_URL, or sign in with `qa auth login --server <url>`; share=False keeps runs here without this message.")
+    lines.append("not shown in the web app: no QA-Board server is set. Sign in with `qa auth login --server <url>`, or set QABOARD_URL; share=False keeps runs here without this message.")
   elif plan.local_because == 'no_storage':
     lines.append("not shown in the web app: QA-Board's settings here name a storage this machine doesn't have. Set QA_STORAGE=upload to send the files to the server.")
   if not setup.has_qaboard_yaml and plan.share:
-    lines.append("without a qaboard.yaml, the web app shows the run's logged series, metrics, logs and files, compared with your repository's default branch. "
-                 "Visualizations of other files, milestones and the quality gate need a qaboard.yaml in the project.")
+    # the web app's views of runs without a project configuration: webapp/src/viewers/runView.js with_run_files
+    compared = ", compared with your repository's default branch" if in_git else ''
+    lines.append("without a qaboard.yaml, the web app shows the run's metrics, files and logs, plots what it logged, and opens its images, trajectories, 3D volumes, test reports, benchmarks and profiles"
+                 f"{compared}. Milestones and the quality gate need a qaboard.yaml in the project.")
   return lines
 
 
 def _explain_defaults(plan: RunPlan) -> None:
-  """Says what defaults_chosen() says, once per process: a notebook that starts 50 runs isn't told 50 times"""
-  global _explained
-  if _explained or os.environ.get('QA_QUIET', '').lower() in OFFLINE_VALUES:
+  """
+  Says what defaults_chosen() says, once per process: a notebook that starts 50 runs isn't told 50 times. Again when
+  the project, having a commit, or why the run stays here change, not for another batch (a sweep's).
+  """
+  chosen = (plan.project, re.fullmatch(r'[0-9a-f]{40}', plan.commit) is not None, plan.share, plan.local_because)
+  if chosen in _explained or os.environ.get('QA_QUIET', '').lower() in OFFLINE_VALUES:
     return
   lines = defaults_chosen(plan)
   if not lines:
     return
-  _explained = True
-  _say(f"what QA-Board chose for you (said once; QA_QUIET=1 hides it, details: {DOCS}#defaults):")
+  _explained.add(chosen)
+  # (each `qa upload` is a process of its own: it says it each time)
+  once = '' if plan.setup is not None and plan.setup.from_upload else 'said once per project; '
+  _say(f"what QA-Board chose for you ({once}QA_QUIET=1 hides it, details: {DOCS}#defaults):")
   for line in lines:
     print(f"  - {line}", file=sys.stderr)
 
 
-def start_run(input: Optional[str] = None, *, configs: Optional[Sequence[Any]] = None, batch: Optional[str] = None,
-              label: Optional[str] = None,
-              project: Optional[str] = None, commit: Optional[str] = None, output_dir: Union[str, Path, None] = None,
-              share: Optional[bool] = None, resume: bool = False, summary: Union[str, Mapping[str, str]] = 'last',
-              database: Union[str, Path, None] = None, platform: Optional[str] = None, capture_output: bool = True,
-              server: Optional[str] = None, token: Optional[str] = None, _upload_without_storage: bool = False) -> 'ActiveRun':
+def start_run(input: str | None = None, *, configs: Sequence[Any] | None = None, metadata: Mapping[str, Any] | None = None,
+              experiment: str | None = None, batch: str | None = None, label: str | None = None,
+              project: str | None = None, commit: str | None = None, output_dir: str | Path | None = None,
+              share: bool | Literal['later'] | None = None, resume: bool = False, summary: str | Mapping[str, str] = 'last',
+              database: str | Path | None = None, platform: str | None = None, capture_output: bool = True,
+              server: str | None = None, token: str | None = None, x: str | Mapping[str, str] | None = None,
+              _from_upload: bool = False) -> 'ActiveRun':
   """
   Starts a run from your code, and returns it: log to it, then `finish()` it, or use it as a context manager.
 
   A run is identified like `qa run`'s: the project, the commit, a batch, an input, and configurations.
-  - `input`: what the run works on, e.g. a dataset, as a path relative to the inputs' database, or any name. Runs with
+  - `input`: what the run works on, e.g. a dataset, as a path relative to the inputs' database, or any name. With
+    `database="s3://bucket/folder"` (a bucket connected for inputs), the input is downloaded first. Runs with
     the same input and configurations are compared from a commit to the next. Default: the script's name.
   - `configs`: the configurations, texts and mappings like `qa --config`: `["resnet50", {"lr": 1e-3}]`. They make the
     run: other configurations are another run. `run.params` merges the mappings.
-  - `batch`: the experiment the run belongs to, a batch in the web app. Default: "default". Like with `qa --share`,
-    runs you start outside the CI go to your own batch, "@you| <batch>".
-  - `label`: the same, under the name `qa --label` gives it: give either. With both, like `qa --label nightly batch
-    unit-tests`, `label` is the batch in the web app, and `batch` names the group of tests the run belongs to, shown
-    on its card: it tells apart runs whose inputs say little.
+  - `metadata`: what describes the input, e.g. `{"device": "watch-6", "activity": "running"}`: the web app groups runs
+    and finds inputs by it. Like the `metadata()` of `qa run` projects, it belongs to the input: it doesn't identify the
+    run, all the runs of the input show it, and the last given replaces it. What changes between two runs of an input
+    goes in `configs`. `label` names the input's runs; `id`, `tags`, `roi` and `view` have a meaning too (docs).
+  - `experiment`: what the run belongs to, e.g. "backbone/lr-sweep": the batch in the web app. Slashes make a
+    hierarchy: the web app's Runs page shows experiments as a tree, and a level has the runs of everything under it.
+    Name them `<area>/<question>`, and put seeds and trials in `configs`, not in the name. Default: "default". Like
+    with `qa --share`, the runs you start outside the CI go to your own batch, "@you| <experiment>", in the same
+    experiment as everyone's.
+  - `batch`, `label`: the same as `experiment`, by the names `qa batch` and `qa --label` give it: give one. With
+    `batch` and `label` (or `experiment`), like `qa --label nightly batch unit-tests`, `batch` names the group of
+    tests the run belongs to, shown on its card: it tells apart runs whose inputs say little.
   - `project`, `commit`: by default the project of the qaboard.yaml above the current directory, and the git HEAD.
     Without a qaboard.yaml, give `project="group/repo"`; the CI's repository is the default there. `commit` attaches
     the run to another commit.
   - `share`: show the run in the web app, with its files: saved in the storage shared with the server, or sent to it
     when there is none (no `storage` in qaboard.yaml, or `storage: upload`). Default: in the CI, and when a server is
-    configured. `share=False`, or `QA_OFFLINE=1`, keeps everything in `output/`.
-  - `output_dir`: your own folder for the run's files, instead of the one QA-Board's conventions give.
+    configured. `share=False`, or `QA_OFFLINE=1`, keeps everything in `output/`. `share="later"`, e.g. on a machine
+    without network: the server isn't told now, and `qa sync <run folder>` sends the run once it ended.
+  - `output_dir`: your own folder for the run's files, instead of the one QA-Board's conventions give. A run started
+    again there removes what the previous one logged (series, media), not your files.
   - `resume=True`: continue the previous run of the same identity: its files, metrics and parameters are kept, and
     steps go on from its last. Without a previous run, it starts one.
     Otherwise, starting a run again is a new attempt: the web app shows the latest, and remembers the earlier ones.
   - `summary`: which value of each logged series is the run's metric: "last" (default), "min", "max", "mean", or
     "none"; or a mapping by series, with `*` patterns: `{"val/loss": "min", "system/*": "none", "*": "last"}`.
+  - `x`: the horizontal axis of the series' plots, by default their steps: another series the run logs, e.g.
+    `x="epoch"`, or a mapping by series, with `*` patterns: `{"val/*": "epoch"}`. See `run.set_axis()`.
   - `capture_output`: also save what the process prints in the run's log.txt, shown in the web app's Logs.
   - `server`, `token`: by default those `qa` uses (QABOARD_URL..., `qa auth login`).
   """
+  axes = _axes_argument(x)
+  if metadata is not None and not isinstance(metadata, Mapping):
+    raise TypeError(f"start_run(metadata=...) is a mapping that describes the input, like {{'device': 'watch-6'}}, not {metadata!r}")
+  if experiment is not None:
+    if not isinstance(experiment, str):
+      raise TypeError(f"start_run(experiment=...) is a name like 'backbone/lr-sweep', not {experiment!r}")
+    if label is not None and label != experiment:
+      raise TypeError(f"start_run(experiment={experiment!r}, label={label!r}): they are the same argument, give one of them")
+    if batch == experiment:
+      batch = None
+    # "a//b/" is the level "b" of "a" in the web app: one name, one folder
+    label = '/'.join(part for part in experiment.split('/') if part.strip()) or experiment
   # which run, and where: no side effects, `qa upload --dryrun` prints the same
   plan = plan_run(input, configs=configs, batch=batch, label=label, project=project, commit=commit, output_dir=output_dir,
                   share=share, resume=resume, summary=summary, database=database, platform=platform, server=server,
-                  _upload_without_storage=_upload_without_storage)
+                  _from_upload=_from_upload)
   for note in plan.notes:
     _say(note)
-  _explain_defaults(plan)
-  run_dir = plan.output_dir
+  if bucket_inputs.as_url(database) and input is not None and not _from_upload:
+    # database="s3://bucket/folder": the input is a file there, downloaded like `qa run` does (qaboard/bucket_inputs.py).
+    # A name that isn't there only gets said: runs from code often name what they work on
+    try:
+      bucket_inputs.fetch(plan.database, plan.input, echo=_say)
+    except bucket_inputs.BucketInputsError as e:
+      _say(f"the input {plan.input} wasn't downloaded from {bucket_inputs.as_url(database)}: {e}")
+  # qa upload says it once the server took the run: else only why it didn't
+  if not _from_upload:
+    _explain_defaults(plan)
   # Starting the same run again while it goes on, e.g. a notebook's cell run twice: the first ends here. Else both
   # would write in the same folder, or the new attempt would remove the files of a run that still logs
-  for active in _same_run(run_dir):
+  for active in _same_run(plan.output_dir):
     _say(f"the run in {active.output_dir} was not finished: finishing it before starting it again")
     active.finish()
+  replaced = None if _from_upload else _replaces(plan)
+  run = _planned_run(plan, _make_run_dir(plan), token=token, capture_output=capture_output, axes=axes, input_metadata=metadata)
+  if replaced:
+    attempt = attempts.attempt_of(run.output_dir)
+    _say(f"WARNING: {f'attempt {attempt} of the same run' if attempt > 1 else 'the same run again'}: it replaces the earlier one, that ended well. {replaced}")
+  run._start()
+  if _from_upload:
+    _explain_defaults(plan)
+  return run
+
+
+def _replaces(plan: RunPlan) -> str | None:
+  """
+  What to do to keep both, when the run takes the place of one that ended well: people who start their script twice, to
+  see the noise, otherwise lose the first result without a word. Not after a failure: then they do want to replace it.
+  """
+  if plan.resume or plan.custom_output:
+    return None
+  try:
+    before = json.loads((plan.output_dir / METRICS_FILE).read_text(encoding='utf-8'))
+  except (OSError, ValueError):
+    return None
+  if not isinstance(before, dict) or before.get('is_failed') is not False:
+    return None
+  return "The same experiment, input and configs on the same commit are one run: to keep both, add what differs, e.g. {'seed': 1}, to configs=."
+
+
+def _make_run_dir(plan: RunPlan) -> Path:
+  """The run's folder, empty unless the run is resumed or the folder is the user's"""
+  run_dir = plan.output_dir
   if plan.new_attempt:
     run_dir = attempts.reserve_or_keep(run_dir)
   if not plan.resume and not plan.custom_output and run_dir.exists():
@@ -580,45 +726,89 @@ def start_run(input: Optional[str] = None, *, configs: Optional[Sequence[Any]] =
   if plan.new_attempt:
     attempts.remove_previous(run_dir)
     _open(run_dir, 0o777)
+  return run_dir
 
+
+def _planned_run(plan: RunPlan, run_dir: Path, *, token: str | None = None, capture_output: bool = False, axes: Mapping[str, str] | None = None,
+                 input_metadata: Mapping[str, Any] | None = None) -> 'ActiveRun':
   assert plan.setup is not None
-  run = ActiveRun(
+  return ActiveRun(
     setup=plan.setup, input=plan.input, database=plan.database, configurations=list(plan.configurations), batch=plan.batch,
     raw_batch=plan.raw_batch, batch_name=plan.batch_name, platform=plan.platform, output_dir=run_dir, share=plan.share,
     offline=plan.offline, resume=plan.resume, summaries=dict(plan.summaries), server=plan.server, token=token,
-    capture_output=capture_output, uploads_files=plan.uploads_files,
+    capture_output=capture_output, uploads_files=plan.uploads_files, axes=axes,
+    input_metadata=sent_input_metadata(jsonable(input_metadata or {})),
   )
-  run._start()
+
+
+def save_ended_run(plan: RunPlan, metrics: Mapping[str, Any], *, params: Mapping[str, Any] | None = None,
+                   metadata: Mapping[str, Any] | None = None, failed: bool = False, compute_time: float | None = None) -> 'ActiveRun':
+  """
+  A run that is only numbers, e.g. a row of a table (`qa upload --each-row`): told to the server at once, in one
+  request, instead of started, followed, given files and ended. Without a storage shared with the server it has no
+  files. Its `sent` says if the server took it, its `refusal` why not. Runs of other threads can be sent meanwhile.
+  """
+  run = _planned_run(plan, _make_run_dir(plan) if plan.in_storage else plan.output_dir, input_metadata=metadata)
+  if metrics:
+    run.log_metrics(metrics)
+  if params:
+    run.log_params(params)
+  run._end_at_once(failed=failed, compute_time=compute_time)
   return run
+
+
+def _axes_argument(x: Any) -> dict[str, str]:
+  """start_run(x=...) as {pattern: series}. Checked before anything is written"""
+  if x is None:
+    return {}
+  axes = {'*': x} if isinstance(x, str) else dict(x) if isinstance(x, Mapping) else None
+  if axes is None or not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in axes.items()):
+    raise TypeError(f"start_run(x=...) is the name of a series, like 'epoch', or a mapping like {{'val/*': 'epoch'}}, not {x!r}")
+  for axis in axes.values():
+    if axis.startswith('_') or axis in NOT_AXES:
+      raise ValueError(f"start_run(x={x!r}): {axis!r} can't be an axis: plots are by step by default; an axis is a series the run logs, like 'epoch'")
+  return axes
 
 
 class ActiveRun:
   """
   A run your code is doing: what `start_run()` returns. `log()` its series, `log_metrics()`, `log_params()`,
-  `log_artifact()`, write files in `output_dir`, then `finish()`, or leave the `with` block.
+  `log_artifact()`, `log_link()`, write files in `output_dir`, then `finish()`, or leave the `with` block.
 
   It has the attributes of the `Run` objects `qaboard.runs(url)` gives (`input`, `configs`, `params`, `metrics`,
   `output_dir`, `id`, `url`...), and `run.run` is such a `Run`, as it is now.
   """
-  def __init__(self, *, setup: _Setup, input: str, database: Path, configurations: List[Any], batch: str, raw_batch: str,
-               platform: str, output_dir: Path, share: bool, offline: bool, resume: bool, summaries: Dict[str, str],
-               server: str, token: Optional[str], capture_output: bool, batch_name: Optional[str] = None, uploads_files: bool = False):
+  def __init__(self, *, setup: _Setup, input: str, database: Path, configurations: list[Any], batch: str, raw_batch: str,
+               platform: str, output_dir: Path, share: bool, offline: bool, resume: bool, summaries: dict[str, str],
+               server: str, token: str | None, capture_output: bool, batch_name: str | None = None, uploads_files: bool = False,
+               axes: Mapping[str, str] | None = None, input_metadata: Mapping[str, Any] | None = None):
     self._setup = setup
     self.project = setup.project
     self.commit = setup.commit
     self.batch = batch
+    # the experiment, as named: the batch without "@you| ", the Runs page's tree
+    self.experiment = raw_batch
     self.input = input
+    # what start_run(metadata=) said of the input, for all its runs
+    self.input_metadata: Mapping[str, Any] = MappingProxyType(dict(input_metadata or {}))
     self.database = database
     self.platform = platform
-    self.configs: Tuple[Any, ...] = tuple(configurations)
+    self.configs: tuple[Any, ...] = tuple(configurations)
     self.output_dir = output_dir
     self.share = share
-    self.server: Optional[str] = server if share else None
-    self.id: Optional[int] = None
+    self.server: str | None = server if share else None
+    self.id: int | str | None = None
+    # what links use (qaboard/public_ids.py), as the server answered: None until it does, and with servers older than it
+    self.public_id: str | None = None
+    # the one we chose for the run before the server knows it: sent until it answers. A new run takes it, a run it
+    # knew (done again on the same commit, batch and input) keeps its own. None if the server refused it
+    self._chosen_public_id: str | None = new_public_id()
     self.is_failed = False
-    self.error: Optional[str] = None
+    self.error: str | None = None
     # once finished: whether the server has the run's results, and its files if it sends them. None before, and when not shared
-    self.sent: Optional[bool] = None
+    self.sent: bool | None = None
+    # as the server said when the run ended (qaboard/storage_quota.py)
+    self._storage_quota: dict[str, Any] | None = None
 
     self._raw_batch = raw_batch
     self._batch_name = batch_name
@@ -627,6 +817,7 @@ class ActiveRun:
     self._offline = offline
     self._resume = resume
     self._summaries = summaries
+    self._axes = dict(axes or {})
     self._token = token
     # how often the server is told about the run: not an argument, the default suits servers with thousands of runs
     try:
@@ -643,34 +834,43 @@ class ActiveRun:
 
     # what the run logged: guarded by _lock, written and sent by the background thread
     self._lock = threading.RLock()
-    self._series: Optional[SeriesWriter] = None
-    self._media: Optional[media_module.MediaLog] = None  # thread-safe
-    self._metrics: Dict[str, Any] = {}             # log_metrics()
-    self._params: Dict[str, Any] = {}              # log_params()
-    self._definitions: Dict[str, Dict[str, Any]] = {}
-    self._data: Dict[str, Any] = {}
-    self._local_changes: Optional[local_changes.ForRun] = None
+    self._series: SeriesWriter | None = None
+    self._media: media_module.MediaLog | None = None  # thread-safe
+    self._metrics: dict[str, Any] = {}             # log_metrics()
+    # the metrics.json that the run's code wrote, read when the run ends, and what the file was when it started
+    self._metrics_in_file: dict[str, Any] = {}
+    self._definitions_in_file: dict[str, dict[str, Any]] = {}
+    self._metrics_file_before: tuple[int, int] | None = None
+    self._missed: list[str] = []                   # missed()
+    self._params: dict[str, Any] = {}              # log_params()
+    self._definitions: dict[str, dict[str, Any]] = {}
+    self._data: dict[str, Any] = {}
+    self._local_changes: local_changes.ForRun | None = None
     # the most the server lets runs record, from its answer when the run starts
-    self._local_changes_level: Optional[str] = None
+    self._local_changes_level: str | None = None
     self._changed = False                          # since the server was told
     self._finished = False
     self._started_at = time.time()
-    self._ended_at: Optional[float] = None
+    self._ended_at: float | None = None
+    # when the server says this attempt started, by its own clock: for `qa sync` (qaboard/unsent.py)
+    self._server_started_at: str | None = None
     self._previous_time = 0.0                      # resume=True: how long the run ran before
+    self._timed = True                             # False when nobody knows how long the run took
     self._saved_logged: Any = None                 # what run.json has of the metrics and parameters logged
-    self._warned: Set[str] = set()
+    self._warned: set[str] = set()
     self._pid = os.getpid()
 
-    self._thread: Optional[threading.Thread] = None
+    self._thread: threading.Thread | None = None
     self._stop = threading.Event()
     self._send_lock = threading.Lock()
-    self._refused: Optional[str] = None            # the server refused the run: we stop asking until the end
+    self._refused: str | None = None            # the server refused the run: we stop asking until the end
+    self._refused_error: ResultsError | None = None
     self._failures = 0
     self._next_sync = 0.0
     self._live_updates = True                      # False for servers that only take a run's metrics at its end
-    self._sent_definitions: Dict[str, Dict[str, Any]] = {}
+    self._sent_definitions: dict[str, dict[str, Any]] = {}
     self._log_file: Any = None
-    self._tees: List[Tuple[str, Any, Any]] = []
+    self._tees: list[tuple[str, Any, Any]] = []
     self._entered_sigterm: Any = None
 
   # --- what the run is ---------------------------------------------------------------------------------------------
@@ -692,7 +892,7 @@ class ActiveRun:
     return 'finished' if self._finished else 'running'
 
   @property
-  def url(self) -> Optional[str]:
+  def url(self) -> str | None:
     """The run in the web app, when it is shared"""
     return self.run.url if self.share else None
 
@@ -701,12 +901,13 @@ class ActiveRun:
     """The run as a `Run`, like those of `qaboard.runs(url)`: a read-only picture of it now"""
     with self._lock:
       data = {**self._data, **({'params': dict(self._params)} if self._params else {})}
+      metrics, _ = split_reasons(self._current_metrics(final=self._finished))
       run = Run(
         project=self.project, commit=self.commit, batch=self.batch, input=self.input, database=str(self.database),
-        platform=self.platform, configs=self.configs, params=self.params, metrics=self._current_metrics(final=self._finished),
-        type=self._setup.input_type, id=self.id, output_dir=self.output_dir,
-        is_pending=not self._finished, is_running=not self._finished, is_failed=self.is_failed, data=_jsonable(data),
-        created_at=datetime.datetime.fromtimestamp(self._started_at, datetime.timezone.utc).isoformat(timespec='seconds'),
+        platform=self.platform, configs=self.configs, params=self.params, metrics=metrics, input_metadata=self.input_metadata,
+        type=self._setup.input_type, id=self.id, public_id=self.public_id, output_dir=self.output_dir,
+        is_pending=not self._finished, is_running=not self._finished, is_failed=self.is_failed, missed=self._misses(metrics) if self._finished else [], data=jsonable(data),
+        created_at=datetime.datetime.fromtimestamp(self._started_at, datetime.UTC).isoformat(timespec='seconds'),
         server=self.server,
       )
     run._token = self._token
@@ -714,10 +915,10 @@ class ActiveRun:
 
   def __repr__(self) -> str:
     where = f" id={self.id}" if self.id is not None else ''
-    return f"<ActiveRun{where} {self.input} {list(self.configs)} {self.state}{' failed' if self.is_failed else ''}>"
+    return f"<ActiveRun{where} {self.input} {list(self.configs)} {self.state}{outcome_text(self.run)}>"
 
   # --- logging -----------------------------------------------------------------------------------------------------
-  def log(self, values: Mapping[str, Any], step: Optional[int] = None) -> int:
+  def log(self, values: Mapping[str, Any], step: int | None = None) -> int:
     """
     Adds a point to series, e.g. at each training step: `run.log({"train/loss": loss, "lr": lr}, step=step)`.
 
@@ -735,9 +936,10 @@ class ActiveRun:
     if not isinstance(values, Mapping):
       raise TypeError("run.log() takes a mapping, e.g. run.log({'loss': 0.3}, step=10)")
     step = _parse_step(step, 'log')
-    flat, definitions = split_metrics(flatten(values))
-    numbers: Dict[str, float] = {}
-    media: Dict[str, Any] = {}
+    # texts aren't logged: we say so below, no need to say that they're long too
+    flat, definitions = normalize(values, lambda _: None, series=True)
+    numbers: dict[str, float] = {}
+    media: dict[str, Any] = {}
     for key, value in flat.items():
       if not key or key.startswith('_') or len(key) > MAX_NAME_LENGTH or key in RESERVED_METRICS:
         raise ValueError(f"run.log(): {key!r} can't name a series: names are 1 to {MAX_NAME_LENGTH} characters, don't start with '_', and {' and '.join(RESERVED_METRICS)} are the run's own")
@@ -754,6 +956,8 @@ class ActiveRun:
     if not self._can_log('log'):
       return -1
     with self._lock:
+      if self._finished:
+        return -1  # finished by another thread since _can_log(): the series' file is closed, and maybe sent
       assert self._series is not None
       logged_step = self._series.append(numbers, step=step)
       for key, definition in definitions.items():
@@ -763,7 +967,42 @@ class ActiveRun:
       self._add_media(key, logged_step, functools.partial(_same, value))
     return logged_step
 
-  def log_media(self, key: str, value: Any, step: Optional[int] = None) -> int:
+  def set_axis(self, series: str, axis: str) -> None:
+    """
+    Plots `series` by another series instead of by step: `run.set_axis("val/*", "epoch")`, then
+    `run.log({"val/loss": loss, "epoch": epoch})`. `series` is a name or a pattern ("val/*", "*" for all); a name wins
+    over patterns. Each point keeps the value of `axis` logged with it, else the last one logged before. The web app
+    plots by it by default, and can still plot by step, time, or any series. Like `start_run(x=...)`, at any time:
+    points logged before keep no value of the axis.
+    """
+    if not isinstance(series, str) or not series or not isinstance(axis, str) or not axis:
+      raise TypeError(f"run.set_axis() takes the names of two series, like run.set_axis('val/*', 'epoch'), not {series!r}, {axis!r}")
+    if axis.startswith('_') or axis in NOT_AXES:
+      raise ValueError(f"run.set_axis({series!r}, {axis!r}): {axis!r} can't be an axis: plots are by step by default; an axis is a series the run logs, like 'epoch'")
+    with self._lock:
+      self._axes[series] = axis
+      if self._series is not None:
+        self._series.set_axis(series, axis)
+        self._changed = True
+
+  # For the integrations with other trackers (qaboard/integrations/), not in the user docs: users give start_run(summary=)
+  def set_summary(self, series: str, summary: str) -> None:
+    """
+    Changes the summary of `series` (a name or a pattern, like in `start_run(summary=)`), at any time: it is read each
+    time the run's metrics are computed, so the server gets it with the run's next report.
+    """
+    if summary not in SUMMARIES:
+      raise ValueError(f"run.set_summary({series!r}, {summary!r}): expected one of {', '.join(SUMMARIES)}")
+    with self._lock:
+      self._summaries[series] = summary
+
+  @property
+  def last_step(self) -> int:
+    """The highest step logged so far, also before a `resume=True`: -1 before any"""
+    with self._lock:
+      return self._series.last_step if self._series is not None else -1
+
+  def log_media(self, key: str, value: Any, step: int | None = None) -> int:
     """
     Saves media at a step, shown on the run's card next to the reference run's at the same step:
     `run.log_media("val/samples", [qaboard.Image(x, caption=c) for x, c in batch], step=step)`.
@@ -781,8 +1020,8 @@ class ActiveRun:
     return self._log_made(key, lambda: value, step, 'log_media')
 
   # The helpers: everything after the value is a keyword, the same in each. See log_media().
-  def log_image(self, key: str, image: Any, *, step: Optional[int] = None, caption: Optional[str] = None,
-                boxes: Optional[Sequence[Mapping[str, Any]]] = None, id: Optional[str] = None) -> int:
+  def log_image(self, key: str, image: Any, *, step: int | None = None, caption: str | None = None,
+                boxes: Sequence[Mapping[str, Any]] | None = None, id: str | None = None) -> int:
     """
     An image at a step: a file's path, bytes, a Pillow image, a matplotlib figure, or an array (HxW, HxWxC or CxHxW,
     uint8 or floats in [0, 1]); or a list of them. `boxes`: [{"x", "y", "w", "h", "label"?, "score"?}] in pixels.
@@ -794,18 +1033,18 @@ class ActiveRun:
       return self._log_made(key, lambda: [v if media_module.is_media(v) else media_module.Image(v) for v in image], step, 'log_image')
     return self._log_made(key, lambda: media_module.Image(image, caption=caption, boxes=boxes, id=id), step, 'log_image')
 
-  def log_audio(self, key: str, audio: Any, *, sample_rate: Optional[int] = None, step: Optional[int] = None,
-                caption: Optional[str] = None, id: Optional[str] = None) -> int:
+  def log_audio(self, key: str, audio: Any, *, sample_rate: int | None = None, step: int | None = None,
+                caption: str | None = None, id: str | None = None) -> int:
     """A sound at a step: a file's path, bytes, or samples (N or NxC, floats in [-1, 1]) and their `sample_rate`."""
     return self._log_made(key, lambda: media_module.Audio(audio, sample_rate=sample_rate, caption=caption, id=id), step, 'log_audio')
 
-  def log_video(self, key: str, video: Any, *, fps: Optional[float] = None, step: Optional[int] = None,
-                caption: Optional[str] = None, id: Optional[str] = None) -> int:
+  def log_video(self, key: str, video: Any, *, fps: float | None = None, step: int | None = None,
+                caption: str | None = None, id: str | None = None) -> int:
     """A video at a step: a file's path, bytes, or frames (TxHxWxC, saved as a GIF with Pillow)."""
     return self._log_made(key, lambda: media_module.Video(video, fps=fps, caption=caption, id=id), step, 'log_video')
 
-  def log_table(self, key: str, data: Any = None, *, columns: Optional[Sequence[str]] = None, dataframe: Any = None,
-                step: Optional[int] = None, caption: Optional[str] = None, id: Optional[str] = None) -> int:
+  def log_table(self, key: str, data: Any = None, *, columns: Sequence[str] | None = None, dataframe: Any = None,
+                step: int | None = None, caption: str | None = None, id: str | None = None) -> int:
     """
     A table at a step: `run.log_table("predictions", rows, columns=["image", "label", "score"])`, a mapping of
     columns, a pandas DataFrame, or a `qaboard.Table`. Cells can be media, e.g. `qaboard.Image(x)`.
@@ -818,16 +1057,16 @@ class ActiveRun:
       return media_module.Table(columns=columns, data=data, caption=caption, id=id)
     return self._log_made(key, table, step, 'log_table')
 
-  def log_histogram(self, key: str, values: Any, *, bins: int = media_module.DEFAULT_BINS, step: Optional[int] = None,
-                    caption: Optional[str] = None, id: Optional[str] = None) -> int:
+  def log_histogram(self, key: str, values: Any, *, bins: int = media_module.DEFAULT_BINS, step: int | None = None,
+                    caption: str | None = None, id: str | None = None) -> int:
     """A distribution at a step, e.g. a layer's weights: shown over the steps."""
     return self._log_made(key, lambda: values if isinstance(values, media_module.Histogram) else media_module.Histogram(values, bins=bins, caption=caption, id=id), step, 'log_histogram')
 
-  def log_text(self, key: str, text: str, *, step: Optional[int] = None, caption: Optional[str] = None, id: Optional[str] = None) -> int:
+  def log_text(self, key: str, text: str, *, step: int | None = None, caption: str | None = None, id: str | None = None) -> int:
     """A text at a step, e.g. what a model answers to a prompt."""
     return self._log_made(key, lambda: media_module.Text(text, caption=caption, id=id), step, 'log_text')
 
-  def media(self, key: Optional[str] = None) -> List[Dict[str, Any]]:
+  def media(self, key: str | None = None) -> list[dict[str, Any]]:
     """What the run logged as media (of `key`): the lines of its media.jsonl, by key, step and index"""
     return media_module.read_media(self.output_dir, key)
 
@@ -837,8 +1076,7 @@ class ActiveRun:
       raise ValueError(f"run.{method}(): {key!r} can't name media: names are 1 to {MAX_NAME_LENGTH} characters and don't start with '_'")
     parsed = _parse_step(step, method)
     if parsed is None:
-      with self._lock:
-        parsed = max(self._series.last_step, 0) if self._series is not None else 0
+      parsed = max(self.last_step, 0)
     elif parsed < 0:
       raise ValueError(f"run.{method}(step=...) is 0 or more, not {parsed}")
     if not self._can_log(method):
@@ -860,27 +1098,21 @@ class ActiveRun:
     """
     Sets metrics of the run, e.g. its evaluation at the end: `run.log_metrics({"mAP": 0.41})`. Values are numbers,
     booleans, short texts or None; wrap them in `Metric(...)` to say their unit, target and which way is better.
-    They replace a series' summary of the same name.
+    Nested mappings are flattened: {"latency": {"p99": 12}} is "latency/p99". They replace a series' summary of the
+    same name. The rules for values are those of the metrics `run()` returns.
     """
     if not isinstance(metrics, Mapping) or not metrics:
       raise TypeError("run.log_metrics() takes a mapping of metrics, e.g. run.log_metrics({'mAP': 0.41})")
-    values, definitions = split_metrics(flatten(metrics))
-    cleaned: Dict[str, Any] = {}
-    for key, value in values.items():
-      if not key:
-        raise ValueError("run.log_metrics(): metrics' names are not empty")
-      if key in RESERVED_METRICS:
-        raise ValueError(f"run.log_metrics(): the run sets {key} itself: use run.fail() to say it failed")
-      if len(key) > MAX_NAME_LENGTH:
-        raise ValueError(f"run.log_metrics(): metrics' names have at most {MAX_NAME_LENGTH} characters: {key[:40]!r}...")
-      value = _metric_value(key, value)
-      if isinstance(value, str) and len(value) > MAX_TEXT_LENGTH:
-        self._warn_once(f"text:{key}", f"WARNING: the metric {key} is cut to {MAX_TEXT_LENGTH} characters: save long texts as files, with log_artifact()")
-        value = value[:MAX_TEXT_LENGTH]
-      if isinstance(value, float) and not math.isfinite(value):
-        _say(f"WARNING: not saving the metric {key}: NaN and infinity can't be saved")
-        continue
-      cleaned[key] = value
+    values, definitions = normalize(metrics, lambda message: self._warn_once(message, f"WARNING: {message}"))
+    # like in what run() returns: the run's parameters
+    params = values.pop('params') if isinstance(values.get('params'), Mapping) else None
+    # like in what run() returns: reasons, unless it's a number
+    values, reasons = split_reasons(values)
+    if reasons:
+      self.missed(reasons)
+    cleaned = checked_metrics(values)
+    if params:
+      self.log_params(params)
     if not self._can_log('log_metrics'):
       return
     with self._lock:
@@ -897,7 +1129,7 @@ class ActiveRun:
     """
     if not isinstance(params, Mapping):
       raise TypeError("run.log_params() takes a mapping, e.g. run.log_params({'optimizer': 'adamw'})")
-    cleaned = _jsonable(params)
+    cleaned = jsonable(params)
     if not self._can_log('log_params'):
       return
     with self._lock:
@@ -905,7 +1137,23 @@ class ActiveRun:
       self._params = merge(cleaned, self._params)
       self._changed = True
 
-  def log_artifact(self, name: Union[str, Path], source: Union[str, Path, bytes, None] = None) -> Optional[Path]:
+  def log_link(self, text: str, url: str, *, icon: str | None = None) -> None:
+    """
+    Links the run to a page: its model card, its dataset, a dashboard. `run.log_link("Model card", url)`. The web app
+    shows it in the run's Links and as a badge on its card. The same text again replaces the link. `icon`: a
+    Blueprint icon name, like "cube".
+    """
+    if not isinstance(text, str) or not text or not isinstance(url, str) or not url:
+      raise TypeError("run.log_link() takes a text and a URL, e.g. run.log_link('Model card', 'https://...')")
+    if not self._can_log('log_link'):
+      return
+    link = {'text': text, 'href': url, **({'icon': icon} if icon else {})}
+    with self._lock:
+      badges = [b for b in self._params.get('badges', []) if not (isinstance(b, dict) and b.get('text') == text)]
+      self._params = {**self._params, 'badges': [*badges, link]}
+      self._changed = True
+
+  def log_artifact(self, name: str | Path, source: str | Path | bytes | None = None) -> Path | None:
     """
     Saves a file of the run: `run.log_artifact("checkpoints/last.pt", path)`. `name` is its path in the run's folder,
     `source` a file to copy, or `bytes` to write. `run.log_artifact(path)` alone copies the file under its own name.
@@ -914,16 +1162,53 @@ class ActiveRun:
     """
     if source is None:
       name, source = Path(name).name, name
-    relative = Path(name)
-    if relative.is_absolute() or '..' in relative.parts or not relative.name:
-      raise ValueError(f"log_artifact() takes a path inside the run's folder, like 'checkpoints/last.pt', not {str(name)!r}")
+    relative = self._relative(name, 'log_artifact')
     if not isinstance(source, bytes) and not Path(source).is_file():
       raise ValueError(f"{source!r} is not a file to copy. To write text, pass bytes: log_artifact(name, text.encode())")
     if not self._can_log('log_artifact'):
       return None
     return self._save_file(relative, source)
 
-  def _save_file(self, relative: Union[str, Path], source: Union[str, Path, bytes]) -> Path:
+  def log_volume(self, name: str, volume: Any, *, spacing: float | Sequence[float] | None = None,
+                 unit: Literal['mm', 'um', 'm'] = 'mm', axes: Literal['zyx', 'xyz'] = 'zyx') -> Path | None:
+    """
+    A 3D scan or a stack of images, as a file that the web app shows slice by slice next to the reference run's:
+    `run.log_volume("volume", stack, spacing=(0.9, 0.3, 0.3))` saves volume.nii.gz in the run's folder (NIfTI).
+    Label maps are volumes too, arrays of integers or booleans on the same grid.
+
+    `volume` is an array or a tensor of slices, rows and columns, like stacks read with pydicom, tifffile or SimpleITK;
+    `axes="xyz"` for nibabel's. `spacing`: the size of a voxel along each axis of the array, in the same order, in `unit`.
+    More in write_volume() (qaboard/volumes.py). Unlike media, a volume has no step: the same name again replaces it.
+    Returns the file's path, None if it can't be saved: like for media, it's said once and the run goes on.
+    """
+    from . import volumes
+    if not isinstance(name, str) or not name:
+      raise TypeError(f"run.log_volume() takes a name and an array, e.g. run.log_volume('volume', stack, spacing=0.5), not {name!r}")
+    relative = self._relative(volumes.volume_name(name), 'log_volume')
+    volumes.grid(spacing, unit, axes)
+    if not self._can_log('log_volume'):
+      return None
+    try:
+      array = media_module._array(volume)
+      content = volumes.nifti(volume if array is None else array, spacing=spacing, unit=unit, axes=axes, compress=relative.name.endswith('.gz'))
+    except media_module.MediaError as e:
+      self._warn_once(f"volume:{name}", f"WARNING: not logging {name}: {e}")
+      return None
+    except Exception as e:  # lists that make no array, a tensor's own code
+      self._warn_once(f"volume:{name}", f"WARNING: not logging {name}: {e!r}")
+      return None
+    if array.size > volumes.MAX_VOXELS:
+      self._warn_once(f"volume:{name}", f"WARNING: {name} has {' x '.join(str(n) for n in array.shape)} voxels, the web app shows up to 512 x 512 x 512: log a cropped or smaller copy too.")
+    return self._save_file(relative, content)
+
+  def _relative(self, name: str | Path, method: str) -> Path:
+    """A file's name, checked: in the run's folder"""
+    relative = Path(name)
+    if relative.is_absolute() or '..' in relative.parts or not relative.name:
+      raise ValueError(f"{method}() takes a path inside the run's folder, like 'checkpoints/last.pt', not {str(name)!r}")
+    return relative
+
+  def _save_file(self, relative: str | Path, source: str | Path | bytes) -> Path:
     target = self.output_dir / relative
     _mkdir_shared(target.parent)
     # atomic: the web app may read the previous file
@@ -940,25 +1225,40 @@ class ActiveRun:
         temporary.unlink()
     return target
 
-  def series(self, key: str) -> List[Point]:
+  def series(self, key: str) -> list[Point]:
     """What the run logged for `key`: (step, value, time) rows"""
-    with self._lock:
-      if self._series is not None:
-        self._series.flush()
+    if self._series is not None:
+      self._series.flush(self._lock)
     return read_series(self.output_dir, key)
+
+  def missed(self, reason: str | Sequence[str]) -> None:
+    """
+    Says that the run misses its targets, and why: it worked, and its result isn't good enough.
+    `run.missed("no face found")`. It can miss several: each call adds a reason. The run goes on, and counts in the
+    averages: use `run.fail()` when it didn't work. For a threshold on a metric, declare it instead:
+    `Metric(28.1, smaller_is_better=False, target=30, target_passfail=True)`.
+    """
+    reasons = as_reasons(reason)
+    if not reasons:
+      raise TypeError("run.missed() takes the reason, that the web app shows, e.g. run.missed('no face found')")
+    if not self._can_log('missed'):
+      return
+    with self._lock:
+      self._missed = as_reasons([*self._missed, *reasons]) or []
 
   # --- lifecycle ---------------------------------------------------------------------------------------------------
   def finish(self) -> None:
     """Ends the run: saves its metrics and the list of its files, and tells the server. Leaving the `with` block does it."""
     self._finish(failed=False)
 
-  def fail(self, error: Union[BaseException, str, None] = None) -> None:
+  def fail(self, error: BaseException | str | None = None) -> None:
     """Ends the run as failed, with the error in its log. An exception in the `with` block does it."""
     self._finish(failed=True, error=error)
 
   def __enter__(self) -> 'ActiveRun':
-    # SIGTERM (a job that is killed, a preempted node) ends the block like Ctrl+C: the run is marked as failed
-    if threading.current_thread() is threading.main_thread() and self._entered_sigterm is None:
+    # SIGTERM (a job that is killed, a preempted node) ends the block like Ctrl+C: the run is marked as failed.
+    # Unless the program handles it: its handler decides
+    if threading.current_thread() is threading.main_thread() and self._entered_sigterm is None and not stopped.left_to_users_handler():
       from .utils import interrupted_by_sigterm
       self._entered_sigterm = interrupted_by_sigterm()
       self._entered_sigterm.__enter__()
@@ -966,10 +1266,8 @@ class ActiveRun:
 
   def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
     try:
-      if exc_type is None or (exc_type is SystemExit and not getattr(exc, 'code', None)):
-        self._finish(failed=False)
-      else:
-        self._finish(failed=True, error=exc)
+      failed = process_exit.is_failure(exc)
+      self._finish(failed=failed, error=exc if failed else None)
     finally:
       if self._entered_sigterm is not None:
         self._entered_sigterm.__exit__(None, None, None)
@@ -999,8 +1297,40 @@ class ActiveRun:
         return how
     return self._summaries.get('*', 'last')
 
-  def _current_metrics(self, final: bool = False) -> Dict[str, Any]:
-    metrics: Dict[str, Any] = {}
+  def _metrics_file_state(self) -> tuple[int, int] | None:
+    try:
+      stat = (self.output_dir / METRICS_FILE).stat()
+    except OSError:
+      return None
+    return stat.st_mtime_ns, stat.st_size
+
+  def _read_metrics_file(self) -> None:
+    """
+    The metrics that a program wrote in the run's metrics.json while it ran, as `qa run` takes them: what the code logs
+    wins. Not a file from before, e.g. an earlier attempt's: start_run() replaces it, as it always did.
+    """
+    state = self._metrics_file_state()
+    if state is None or state == self._metrics_file_before:
+      return
+    try:
+      metrics, definitions = read_metrics_file(self.output_dir / METRICS_FILE, lambda message: _say(f"WARNING: {message}"))
+    except (OSError, ValueError) as e:
+      _say(f"WARNING: could not read {self.output_dir / METRICS_FILE}, the run's code wrote it: {e}. It's replaced by the metrics the run logged.")
+      return
+    if metrics.get('is_failed') is True and not self.is_failed:
+      _say("WARNING: the run's metrics.json says is_failed, but the run ends without an error: use run.fail() to say it failed")
+    params = metrics.pop('params', None)
+    metrics, reasons = split_reasons(metrics)
+    with self._lock:
+      if isinstance(params, Mapping):
+        self._params = {**params, **self._params}
+      if reasons:
+        self._missed = as_reasons([*self._missed, *reasons]) or []
+      self._metrics_in_file.update({key: jsonable(value) for key, value in metrics.items() if key not in RESERVED_METRICS})
+      self._definitions_in_file.update(definitions)
+
+  def _current_metrics(self, final: bool = False) -> dict[str, Any]:
+    metrics: dict[str, Any] = dict(self._metrics_in_file)
     if self._series is not None:
       for key in self._series.series:
         how = self._summary_of(key)
@@ -1011,35 +1341,72 @@ class ActiveRun:
           metrics[key] = value
     metrics.update(self._metrics)
     if final:
+      # what the code logs under the same name wins
+      metrics = {**self._measured_metrics(), **metrics}
       metrics['is_failed'] = self.is_failed
-      metrics['compute_time'] = round(self._elapsed(), 3)
+      if self._timed:
+        metrics['compute_time'] = round(self._elapsed(), 3)
+      if self._missed:
+        metrics[MISSED] = list(self._missed)
     return metrics
 
-  def _metrics_definitions(self, metrics: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Like at the end of a `qa run`: metrics_definitions.json < define_metric < Metric(...), for the run's metrics only"""
-    from_file = read_definitions_file(self.output_dir)
-    declared = declared_metrics()
-    definitions = {}
-    for key in metrics:
-      definition, _ = clean_definition({**from_file.get(key, {}), **declared.get(key, {}), **self._definitions.get(key, {})})
-      if definition:
-        definitions[key] = definition
-    return definitions
+  def _not_finite(self) -> dict[str, int]:
+    """
+    The metrics that are the last value of a series that ended NaN or infinite, and since which step: the metric is the
+    last finite value, and the web app says that it isn't the run's result, nor the best one.
+    """
+    if self._series is None:
+      return {}
+    diverged = {key: step for key, step in self._series.not_finite.items()
+                if key not in self._metrics and self._summary_of(key) in ('last', 'mean')}
+    return dict(list(diverged.items())[:MAX_NOT_FINITE])
 
-  def _resources(self) -> Dict[str, Any]:
+  def _misses(self, metrics: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What the server will say the run misses (qaboard/targets.py)"""
+    return misses({**metrics, MISSED: self._missed} if self._missed else metrics, self._all_definitions(metrics))
+
+  def _all_definitions(self, metrics: Mapping[str, Any]) -> dict[str, Any]:
+    in_file = self._setup.available_metrics or {}
+    in_code = with_default_direction(self._metrics_definitions(metrics, read_definitions_file(self.output_dir)), in_file)
+    return {**in_file, **{key: {**(in_file.get(key) or {}), **definition} for key, definition in in_code.items()}}
+
+  def _metrics_definitions(self, metrics: Mapping[str, Any], from_file: Mapping[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """
+    Like at the end of a `qa run`: what we measure < metrics_definitions.json (`from_file`, read before taking the lock) < metrics.json
+    < define_metric < Metric(...), for the run's metrics only
+    """
+    # how to show what we measure, unless the project's metrics file does
+    measured = {} if self._system_metrics is None else {key: definition for key, definition in system_metrics.METRICS.items()
+                                                       if key in system_metrics.metrics_asked(self._setup.config)[0] and key not in (self._setup.available_metrics or {})}
+    return merge_definitions(metrics, measured, from_file, self._definitions_in_file, declared_metrics(), self._definitions,
+                             warn=lambda message: self._warn_once(message, f"WARNING: {message}"))
+
+  def _measured_metrics(self) -> dict[str, float]:
+    """What we measured that the project wants as metrics: `outputs: {system_metrics: [peak_memory]}`"""
+    if self._system_metrics is None:
+      return {}
+    names, unknown = system_metrics.metrics_asked(self._setup.config)
+    if unknown:
+      self._warn_once('system_metrics_names', f"WARNING: outputs.system_metrics in qaboard.yaml: {', '.join(unknown)} can't be a metric. Use: {', '.join(system_metrics.METRICS)}")
+    return system_metrics.run_metrics(self._system_metrics.summary(), names)
+
+  def _resources(self) -> dict[str, Any]:
     """What the server keeps as data.resources (qaboard/system_metrics.py)"""
     return {"resources": self._system_metrics.summary()} if self._system_metrics is not None else {}
 
   def _start(self) -> None:
-    global _hooks_installed
     setup = self._setup
+    self._metrics_file_before = self._metrics_file_state()
+    if not self._resume and self._started_here_before():
+      # QA-Board empties its own folders, not the one start_run(output_dir=) gave: its old media would be uploaded
+      media_module.remove_logged(self.output_dir)
     with self._lock:
-      self._series = SeriesWriter(self.output_dir, resume=self._resume)
+      self._series = SeriesWriter(self.output_dir, resume=self._resume, axes=self._axes)
       self._media = media_module.MediaLog(self.output_dir, resume=self._resume, save=self._save_file)
-    from . import system_metrics
-    if system_metrics.enabled(setup.config):
+    # what an upload uses says nothing of what made its files
+    if system_metrics.enabled(setup.config) and not setup.from_upload:
       try:
-        self._system_metrics = system_metrics.SystemMetrics(self.output_dir, interval=system_metrics.interval()).start()
+        self._system_metrics = system_metrics.SystemMetrics(self.output_dir, interval=system_metrics.interval(), resume=self._resume).start()
       except Exception as e:
         self._warn_once('system_metrics', f"WARNING: can't measure what the run uses of its machine: {e!r}")
     if setup.repo_root is not None and setup.is_default_commit:
@@ -1059,23 +1426,38 @@ class ActiveRun:
       self._capture()
     with _active_lock:
       _active.append(self)
-      if not _hooks_installed:
-        _hooks_installed = True
-        atexit.register(_finish_at_exit)
-        _watch_uncaught_exceptions()
-        _watch_sigterm()
-    _say(f"run files: {self.output_dir}")
+    install_exit_hooks()
+    from_upload = self._setup.from_upload
+    # (qa upload: the files are where they were, and the run is there when it says "finished")
+    if not from_upload:
+      _say(f"run files: {self.output_dir}")
     if self._offline:
       if self.share:
-        _say("QA_OFFLINE: the server isn't told about the run")
+        _say("the server isn't told about the run now (share=\"later\" or QA_OFFLINE): `qa sync` sends it once it ended")
     else:
       # now, so that the run shows as running, and problems (no token, no access) show before hours of training
       self._sync(first=True)
-      if self.id is not None:
+      if self._refused_error is not None and from_upload:
+        # qa upload has nothing to log meanwhile: it stops, and says why once
+        self._abandon()
+        raise RunRefused(self._refused_error, self.server or '', self.output_dir)
+      if self.id is not None and not from_upload:
         _say(f"results: {self.url}")
+        self._say_experiment()
     self._save_local_changes()
     self._thread = threading.Thread(target=self._loop, name='qaboard-run', daemon=True)
     self._thread.start()
+
+  def _say_experiment(self) -> None:
+    """
+    The web app's page of the experiment: its runs on every commit, what people compare the run with. Once per process:
+    a sweep's runs share it. Not the CI's, which the page hides by default
+    """
+    from urllib.parse import quote as url_quote
+    url = f"{self.server}/{url_quote(self.project)}/runs/{url_quote(self.experiment)}"
+    if self.batch != self.experiment and ('experiment', url) not in _explained:
+      _explained.add(('experiment', url))
+      _say(f"all the runs of {self.experiment}: {url}")
 
   def _save_local_changes(self) -> None:
     """The patches, in the run's folder, as far as the server allows"""
@@ -1094,6 +1476,28 @@ class ActiveRun:
     if line:
       _say(f"local changes: {line}")
 
+  @property
+  def refusal(self) -> ResultsError | None:
+    """What the server answered when it refused the run, None when it took it or didn't answer"""
+    return self._refused_error
+
+  def _end_at_once(self, failed: bool, compute_time: float | None) -> None:
+    """The end of a run that never started here: see save_ended_run()"""
+    self._finished = True
+    self.is_failed = failed
+    # how long the row's run took, if the table says it: not how long we took to read it
+    self._started_at = self._ended_at = time.time()
+    self._timed, self._previous_time = compute_time is not None, compute_time or 0.0
+    self._data['sdk'] = {k: v for k, v in _script_source().items() if k in ('script', 'script_sha256', 'qaboard_version')}
+    if self.output_dir.is_dir():
+      self._write_run_json()
+      metrics = self._current_metrics(final=True)
+      (self.output_dir / 'metrics.json').write_text(json.dumps(jsonable(metrics), sort_keys=True, indent=2, separators=(',', ': ')))
+      if definitions := self._metrics_definitions(metrics, {}):
+        (self.output_dir / DEFINITIONS_FILE).write_text(json.dumps(definitions, sort_keys=True, indent=2, separators=(',', ': ')))
+      _share_permissions(self.output_dir)
+    self.sent = self._sync(final=True)
+
   def _write_run_json(self) -> None:
     """
     What `qa run` writes when it starts, then what it doesn't: enough to know the run without the server, and what it
@@ -1110,10 +1514,10 @@ class ActiveRun:
         'project': self.project,
         'commit': self.commit,
         'batch': self.batch,
-        'started_with': 'qaboard.start_run',
-        'logged': {'metrics': _jsonable(self._metrics), 'params': _jsonable(self._params), 'compute_time': round(self._elapsed(), 3)},
+        'started_with': STARTED_WITH,
+        'logged': {'metrics': jsonable(self._metrics), 'metrics_file': jsonable(self._metrics_in_file), 'params': jsonable(self._params), 'compute_time': round(self._elapsed(), 3)},
       }
-      self._saved_logged = (dict(self._metrics), json.dumps(_jsonable(self._params), sort_keys=True))
+      self._saved_logged = (dict(self._metrics), json.dumps(jsonable(self._params), sort_keys=True))
     path = self.output_dir / 'run.json'
     temporary = path.with_name(f".run.json.{os.getpid()}.tmp")
     try:
@@ -1126,6 +1530,13 @@ class ActiveRun:
         pass
       raise
 
+  def _started_here_before(self) -> bool:
+    """Whether the folder has an earlier run of start_run(), not only files other programs wrote"""
+    try:
+      return json.loads((self.output_dir / 'run.json').read_text()).get('started_with') == STARTED_WITH
+    except (OSError, ValueError, AttributeError):
+      return False
+
   def _restore(self) -> None:
     """resume=True: the metrics and parameters the run logged before, and how long it ran"""
     try:
@@ -1134,6 +1545,8 @@ class ActiveRun:
       return
     if isinstance(logged.get('metrics'), dict):
       self._metrics.update(logged['metrics'])
+    if isinstance(logged.get('metrics_file'), dict):
+      self._metrics_in_file.update(logged['metrics_file'])
     if isinstance(logged.get('params'), dict):
       self._params.update(logged['params'])
     if isinstance(logged.get('compute_time'), (int, float)):
@@ -1186,10 +1599,11 @@ class ActiveRun:
       try:
         if now - last_flush >= FLUSH_INTERVAL:
           last_flush = now
+          if self._series is not None:
+            # copied under the lock, written outside: log() doesn't wait for the files
+            self._series.flush(self._lock)
           with self._lock:
-            if self._series is not None:
-              self._series.flush()
-            unsaved = self._saved_logged != (self._metrics, json.dumps(_jsonable(self._params), sort_keys=True))
+            unsaved = self._saved_logged != (self._metrics, json.dumps(jsonable(self._params), sort_keys=True))
           # also now and then for how long the run ran, that a resumed run adds to
           if unsaved or now - last_saved >= 15 * FLUSH_INTERVAL:
             last_saved = now
@@ -1204,15 +1618,28 @@ class ActiveRun:
       self._warned.add(kind)
       _say(message)
 
-  def _payload(self, final: bool) -> Dict[str, Any]:
+  def _payload(self, final: bool) -> dict[str, Any]:
     """What `qa run` sends to POST /api/v1/output/ (qaboard/api.py:notify_qa_database)"""
     setup = self._setup
+    # files, read before taking the lock that log() waits for
+    kept_logs = attempts.kept_logs_data(self.output_dir)
+    from_file = read_definitions_file(self.output_dir)
+    resources = self._resources()
+    # the saved artifacts it runs from, like `qa run` says (qa.py saved_artifacts)
+    artifacts = None if final else folder_hash(setup.local_dir)
     with self._lock:
       metrics = self._current_metrics(final=final)
-      data = {**self._data, 'params': dict(self._params), **attempts.kept_logs_data(self.output_dir), **self._resources()}
-      if final and self._reporter.files_missing:
+      data = {**self._data, 'params': dict(self._params), **kept_logs, **resources, **({'artifacts': artifacts} if artifacts else {})}
+      if final:
+        # why it failed in a line, for lists, and the metrics not to trust
+        if self.is_failed and self.error:
+          data['error'] = self.error.strip()[:MAX_ERROR]
+        if not_finite := self._not_finite():
+          data['not_finite'] = not_finite
+      if final and self._uploads_files:
+        # None when the server has them all: it keeps the `data` of an earlier end
         data['files_missing'] = self._reporter.files_missing
-      definitions = with_default_direction(self._metrics_definitions(metrics), setup.available_metrics)
+      definitions = with_default_direction(self._metrics_definitions(metrics, from_file), setup.available_metrics)
       if final:
         self._changed = False
       # else: the server doesn't save the metrics sent with a run that starts. What was logged before it knew the run
@@ -1227,9 +1654,11 @@ class ActiveRun:
       'raw_batch_label': self._raw_batch,
       'platform': self.platform,
       'input_type': setup.input_type,
-      'database': self.database,
+      'database': bucket_inputs.name_of(self.database),
       'input_path': self.input,
       'rel_input_path': self.input,
+      # said by this run or not at all: the server then keeps what the input has
+      **({'input_metadata': dict(self.input_metadata)} if self.input_metadata else {}),
       # not `configuration`, their legacy text: the server would parse it instead of the list
       'configurations': list(self.configs),
       'extra_parameters': {},
@@ -1238,15 +1667,16 @@ class ActiveRun:
       'is_running': not final,
       # we report at least every few minutes while the run goes on: else the server fails it (qaboard/heartbeat.py)
       **({'heartbeat': True} if not final else {}),
-      'metrics': _jsonable(metrics),
-      'data': _jsonable(data),
+      'metrics': jsonable(metrics),
+      'data': jsonable(data),
       # the group of tests the run belongs to, shown on its card: start_run(label=..., batch=...)
       **({'batch': self._batch_name} if self._batch_name else {}),
       # the server keeps the files a resumed run sent before
       **({'keep_previous': True} if self._resume and self._uploads_files else {}),
-    }, is_ci=setup.is_ci, run_context=setup.run_context, commit_id=self.commit, commit=_jsonable(setup.commit_data),
+      'public_id': self.public_id or self._chosen_public_id,
+    }, is_ci=setup.is_ci, run_context=setup.run_context, commit_id=self.commit, commit=jsonable(setup.commit_data),
        # without a qaboard.yaml we send no configuration: the project keeps the one it has
-       config=setup.config if setup.has_qaboard_yaml else None, metrics_file=_jsonable(setup.metrics_file),
+       config=setup.config if setup.has_qaboard_yaml else None, metrics_file=jsonable(setup.metrics_file),
        uploads_files=self._uploads_files, default_branch=setup.default_branch)
     if setup.artifacts_commit is not None:
       payload['artifacts_commit'] = serialize_path(setup.artifacts_commit)
@@ -1269,23 +1699,46 @@ class ActiveRun:
         if self.id is None or final:
           # creates the run, or says how it ended: everything, like `qa run` does
           # how it ended is lost if this fails: tried longer (idempotent, the server only empties a run's folder when it starts)
-          answer = _request(self.server, 'output/', method='POST', json=self._payload(final), token=self._token, timeout=TIMEOUT,
-                            retries=FINAL_RETRY_DELAYS if final else ())
+          try:
+            answer = _request(self.server, 'output/', method='POST', json=self._payload(final), token=self._token, timeout=TIMEOUT,
+                              retries=FINAL_RETRY_DELAYS if final else (), outlast_maintenance=final, kept=not self._uploads_files)
+          except ResultsError as e:
+            if e.reason != Reason.INVALID_PUBLIC_ID or not self._chosen_public_id:
+              raise
+            # the server doesn't take the public id we chose: it chooses one
+            self._chosen_public_id = None
+            answer = _request(self.server, 'output/', method='POST', json=self._payload(final), token=self._token, timeout=TIMEOUT,
+                              retries=FINAL_RETRY_DELAYS if final else (), outlast_maintenance=final, kept=not self._uploads_files)
           self._reporter.reported()
+          self._storage_quota = storage_quota.quota_in(answer)
           if answer.get('local_changes_level'):
             self._local_changes_level = answer['local_changes_level']
-          if isinstance(answer.get('id'), int):
+          # an integer id, or a public id from servers that hide integer ids
+          if is_id(answer.get('id')):
+            learned = self.id is None
+            if learned or not final:
+              self._server_started_at = answer.get('started_at')
             self.id = answer['id']
+            # the server's: ours for a new run, its own for a run it knew, none from servers older than public ids
+            self.public_id = answer['public_id'] if is_public_id(answer.get('public_id')) else None
             if not self._finished:
               # once the server knows the run: a thread sends its log and series as it goes
               self._reporter.start(self.id)
+              if learned and input_previews.enabled(self._setup.config):
+                # inputs that are files only: runs from code often name theirs freely
+                self._reporter.send_input_preview(answer, self.project, Path(self.database) / self.input)
+              if learned and self._local_changes is not None and ((self._local_changes.state or {}).get('patch') or {}).get('omitted') == 'no_answer':
+                # it was away when the run started: we know now how much of the local changes it takes
+                self._save_local_changes()
         elif self._live_updates and (changed or self._reporter.silent_for() >= heartbeat.INTERVAL):
           # what changed, or a heartbeat with what the run looks like: servers from before heartbeats replace the
           # run's metrics with what each request says (qaboard/heartbeat.py)
+          from_file = read_definitions_file(self.output_dir)
           with self._lock:
-            metrics = self._current_metrics()
-            body: Dict[str, Any] = {'metrics': _jsonable(metrics), 'params': _jsonable(self._params)}
-            definitions = with_default_direction(self._metrics_definitions(metrics), self._setup.available_metrics)
+            # the server takes badges when the run ends only
+            metrics = {key: value for key, value in self._current_metrics().items() if not is_badge(value)}
+            body: dict[str, Any] = {'metrics': jsonable(metrics), 'params': jsonable(self._params)}
+            definitions = with_default_direction(self._metrics_definitions(metrics, from_file), self._setup.available_metrics)
             self._changed = False
           if definitions != self._sent_definitions:
             body['metrics_definitions'] = definitions
@@ -1308,12 +1761,18 @@ class ActiveRun:
       except ResultsError as e:
         with self._lock:
           self._changed = True
-        if e.reason or (e.status is not None and 400 <= e.status < 500 and e.status not in (408, 429)):
+        # a limit of a minute (429, Retry-After we wait for) passes: asked again later. The day's or the month's is a refusal
+        waits = e.status == 429 and e.is_transient
+        if (e.reason and not waits) or (e.status is not None and 400 <= e.status < 500 and e.status not in (408, 429)):
           # said once: when the run ends we ask again (access can be given meanwhile), quietly if nothing changed
-          if self._refused != str(e):
-            _say(f"WARNING: the server refused the run: {e}")
-            if e.reason in UPLOAD_REFUSALS:
-              _say(f"         {UPLOAD_FIX}")
+          self._refused_error = e
+          if self._refused != str(e) and not (first and self._setup.from_upload):
+            if e.reason in STORAGE_REFUSALS:
+              # its error without the fix it says, then ours
+              _say(f"WARNING: the server refused the run: {storage_refusal(e.reason, e.body.get('error')) or e}")
+              _say(f"         {storage_fix(e.reason)}")
+            else:
+              _say(f"WARNING: the server refused the run: {e}")
             if not final:
               _say(f"         Logging goes on in {self.output_dir}; QA-Board is asked again when the run ends.")
           self._refused = str(e)
@@ -1330,6 +1789,7 @@ class ActiveRun:
         return False
       self._failures = 0
       self._refused = None
+      self._refused_error = None
       self._next_sync = time.time() + self._sync_interval
       return True
 
@@ -1338,7 +1798,7 @@ class ActiveRun:
     if not self._uploads_files:
       return True
 
-    def create() -> Optional[int]:
+    def create() -> int | str | None:
       # the server never heard of the run: it has to know it, as running, to take its files
       self._sync()
       return self.id
@@ -1353,7 +1813,25 @@ class ActiveRun:
         _say(f"         {problem}")
     return sent
 
-  def _finish(self, failed: bool, error: Union[BaseException, str, None] = None) -> None:
+  def quota_to_say(self) -> dict[str, Any] | None:
+    """After the run ended, the storage quota its files nearly filled. Not when the server took none: we said why"""
+    uploader = self._reporter.uploader
+    return self._storage_quota if uploader is not None and uploader.refused is None else None
+
+  def _abandon(self) -> None:
+    """Ends the run without telling the server, which refused it: `qa upload`'s, before its background thread started"""
+    with self._lock:
+      self._finished = True
+    with _active_lock:
+      if self in _active:
+        _active.remove(self)
+    self._release_output()
+    if self._system_metrics is not None:
+      self._system_metrics.stop()
+    if self._series is not None:
+      self._series.close(self._lock)
+
+  def _finish(self, failed: bool, error: BaseException | str | None = None) -> None:
     with self._lock:
       if self._finished:
         return
@@ -1362,6 +1840,9 @@ class ActiveRun:
       self.is_failed = bool(failed)
       if error is not None:
         self.error = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else str(error)
+      if failed and (why := stopped.reason(self._started_at)):
+        self.error = why
+        self._data['stopped'] = why
     self._stop.set()
     if self._thread is not None and self._thread is not threading.current_thread():
       self._thread.join(timeout=TIMEOUT[1] + TIMEOUT[0] + 5)
@@ -1384,15 +1865,17 @@ class ActiveRun:
       # before the manifest: system.series.json is final
       self._system_metrics.stop()
 
-    metrics: Dict[str, Any] = {}
+    metrics: dict[str, Any] = {}
     try:
+      if self._series is not None:
+        self._series.close(self._lock)
+      self._read_metrics_file()
+      from_file = read_definitions_file(self.output_dir)
       with self._lock:
-        if self._series is not None:
-          self._series.close()
         metrics = self._current_metrics(final=True)
-        definitions = self._metrics_definitions(metrics)
+        definitions = self._metrics_definitions(metrics, from_file)
       self._write_run_json()
-      (self.output_dir / 'metrics.json').write_text(json.dumps(_jsonable(metrics), sort_keys=True, indent=2, separators=(',', ': ')))
+      (self.output_dir / METRICS_FILE).write_text(json.dumps(jsonable(metrics), sort_keys=True, indent=2, separators=(',', ': ')))
       if definitions or (self.output_dir / DEFINITIONS_FILE).exists():
         (self.output_dir / DEFINITIONS_FILE).write_text(json.dumps(definitions, sort_keys=True, indent=2, separators=(',', ': ')))
       from .utils import save_outputs_manifest, total_storage
@@ -1403,7 +1886,14 @@ class ActiveRun:
     except Exception as e:
       _say(f"WARNING: could not save the run's files: {e!r}")
 
+    try:
+      if not self.is_failed and (missed := self._misses(metrics)):
+        _say(f"the run misses its targets: {describe(missed, self._all_definitions(metrics))}")
+    except Exception as e:  # only words: the run ends anyway
+      _say(f"WARNING: could not say which targets the run misses: {e!r}")
     if not self._offline:
+      # before we send anything: killed meanwhile, the run is still there for `qa sync`
+      self._save_unsent('it was stopped before the server had everything', sending=True)
       files_sent = self._finish_upload()
       known = self._sync(final=True)
       self._reporter.ended(known=known)
@@ -1414,54 +1904,95 @@ class ActiveRun:
         _say(f"not sent, the server refused it: {self.output_dir}")
       else:
         _say(f"WARNING: the server doesn't know how the run ended. Its files are in {self.output_dir}")
+      if not self._setup.from_upload and (nearly_full := self.quota_to_say()) and (message := storage_quota.message_once(nearly_full)):
+        _say(f"WARNING: {message}")
+      self._keep_for_later(why=None if self.sent else self._refused or ('not all its files were sent' if known else 'the server was away'))
     elif self._pid == os.getpid():
       _say(f"{'failed' if self.is_failed else 'finished'}: {self.output_dir}")
+      if self.share:
+        # share="later", or QA_OFFLINE=1 with share=True: a run meant for the web app, from a machine that can't reach it now
+        self._keep_for_later(why='kept to send later')
+
+  def _keep_for_later(self, why: str | None) -> None:
+    """
+    The server doesn't have the run, or how it ended (`why`): what to tell it is saved in the run's folder, and
+    `qa sync <folder>` sends it later (qaboard/unsent.py). None: it has everything, nothing is left to send.
+    """
+    from . import unsent
+    if why is None:
+      unsent.discard(self.output_dir)
+      return
+    payload = self._save_unsent(why)
+    if payload is None:
+      return
+    from shlex import quote as shell_quote
+    url = unsent.url_of(self.server, payload, run_id=self.id, public_id=self.public_id or self._chosen_public_id)
+    _say(f"         To send it later: qa sync {shell_quote(str(self.output_dir))}")
+    if url:
+      _say(f"         It will be at {url}")
+
+  def _save_unsent(self, why: str, sending: bool = False) -> dict[str, Any] | None:
+    """Saves what `qa sync` sends later. Returns it, None when it couldn't be saved"""
+    from . import unsent
+    if self._pid != os.getpid():
+      return None
+    try:
+      payload = self._payload(final=True)
+      unsent.save(self.output_dir, server=self.server, payload=payload, uploads_files=self._uploads_files, run_id=self.id, reason=why,
+                  started_at=self._started_at, server_started_at=self._server_started_at, sending=sending)
+    except Exception as e:  # the run's files are what matters, and they are there
+      _say(f"WARNING: could not save the run to send it later: {e!r}")
+      return None
+    return payload
+
+
+def install_exit_hooks() -> None:
+  """
+  What ends the runs nobody finished when the process does: installed once, by the first run. The integrations
+  (qaboard/integrations/) start runs lazily, and call it early: a run first started at exit can't register atexit hooks.
+  """
+  global _hooks_installed
+  with _active_lock:
+    if _hooks_installed:
+      return
+    _hooks_installed = True
+    atexit.register(_finish_at_exit)
+    process_exit.watch()
+    _watch_sigterm()
 
 
 def _finish_at_exit() -> None:
-  """Runs nobody finished end with the process: failed if it dies from an exception."""
+  """Runs nobody finished end with the process: failed if it dies from an exception, or exits with an error code."""
   with _active_lock:
     runs = list(_active)
+  error = process_exit.error()
   for run in reversed(runs):
     if run._pid != os.getpid(): # a forked worker: the run is its parent's
       continue
-    if _uncaught is not None:
-      run.fail(_uncaught)
+    if error is not None:
+      run.fail(error)
     else:
       run.finish()
-
-
-_uncaught: Optional[BaseException] = None
-
-
-def _watch_uncaught_exceptions() -> None:
-  previous = sys.excepthook
-
-  def hook(exc_type: Any, exc: Any, tb: Any) -> None:
-    global _uncaught
-    if _active and not issubclass(exc_type, SystemExit):
-      _uncaught = exc
-    previous(exc_type, exc, tb)
-
-  sys.excepthook = hook
 
 
 def _watch_sigterm() -> None:
   """
   A job that is killed politely (a scheduler's time limit, a preempted node, `kill`) gets SIGTERM, which ends Python
   without running what we registered: its runs would stay "running" in the web app. While runs are active, SIGTERM
-  raises KeyboardInterrupt like Ctrl+C does, so that they end as failed. Only when the program handles SIGTERM the
-  default way, and from the main thread, where Python lets us.
+  raises KeyboardInterrupt like Ctrl+C does, so that they end as failed. A program that handles SIGTERM itself keeps its
+  handler: we only note that the signal came. From the main thread only, where Python lets us.
   """
   import signal
   if threading.current_thread() is not threading.main_thread():
     return
   try:
-    if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+    if stopped.left_to_users_handler():
       return
 
+    @stopped.interrupts
     def on_sigterm(signo: int, frame: Any) -> None:
       if _active:
+        stopped.note(signo)
         raise KeyboardInterrupt
       signal.signal(signal.SIGTERM, signal.SIG_DFL)
       os.kill(os.getpid(), signal.SIGTERM)

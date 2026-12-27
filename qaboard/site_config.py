@@ -3,44 +3,43 @@ Site-specific configuration via Python entry points.
 
 Priority order (highest wins):
 1. Environment variables
-2. Installed site package defaults (e.g. qaboard-site-sirc)
+2. Installed site package defaults (e.g. qaboard-site-example, deployments/example/cli)
 3. Hardcoded open-source defaults
 
 Site packages can also provide a base `qaboard.yaml` that all projects' configurations are merged on,
 by pointing QABOARD_SITE_CONFIG to it (see `site_qaboard_config`).
 
-Install a site package to auto-configure, e.g. from deployments/<site>/cli in your copy of the repository:
-    pip install --upgrade "qaboard-site-mysite @ git+ssh://git@git.example.com/infra/qaboard#subdirectory=deployments/mysite/cli"
+Install a site package to auto-configure, e.g. from <site>/cli in your site directory (its own repository):
+    pip install --upgrade "qaboard-site-mysite @ git+ssh://git@git.example.com/infra/qaboard-site#subdirectory=mysite/cli"
 
-Set QABOARD_IGNORE_SITE=1 to ignore the installed site packages' defaults, e.g. in qaboard's own tests.
+Site packages can also add runners (`qaboard.runners` entry points: qaboard/runners/__init__.py).
+
+Set QABOARD_IGNORE_SITE=1 to ignore the installed site packages' defaults and runners, e.g. in qaboard's own tests.
 """
 import os
 import json
+import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import yaml
 
 
 def site_entry_points(group):
     """Installed entry points in a group, e.g. qaboard.site or qaboard.hooks."""
-    try:
-        from importlib.metadata import entry_points
-    except ImportError: # python 3.7
-        try:
-            from importlib_metadata import entry_points # type: ignore
-        except ImportError:
-            return []
-    eps = entry_points()
-    if hasattr(eps, 'select'): # python>=3.10
-        return eps.select(group=group)
-    return eps.get(group, [])
+    from importlib.metadata import entry_points
+    return entry_points(group=group)
+
+
+def ignores_site() -> bool:
+    """QABOARD_IGNORE_SITE: the site packages' defaults and runners are ignored"""
+    return os.environ.get('QABOARD_IGNORE_SITE', '').lower() in ('1', 'true', 'yes', 'on')
 
 
 def _load_site_defaults():
     """Discover and load site defaults from installed entry points."""
     defaults = {}
-    if os.environ.get('QABOARD_IGNORE_SITE', '').lower() in ('1', 'true', 'yes', 'on'):
+    if ignores_site():
         return defaults
     try:
         eps = site_entry_points("qaboard.site")
@@ -121,12 +120,26 @@ def as_requests_verify(value):
     return value
 
 
+def tls_warnings() -> bool:
+    """
+    QABOARD_TLS_WARNINGS=false: say nothing about the TLS certificates that aren't checked. For sites that turned the
+    checks off (QABOARD_API_VERIFY, QABOARD_SENTRY_VERIFY): their users can't do anything about it.
+    """
+    return as_requests_verify(site_config('QABOARD_TLS_WARNINGS')) is not False
+
+
+if not tls_warnings():
+    # urllib3's InsecureRequestWarning, whatever the host: behind a proxy, it names the proxy. By its message: importing
+    # urllib3 for its class is slow
+    warnings.filterwarnings('ignore', message='Unverified HTTPS request')
+
+
 # Locations can be specified as a path, {linux, windows}, {outputs, artifacts}...
 # They are not merged key by key: when projects define them, they replace the site's.
 LOCATION_KEYS = (('storage',), ('inputs', 'database'))
 
 
-def site_qaboard_config_path() -> Optional[Path]:
+def site_qaboard_config_path() -> Path | None:
     """
     Path to the site's base qaboard.yaml, if any. Set QABOARD_SITE_CONFIG="" to ignore the site's.
     Like other locations, it can depend on the platform, e.g. for a variable shared by Linux and Windows CI runners:
@@ -144,7 +157,7 @@ def site_qaboard_config_path() -> Optional[Path]:
     return location_from_spec(spec).expanduser()
 
 
-def site_qaboard_config() -> Dict[str, Any]:
+def site_qaboard_config() -> dict[str, Any]:
     """The site's base qaboard.yaml: projects' qaboard.yaml are merged on top of it."""
     try:
         path = site_qaboard_config_path()
@@ -155,8 +168,8 @@ def site_qaboard_config() -> Dict[str, Any]:
         if not isinstance(site_qaboard, dict):
             raise ValueError("expected a mapping at the top level")
     except (OSError, yaml.YAMLError, ValueError) as e:
-        import click
-        click.secho(f"ERROR: Could not read the site's base qaboard.yaml (QABOARD_SITE_CONFIG={site_config('QABOARD_SITE_CONFIG')}): {e}", fg='red', err=True)
+        from .ui import error
+        error(f"Could not read the site's base qaboard.yaml (QABOARD_SITE_CONFIG={site_config('QABOARD_SITE_CONFIG')}): {e}")
         return {}
     # The project's identity can't have site-wide defaults
     for key in ('name', 'url'):
@@ -164,16 +177,24 @@ def site_qaboard_config() -> Dict[str, Any]:
     return site_qaboard
 
 
-def without_locations_from(site: Dict[str, Any], configs: List[Dict[str, Any]]) -> Dict[str, Any]:
+def without_locations_from(site: dict[str, Any], configs: list[dict[str, Any]]) -> dict[str, Any]:
     """Removes from the site config the locations that are defined by the projects' configs."""
+    from .conventions import is_upload_storage, names_no_storage
     for *parents, key in LOCATION_KEYS:
-        if not any(key in get_path(c, parents) for c in configs):
+        defined = [get_path(c, parents)[key] for c in configs if key in get_path(c, parents)]
+        if not defined:
+            continue
+        if all(names_no_storage(value) for value in defined):
+            # projects that only set storage.garbage keep the site's storage: a mapping, for theirs to be merged on it
+            value = site.get(key)
+            if isinstance(value, str) and not is_upload_storage(value):
+                site[key] = {'path': value}
             continue
         get_path(site, parents).pop(key, None)
     return site
 
 
-def get_path(d: Dict[str, Any], keys) -> Dict[str, Any]:
+def get_path(d: dict[str, Any], keys) -> dict[str, Any]:
     """d[k1][k2]... or {} if it's not a mapping."""
     value: Any = d
     for k in keys:

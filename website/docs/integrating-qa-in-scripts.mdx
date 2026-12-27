@@ -10,18 +10,19 @@ over HTTP. Pick the way in that fits what you have:
 
 | You want to | Use | Where |
 |---|---|---|
-| Work on the runs you see in the web app: read their metrics and files, add metrics or files | `qaboard.runs(url)`, `run.log_metrics()`, `run.log_artifact()` (Python) | [below](#runs-in-scripts) |
+| Work on the runs you see in the web app: read their metrics and files, add metrics or files | `qaboard.runs(url)`, `run.local_path()`, `run.log_metrics()`, `run.log_artifact()` (Python) | [below](#runs-in-scripts) |
 | The same from the shell: one folder per line, or JSON | `qa runs <url>` | [below](#runs-in-scripts) |
+| Use the models or binaries a commit's CI saved | `qaboard.artifacts(project, commit).local_path()` (Python), `qa fetch-artifacts` | [Artifacts](/docs/storage/artifacts#scripts) |
 | Where the runs of a batch of *your* checkout save their files, before or after running them | `qa batch <batch> --list-output-dirs`, `--list`, `--save-runs`, `qa get` | [Find where runs save their outputs](#cli-api) |
 | Compute metrics for a whole batch with the project's own code | `postprocess()` and `qa batch --action-on-existing postprocess` | [Postprocessing](/docs/running-your-code#postprocess) |
 | Run a batch on a pushed commit, as the web app does, from a script, CI job or agent | `qa --label <name> batch --commit <sha> <batch>`, `/api/v1/commit/<sha>/batch` | [Start batches from a terminal](/docs/tuning-from-the-webapp#from-the-command-line), [HTTP API](/docs/http-api#start-a-batch) |
 | Know whether a commit regressed against its reference | `qa gate --json`, `/api/v1/commit/<sha>/compare` | [Quality gate](/docs/quality-gate#from-scripts-and-agents), [HTTP API](/docs/http-api#compare) |
 | Everything else, from any language: commits, branches, projects, a run's files, milestones | the HTTP API at `/api/v1` | [HTTP API](/docs/http-api) |
-| Create runs from a training loop or a notebook, without `qa run`, and log while they run | `qaboard.start_run()` (Python, experimental) | [Log from your code](/docs/log-from-code) |
+| Create runs from a training loop or a notebook, without `qa run`, and log while they run | `qaboard.start_run()` (Python) | [Log from your code](/docs/log-from-code) |
 
 Coding agents get the same, packaged as [skills](/docs/agents).
 
-## Work on the runs you see in the web app {#runs-in-scripts}
+## Work on the runs you see in the web app {/* #runs-in-scripts */}
 
 To post-process runs, e.g. to compute a metric on their images that the CI didn't, start from the web app: find the
 commit, pick the batch, filter the runs you want, and copy the page's address. `qaboard.runs()` reads the project,
@@ -36,7 +37,7 @@ import qaboard as qb
 
 url = "https://qaboard.example.com/kitefin/detector/commit/7622c337?batch=ci&filter=night%20status:success"
 for run in qb.runs(url):
-    image = iio.imread(run.output_dir / "output.png")
+    image = iio.imread(run.local_path("output.png"))
     print(run.input, run.params, run.metrics.get("psnr"), image.mean())
 ```
 
@@ -50,8 +51,11 @@ Each `Run` has:
 | `metrics` | The run's metrics: those it returned, and those [added](#log) by scripts. |
 | `output_dir` | Where its files are, as a `Path`: like `context.output_dir`. |
 | `series(key)` | What the run logged while it ran with [`run.log()`](/docs/log-from-code#series): `(step, value, time)` rows, empty when it logged no such series. |
-| `state`, `is_failed` | `pending`, `running` or `finished`; whether it failed. |
-| `id`, `commit`, `batch`, `project`, `url` | Where it is in QA-Board, and its link in the web app. |
+| `media(key)` | The [media](/docs/log-from-code#media) it logged, of `key` or all of them: a list of items with their `_step`, `key`, `kind`, `caption` and `path`, [the format](/docs/viewers#media) of *media.jsonl*. `run.local_path(item["path"])` gives an item's file. |
+| `status` | How it went: `pending`, `running`, `failed`, `missed` (it worked and [misses its targets](/docs/computing-quantitative-metrics#missed-targets)) or `finished`: the words of `runs(status=...)`. |
+| `state`, `is_failed` | `pending`, `running` or `finished`, failed or not; whether it failed. |
+| `missed` | Why it [misses its targets](/docs/computing-quantitative-metrics#missed-targets), a list: `{"reason": ...}`, or `{"metric", "value", "target", "smaller_is_better"}`. Empty when it doesn't. |
+| `id`, `public_id`, `commit`, `batch`, `project`, `url` | Where it is in QA-Board, and its link in the web app. Links and `qa restore` use `public_id`, random, when the server gives one; `id` is the integer id. `qa run`, `qa batch` and `qaboard.start_run()` choose the `public_id` of the runs they create; a run done again keeps its own. |
 | `type`, `input_metadata`, `data`, `created_at`, `finished_at` | The input's type and metadata, what else the server knows (who ran it, where...), when. |
 | `extra_parameters`, `rel_input_path` | The tuning parameters alone (they're the last of `configs`), and `input` as a `Path`: rarely needed, named like in `run()`. |
 
@@ -60,25 +64,33 @@ since it would change nothing on the server (copy them with `dict(run.metrics)`)
 plain data. You can also name the runs instead of giving a URL:
 `qb.runs(project="kitefin/detector", commit="main", batch="ci", filter="night")`. `commit` can be a branch or a tag;
 without it, you get the latest commit with results (`branch=` picks the branch). Keyword arguments override what a URL
-says, and `side="reference"` gives the runs of the reference bar (`?reference=`) instead of the compared ones
+says, and `side="reference"` gives the runs of the reference compared (`?reference=`) instead of the compared ones
 (`side="new"`, the default). Runs whose files were deleted, and
 the iterations of [automated tunings](/docs/auto-optimization), are left out unless you ask
 (`include_deleted`, `include_hidden`).
+
+**Runs across commits**, like the [Runs page](/docs/user-guide/runs): give the project and an experiment, a time
+window, whose runs or their status, without a commit.
+`qb.runs(project="kitefin/detector", experiment="detector/lr-sweep", since=7)` gives the runs of that experiment and of
+those under it, on any commit, the running first, then the latest; `scope="mine"`, `status="failed"` (or `"missed"`: those that
+[miss their targets](/docs/computing-quantitative-metrics#missed-targets)), `user=` and
+`filter=` narrow them. Like on the page, the CI's runs are left out unless you ask (`include_ci=True`). The Runs page's address works as a URL, and `qa runs --project <p> --experiment <e> --since 7`
+does the same from a shell. `run.experiment` is the run's experiment.
 
 Save it as *sharpness.py* and run `uv run sharpness.py`: the `# /// script` header says what to install, and `uv`
 does it in a throwaway environment. Or install the packages yourself (`pip install qaboard imageio`) and run
 `python sharpness.py`. **The header must list your site's package too** when your QA-Board has one, next to
 `qaboard`: it tells `qa` where your server and storage are. The web app's **Script** button writes the right header
 for your server, so start from it; admins set it with `QABOARD_CLI_REQUIREMENTS`
-([server settings](/docs/deploy#optional-environment-variables)).
+([server settings](/docs/backend-admin/settings#every-setting)).
 
-In the web app's **Visualizations** and **Output Files** views, **Script** shows this snippet with the page's
+In the web app's **Visualizations** and **Output files** views, **Script** shows this snippet with the page's
 address, ready to copy, and the shell version. The filter is applied like in the web app
 ([filter syntax](/docs/user-guide/finding-results#filter-syntax)), so the script works on exactly the runs you looked
 at. Add `status:success` to the filter to skip failed and unfinished runs, which may have no files or metrics.
 
 From the shell, `qa runs <url>` prints the runs' folders, one per line, and `--json` everything above
-(`--side reference` for the reference bar's). It works
+(`--side reference` for the reference's). It works
 outside a project, without a *qaboard.yaml*:
 
 ```bash
@@ -88,12 +100,12 @@ done
 ```
 
 Reading needs the `qaboard` package (`pip install qaboard`) and, when the project isn't public, to be signed in:
-`qa auth login https://qaboard.example.com`, or a token in `QABOARD_TOKEN` (see [Authentication](#authentication)).
+`qa auth login --server https://qaboard.example.com`, or a token in `QABOARD_TOKEN` (see [Authentication](#authentication)).
 A token from the environment is only sent to the server `qa` is configured for, not to any server a pasted URL names.
 When the server is behind a path prefix like `https://tools.example.com/qaboard/`, pass `server=` (`--server`): the
 address alone can't say where the project's name starts.
 
-### Add metrics to runs {#log}
+### Add metrics to runs {/* #log */}
 Your script can add what it computed to the runs, with `run.log_metrics()`: the server merges the metrics into the run's, and
 remembers who added each one, when and with which script. Wrap values in `Metric(...)` to say their unit and which
 way is better, like in `run()`:
@@ -102,7 +114,7 @@ way is better, like in `run()`:
 from qaboard import Metric
 
 for run in qb.runs(url):
-    sharpness = measure(run.output_dir / "output.png")
+    sharpness = measure(run.local_path("output.png"))
     run.log_metrics({"sharpness": Metric(sharpness, smaller_is_better=False, target=0.3)})
 ```
 
@@ -110,7 +122,7 @@ for run in qb.runs(url):
 - You need to be signed in (`qa auth login`, or `QABOARD_TOKEN` with the `ingest` scope) with the developer role on
   the project, whatever the server's policy for results sent by `qa`. The added metrics are recorded under the
   token's user, not what the script says.
-- The added metrics show in the web app like the others, and count in the Summary, the Metrics Diff and
+- The added metrics show in the web app like the others, and count in the Summary, the Metrics diff and
   [quality gates](/docs/quality-gate). The run's `data["added_metrics"]` (`qa runs --json`) says who added each one,
   when and with which script. The run's own *metrics.json* is not changed, and nothing is written in its folder.
 - Values are finite numbers, booleans, short texts or `None`. `is_failed` and `compute_time` can't be added: the run
@@ -124,7 +136,7 @@ for run in qb.runs(url):
   `qa batch ci --action-on-existing postprocess` redoes it on existing results
   ([Postprocessing](/docs/running-your-code#postprocess)).
 
-### Add files to runs {#log-artifact}
+### Add files to runs {/* #log-artifact */}
 A script can also add files to a run, e.g. a sharpness map next to the output it was computed from, with
 `run.log_artifact(name, file)`: `name` is the file's path in the run's folder (subfolders are created), `file` a path
 to copy or `bytes` to write. The web app then lists it with the run's files, and opens it with the viewer its
@@ -132,7 +144,7 @@ extension picks (images side by side with the reference's, plots, text diffed...
 
 ```python
 for run in qb.runs(url):
-    heatmap = sharpness_map(run.output_dir / "output.png")
+    heatmap = sharpness_map(run.local_path("output.png"))
     run.log_artifact("sharpness/map.png", encode_png(heatmap))
     run.log_artifact("sharpness/report.html", report_path)
 ```
@@ -141,15 +153,37 @@ for run in qb.runs(url):
   their own (`sharpness/`), and leave what the run wrote alone: runs' folders are shared with everyone.
 - The file is written as you, in the shared storage, like `qa run` does: you need write access to the run's
   folder. The run's manifest is then refreshed on the server, so the file shows in the web app at once.
+  The run's other files keep their hash, but not the ones you add: bit-accuracy checks
+  [can't compare them](/docs/bit-accuracy#files-without-a-hash).
 - `dry_run=True` prints what would be written.
 - To show the file on run cards for every run, declare it in *qaboard.yaml*'s `outputs.visualizations`
-  ([visualizations](/docs/visualizations)); otherwise it's in **Output Files**.
+  ([visualizations](/docs/visualizations)); otherwise it's in **Output files**.
+
+### Read a run's files anywhere {/* #local-path */}
+`run.output_dir` is only there on machines that mount the runs' storage. `run.local_path(name)` works everywhere:
+it gives the file in the run's folder when that folder is here, and otherwise downloads it from QA-Board, once.
+For instance, to start a training from the checkpoint of an earlier run:
+
+```python
+import qaboard as qb, torch
+
+run = qb.runs("https://qaboard/group/project/commit/3f2a9c1?batch=training")[0]
+model.load_state_dict(torch.load(run.local_path("checkpoints/last.pt")))
+```
+
+- `name` is the file's path in the run's folder. A folder (`run.local_path("checkpoints")`) gives a folder with the
+  files of the run's manifest in it. A run without that file raises `FileNotFoundError`.
+- Downloads are kept in *~/.cache/qaboard/files* (`$XDG_CACHE_HOME`), per run: asking again costs nothing. The cache
+  stays under 20 GB, or `$QABOARD_CACHE_MAX_GB`: the files used the longest ago are removed first (`0` keeps all).
+- You get the cached copy itself: read it, don't change it.
+- Files of a run that is still running are downloaded again each time, and a run done again is another run.
+- You need to be signed in (`qa auth login` or `QABOARD_TOKEN`) with read access to the project.
 
 To create runs from your own code (training loops, notebooks), with values logged at each step, use
-`qaboard.start_run()` (experimental): see [log from your code](/docs/log-from-code).
+`qaboard.start_run()`: see [log from your code](/docs/log-from-code).
 
 
-## Find where runs save their outputs {#cli-api}
+## Find where runs save their outputs {/* #cli-api */}
 `qa batch <batch> --list-output-dirs` prints where each run's results are saved now, one per line, without running
 anything. In the detector's project:
 
@@ -164,9 +198,9 @@ qa batch ci --list-output-dirs
 ```
 
 `--list` prints the runs as JSON, with what each one would run. It answers "what would this batch do", with the
-same `--action-on-existing`: a shared or CI run that would be done again is listed in the folder its new attempt
-would use ([reruns](/docs/storage/where-is-the-data#reruns)), and runs that would be skipped are listed where they
-are, with `"skipped": true`.
+same `--action-on-existing`. A shared or CI run that would be done again is listed in the folder its new attempt would
+use ([reruns](/docs/storage/where-is-the-data#reruns)). Runs that would be skipped are listed where they are, with
+`"skipped": true`.
 
 ```bash
 qa batch ci --list
@@ -189,9 +223,9 @@ qa batch ci --list
 ]
 ```
 
-To know where the runs of a batch were saved, e.g. for the next step of a pipeline, have the batch say it:
-`--save-runs runs.json` writes the same JSON as `--list` once the runs are done (or started, with `--no-wait`).
-Listing before running and reading after can disagree: someone can do a run again in between.
+To know where the runs of a batch were saved, e.g. for the next step of a pipeline, use `--save-runs runs.json`. It
+writes the same JSON as `--list` once the runs are done (or started, with `--no-wait`). Prefer it to calling `--list`
+before running: someone can do a run again in between, and the two would then disagree.
 
 ```bash
 qa batch ci --save-runs runs.json
@@ -208,7 +242,7 @@ qa get commit_id
 qa get --input slices/indoor output_dir
 ```
 
-## Read results over HTTP {#http-api}
+## Read results over HTTP {/* #http-api */}
 Everything the web app shows comes from QA-Board's HTTP API, which any language can call: commits, branches,
 projects, a commit's batches and runs, a run's files, comparisons with a reference, milestones. For instance, the
 latest commits of the detector, with their CI batch:
@@ -221,12 +255,12 @@ See [HTTP API](/docs/http-api): authentication, the requests for everything abou
 answers. Your server also has the API's reference, to try requests, at `<your-qaboard>/api/v1/docs`, and its OpenAPI
 document at `<your-qaboard>/api/v1/openapi.json`.
 
-## Authentication {#authentication}
+## Authentication {/* #authentication */}
 Reading results doesn't need to be signed in, unless your server
 [requires it](/docs/backend-admin/user-management#blocking-anonymous-users) or the project isn't public. Adding
 metrics or files does, and so do some actions, like starting batches with `qa batch --commit`.
 
-- `qa` and `qaboard.runs()` use your login: run `qa auth login https://qaboard.example.com` once
+- `qa` and `qaboard.runs()` use your login: run `qa auth login --server https://qaboard.example.com` once
   (see [Sign in](/docs/installation#signing-in)).
 - In CI and scripts, set `QABOARD_TOKEN` to a token: create one in the web app, in **Settings → Access tokens**
   ([how](/docs/user-guide/account#access-tokens)), or use the one of `qa auth token`. Give it only the **scopes** it

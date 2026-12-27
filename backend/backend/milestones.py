@@ -4,9 +4,12 @@ versions, and what we answer. The API is in api/milestones.py, the model in mode
 """
 import re
 import datetime
+from backend import clock
 from typing import Optional, Tuple, Dict, Set, Iterable
 
-from qaboard.filters import match_query, searched_text
+from qaboard.filters import searched_text
+
+from .run_filters import match_query
 
 
 MAX_LABEL = 200
@@ -141,7 +144,7 @@ def can_edit(owner_id: Optional[int], user_id: Optional[int], data: Optional[dic
 
 
 def slugify(label: str) -> str:
-  """For links: /<project>/milestone/<id>-<slug>. Only the id matters: renaming a milestone keeps its links."""
+  """For links: /<project>/milestone/<number>-<slug>. Only the number matters: renaming a milestone keeps its links."""
   slug = re.sub(r'[^\w]+', '-', label.lower(), flags=re.UNICODE).strip('-')
   return slug[:60].strip('-')
 
@@ -151,6 +154,11 @@ def serialize(milestone, user_id: Optional[int] = None, favorite_ids: Set[int] =
   owner = milestone.user
   return {
     'id': milestone.id,
+    # what links use (backend/public_ids.py): null for milestones from before public ids
+    'public_id': milestone.public_id,
+    # what links and `#12` references use: its number in the project (backend/milestone_numbers.py), null for
+    # milestones an older server saved, until the next one saved in the project
+    'number': getattr(milestone, 'number', None),
     'project': milestone.project_id,
     'label': milestone.label or '',
     'group': milestone.group or '',
@@ -219,6 +227,7 @@ def run_matcher(query: str):
       id=run.get('id'), test_input_path=str(run.get('path') or ''), platform=run.get('platform'),
       configurations=run.get('configurations'), extra_parameters=run.get('extra_parameters'), test_input_metadata=run.get('metadata'),
       batch=run.get('batch'), is_failed=bool(run.get('is_failed')), is_pending=bool(run.get('is_pending')), is_running=bool(run.get('is_running')),
+      is_missed=bool(run.get('missed')),
     ))
   return matches_run
 
@@ -226,7 +235,7 @@ def run_matcher(query: str):
 def summarize_runs(runs: Iterable[dict], filter_: str = '') -> dict:
   """
   runs: {path, database, platform, batch (the `qa batch` it ran in), configurations, extra_parameters, metadata,
-  is_failed, is_pending, output_type}. Only the runs that match the milestone's filter count.
+  is_failed, is_pending, missed, output_type}. Only the runs that match the milestone's filter count.
   """
   matches = run_matcher(filter_)
   runs = [r for r in runs if r.get('output_type') != 'optim_iteration' and matches(r)]
@@ -242,9 +251,11 @@ def summarize_runs(runs: Iterable[dict], filter_: str = '') -> dict:
   return {
     'count': len(runs),
     'failed': sum(1 for r in runs if r.get('is_failed')),
+    # among the others, those that worked and miss their targets (backend/missed.py)
+    'missed': sum(1 for r in runs if r.get('missed') and not r.get('is_failed') and not r.get('is_pending')),
     'inputs': len({(r.get('database'), r.get('path')) for r in runs}),
     'databases': counts('database'),
     'batches': counts('batch'),
     'platforms': counts('platform'),
-    'computed_at': datetime.datetime.utcnow().isoformat() + 'Z',
+    'computed_at': clock.utcnow().isoformat() + 'Z',
   }
